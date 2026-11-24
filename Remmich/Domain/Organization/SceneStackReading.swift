@@ -89,6 +89,15 @@ nonisolated protocol SceneStackReading: Sendable {
     func assets(in bucketID: TimelineBucketID) async throws -> [TimelineAssetSummary]
     /// assets为完整本月照片，分组只在这些ID内生效；不支持与证据不可用明确返回，HTTP失败抛出。
     func groups(for assets: [TimelineAssetSummary]) async throws -> SceneStackAvailability
+    /// 主Photos可能含伙伴/视频；仅本人IMAGE参加查询，其余原行由调用方保持，不改变单张/选择语义。
+    func groupsForTimeline(_ assets: [TimelineAssetSummary]) async throws -> SceneStackAvailability
+}
+
+extension SceneStackReading {
+    /// 简单测试/只含本人照片的来源沿用既有方法；真实repo覆盖此方法，使用已验证身份筛选混合主时间线。
+    nonisolated func groupsForTimeline(_ assets: [TimelineAssetSummary]) async throws -> SceneStackAvailability {
+        try await groups(for: assets)
+    }
 }
 
 /// Feature只取得原仓库生命周期内的窄facade，不能复制旧token创建脱离换号生命周期的读取器。

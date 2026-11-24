@@ -1,3 +1,10 @@
+## 2026-11-24: Main Photos scene folding with original catalog indexes
+
+- Source: codex/feature-photos-scene-folding from3492432; upstream remains672f02e, no sync. This independent slice is not pushed, CI-triggered, merged into the candidate or deployed. Server/raw OpenAPI/canonical Index and production data unchanged; iPad-specific layout work deferred.
+- Add a native main Photos scene menu, optional verified complete-month covers and continuous source-bucket-order expansion anchored to the original cover's screen Y. Reuse exact authenticated Fork POST201/5000 chunks/strict validation/original-repo generation facade. Main mixed partner/video rows remain intact; only eligible own IMAGEs are queried. Missing extension, unavailable evidence, genuine failure and empty eligibility stay distinct; all failures unfold originals, no empty readiness probe or automatic retry.
+- Eligibility requires accepted complete bootstrap/full bucket reads, never prefix counts or opening snapshots. Original asset IDs/metadata/capture dates/native-stack fields/catalog indexes/Viewer neighbors are preserved; geometric windows expand to whole verified month ranges for nonmonotonic children. Selection mode uses the original full projection. Viewer child return reveals its own group; date/hidden targets safely map to cover geometry.
+- Actual NAS validation: scoped SwiftFormat0.64.5 format/lint and diff whitespace. New source/geometry/real UIKit controller/Store/coordinator/repository HTTP-byte fixtures are written but UNEXECUTED: NAS has no Swift/Xcode. Scene public HTTP, simulator/UI/device/official-client coexistence remain unverified; no backup evidence reused. See docs/photos-scene-folding.md for acceptance, complete-month window cost and stage5 gaps. Revert this display slice; no persistent or remote data requires reversal.
+
 ## 2026-11-24: Independent read-only Library scene groups
 
 - Source: codex/feature-scene-stack-library from87fabda; upstream remains672f02e, no sync. No candidate integration, push, CI, production deployment, server/native-stack writes or persistent schema change.

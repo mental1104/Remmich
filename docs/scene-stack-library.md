@@ -2,7 +2,7 @@
 
 Independent stage5 slice from `87fabda`, branch `codex/feature-scene-stack-library`. **Library → Scene groups** opens a real month selector, authenticated photo thumbnails, complete original photo snapshot and optional server scene grouping. It uses Remmich's SwiftUI/card/media cache/native viewer stack. It is not included in tonight's frozen candidate, has not been pushed, and has not triggered CI.
 
-The main Photos timeline still has **no scene folding integration**. This page does not write its projection into canonical Index, modify shared Photos algorithms, mutate official native stacks, or offer scene regroup/cover/delete/rescan controls that the server does not expose. Steam-specific browsing/presentation remains separate unfinished work.
+This Library slice does not itself integrate the main Photos timeline. A subsequent independent [main Photos scene slice](photos-scene-folding.md) now implements that projection on this feature branch, pending macOS/device acceptance. The Library page does not write its projection into canonical Index, modify shared Photos algorithms, mutate official native stacks, or offer scene regroup/cover/delete/rescan controls that the server does not expose. Steam-specific browsing/presentation remains separate unfinished work.
 
 ## Actual contract
 

@@ -997,6 +997,14 @@ actor ImmichTimelineRepository: TimelineReading, VideoReading, AssetDetailReadin
         }
     }
 
+    /// 主时间线可含伙伴和视频；只将本人可见照片交既有scene通道，其他原行不受分组投影影响。
+    private func sceneStackGroupsForTimeline(_ assets: [TimelineAssetSummary], owner: UInt64) async throws -> SceneStackAvailability {
+        try requireStackOwner(owner)
+        guard let session else { throw TimelineReadError.routeUnavailable }
+        let owned = assets.filter { $0.ownerID == session.userID && $0.mediaKind == .image && $0.visibility == .timeline }
+        return try await sceneStackGroups(for: owned, owner: owner)
+    }
+
     /// 场景读取器仅持有原actor与代际；每次调用回到原actor执行前后校验，永不创建独立旧会话clone。
     private nonisolated struct SceneStackReader: SceneStackReading {
         let repository: ImmichTimelineRepository
@@ -1014,6 +1022,11 @@ actor ImmichTimelineRepository: TimelineReading, VideoReading, AssetDetailReadin
         /// assets不改变原片；仅查询服务端已发布场景证据，没有写操作。
         func groups(for assets: [TimelineAssetSummary]) async throws -> SceneStackAvailability {
             try await repository.sceneStackGroups(for: assets, owner: owner)
+        }
+
+        /// 混合主时间线仍由原repo筛本人，保留账号代际与未查询空集合语义。
+        func groupsForTimeline(_ assets: [TimelineAssetSummary]) async throws -> SceneStackAvailability {
+            try await repository.sceneStackGroupsForTimeline(assets, owner: owner)
         }
     }
 

@@ -124,6 +124,28 @@ struct SceneStackValidationTests {
 /// 实际repo/facade/SDK/认证/JSON/HTTP状态与请求计数，使用有限原始HTTP字节而非替换业务实现。
 @Suite("Scene stack repository HTTP contracts")
 struct SceneStackRepositoryTests {
+    /// 主Photos可含共享/视频原片；仅本人timeline IMAGE进入真实POST，其他原摘要仍归主catalog所有。
+    @Test func mainTimelineQueriesOnlyEligibleOwnPhotosAndKeepsOriginals() async throws {
+        let fixture = SceneHTTPFixture(replies: [.init()])
+        let repo = sceneRepository(fixture)
+        let endpoint = sceneEndpoint()
+        await repo.configure(session: sceneSession(endpoint), activeEndpoint: endpoint)
+        let reader = try await repo.sceneStackReader()
+        let originals = [sceneAsset(sceneA), sceneAsset(sceneB, owner: sceneD), sceneAsset(sceneC, kind: .video)]
+        _ = try await reader.groupsForTimeline(originals)
+        let requests = await fixture.requests
+        #expect(requests.count == 1)
+        let request = try #require(requests.first)
+        let data = try #require(request.httpBody)
+        let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: [String]])
+        #expect(body["ids"] == [sceneA])
+        #expect(request.httpMethod == "POST" && request.url?.path == "/prefix/api/fork/scene-stacks/query")
+        #expect(originals.map(\.id) == [sceneA, sceneB, sceneC])
+        _ = try await reader.groupsForTimeline(Array(originals.dropFirst()))
+        #expect(await fixture.requests.count == 1)
+        await repo.clear()
+    }
+
     /// 标准月份与完整桶都是fresh GET，过滤视频只发生在本页，之后严格POST201且保留原生stack。
     @Test func readsFreshMonthsAndCompletePhotosBeforeQuery() async throws {
         let fixture = try SceneHTTPFixture(replies: [.init(status: 200, json: #"[{"timeBucket":"2026-11-01","count":3}]"#),
@@ -260,6 +282,7 @@ struct SceneStackRepositoryTests {
         await #expect(throws: TimelineReadError.staleGeneration) { _ = try await reader.months() }
         await #expect(throws: TimelineReadError.staleGeneration) { _ = try await reader.assets(in: sceneMonth) }
         await #expect(throws: TimelineReadError.staleGeneration) { _ = try await reader.groups(for: []) }
+        await #expect(throws: TimelineReadError.staleGeneration) { _ = try await reader.groupsForTimeline([]) }
         #expect(await fixture.requests.isEmpty)
         await repo.clear()
     }
@@ -299,10 +322,10 @@ private nonisolated func sceneGroup(_ ids: [String]) -> SceneStackGroup {
     .init(id: sceneGroupID, coverID: sceneA, memberIDs: ids)
 }
 
-/// id为合成UUID，stacked仅用于验证官方stack摘要穿过投影后保持原值。
-private nonisolated func sceneAsset(_ id: String, stacked: Bool = false) -> TimelineAssetSummary {
-    .init(id: id, ownerID: sceneUser, capturedAt: .distantPast, uploadedAt: .distantPast,
-          localOffsetHours: 5.5, mediaKind: .image, durationMilliseconds: nil, aspectRatio: 1.5,
+/// id为合成UUID，stacked验证原生stack保留；owner/kind覆盖主Photos混合伙伴/视频范围。
+private nonisolated func sceneAsset(_ id: String, stacked: Bool = false, owner: String = sceneUser, kind: TimelineMediaKind = .image) -> TimelineAssetSummary {
+    .init(id: id, ownerID: owner, capturedAt: .distantPast, uploadedAt: .distantPast,
+          localOffsetHours: 5.5, mediaKind: kind, durationMilliseconds: nil, aspectRatio: 1.5,
           isFavorite: false, visibility: .timeline, livePhotoVideoID: nil,
           stack: stacked ? .init(id: sceneOtherGroupID, assetCount: 2) : nil,
           projectionType: nil, thumbhash: nil, thumbnailRevision: .distantPast)
