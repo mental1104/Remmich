@@ -101,6 +101,14 @@ final class MediaLibraryController {
         savedPhotosLibrary = nil
     }
 
+    #if DEBUG
+        /// searchUITestPipeline是宿主独立内存/拒绝网络的管线；exports仍为隔离临时依赖，不配置真实账号或队列。
+        convenience init(searchUITestPipeline: ImagePipeline, exports: MediaExportController) {
+            self.init(exports: exports)
+            pipeline = searchUITestPipeline
+        }
+    #endif
+
     init(savedPhotosLibrary: SavedPhotosLibrary, scope: MediaAccountScope) {
         self.savedPhotosLibrary = savedPhotosLibrary
         self.scope = scope
