@@ -1,3 +1,10 @@
+## 2026-11-24: Add an isolated native Local Live Photo playback surface
+
+- Source: codex/feature-local-live-photo-playback from44dbafd; upstream remains672f02e, no sync. Add only LocalLivePhotoPlaybackView.swift, focused tests and documentation. Existing remote player, Media/reader/shared domain, server/API/schema, production and workflows remain unchanged; host integration is separately owned and this slice is not user-reachable yet.
+- A real supplied PHLivePhoto uses passive iOS PHLivePhotoView/UIView aspect-fit, current mute preference and existing one-hold-once LivePhotoPlaybackState. Payload/asset/context replacement rebuilds the native child; per-play relay tokens reject retired view/style/events. Release/dismantle revoke delegate before stop/clear and do not fabricate natural completion.
+- Add10 functions/14 cases for state/real container/delegate command lifecycle, sound, replacement and teardown. Empty native-view recording subclasses are not playable-PHLivePhoto proof. Apple public signatures and two-file SwiftFormat0.64.5 format/lint, whitespace checks and peer static review completed on NAS; no Swift/Xcode means compilation/cases UNEXECUTED, and actual payload replacement, Photos playback/sound/device/host fallback remain unverified. See docs/local-live-photo-playback-view.md.
+- No push or CI; revert new source/tests/docs only. No original-media, backup receipt, association persistence or official-client compatibility change.
+
 ## 2026-11-24: Refresh deferred image identity when the active route changes
 
 - Source: local-media-matching80c152c; upstream remains672f02e. Bind the local wrapper image ID to its management generation as well as scope, remote revision and local identity/version. A same-account route change can now start a fresh view/Nuke request instead of coalescing with an invalidated old-context operation; fallback cache keys remain unchanged.
