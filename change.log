@@ -1,3 +1,11 @@
+## 2026-11-24: Read current local photos and video without media networking
+
+- Source: independent codex/feature-local-photo-media-reader from472d8a7; upstream remains672f02e, no upstream synchronization. Add only LocalPhotoMediaReader.swift and its isolated tests plus documentation; no shared MediaLibraryController/Saved Photos, backup, SQLite, server/API, workflow, production, push or CI change.
+- Add @MainActor LocalPhotoMediaReading image/playerItem interfaces using matched LocalPhotoIdentity and caller generation validation. The default public PhotoKit driver uses current representation with network disabled and caller image pixels; Live Photo still can display, but cannot masquerade as an ordinary video. Photos compositions are returned as AVPlayerItem without assuming an original-file URL.
+- Reuse PhotoResourceRead for once-only continuation and actual request-ID cancellation, including the ID-installation race. Reject degraded/errors, re-read identity/modification/authorization/adjustments/dimensions/duration/subtypes, propagate Task/account errors and return nil only for a current local miss. Four-second timeout cancels the native request and permits remote fallback without cancelling the caller.
+- Add13 functions/34 parameterized cases exercising actual reader/gate code over synthetic native callbacks, generated pixels and empty video compositions. Scoped SwiftFormat0.64.5 on2 Swift files and diff checks pass; no Swift/Xcode on NAS, so compilation/runtime/real PhotoKit/cloud-only/iPhone playback remain unverified. Root's actual local-first entry wiring and server-edit gate are separate; Live Photo motion is not implemented.
+- No original export, file mutation, device deletion or backup-completion evidence. Revert the isolated adapter/tests/docs independently without migration; metadata matching remains usable. See docs/local-media-association.md. iPad resize work stays saved and paused.
+
 ## 2026-11-24: Read official metadata for device-local media matching
 
 - Source: codex/feature-local-media-matching from424a22a; upstream remains672f02e. User clarified cloud means Immich: match device Photos with server assets and prefer local display/playback, not merely iCloud backup deduplication.
