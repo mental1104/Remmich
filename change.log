@@ -1,3 +1,10 @@
+## 2026-11-24: Exercise local media metadata through actual URLSession bytes
+
+- Source: codex/test-local-metadata-http fromb79bfa2; upstream remains672f02e, no sync. Only one new test file and docs/log; no production client/decoder/media/PhotoKit/server/raw-schema/workflow, push, CI or deployment change.
+- Add11 functions/28 parameterized cases around real LibraryMutationClient→private URLSession→URLProtocol. Verify exact authenticated prefixed GET sync/ack then fixed POST sync/stream AssetMetadataV1, no reset/ACK write/media paths, fresh repeated reads and empty/invalid no-request behavior. Independent server-shaped golden keeps full opaque Unicode IDs, duplicate candidates and UTF8 transport chunk boundaries.
+- Cover metadata checkpoint early refusal, exact statuses and stream MIME, EOF/partial-final-line/connection-loss refusal, SyncReset and pre-entry/ACK/stream Task/session cancellation. Finite actor scripts, observable real HTTP gates, completion fallback and Mutex/@Sendable capturedRequest transport preserve errors and cancel; no external socket or simulated business success.
+- Actual NAS validation: SwiftFormat0.64.5 scoped format/lint, diff whitespace and static golden/protocol/UTF8 checks. Swift/Xcode unavailable: compilation/tests UNEXECUTED. Running-server HTTP, real Photos and integrated local-first/cache/video/account behavior remain separate unverified acceptance; see docs/local-media-metadata-http-tests.md. Revert test/docs only; no durable data changes.
+
 ## 2026-11-24: Read official metadata for device-local media matching
 
 - Source: codex/feature-local-media-matching from424a22a; upstream remains672f02e. User clarified cloud means Immich: match device Photos with server assets and prefer local display/playback, not merely iCloud backup deduplication.
