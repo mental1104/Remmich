@@ -1,3 +1,9 @@
+## 2026-11-24: Research public native Live Photo positive fixtures
+
+- Source: independent codex/feature-native-live-photo-fixture-research fromf92b1e8413e78855556249d96a7b2eaa64e3bb2b; no upstream sync/product/Tests/server/workflow/production/push/CI change. Documentation-only research uses official Apple API pages, WWDC16/501 and linked official slides.
+- Confirm resource-file PHLivePhoto.request→PHLivePhotoRequestID, PHLivePhotoInfo result keys, cancelRequest and PHAssetResource.assetResources(for:PHLivePhoto), distinct from PHImageManager keys/IDs. Apple explains shared MakerNote/movie UUID and still timed metadata; request docs guarantee exported captured resources. Exact MakerApple17 writer contract, timed-key encoding/minimum valid pair and current Simulator acceptance of an arbitrary synthetic pair remain unproven in inspected primary material.
+- Do not invent a native-positive object/factory, introduce skipped tests or silently fail a future unifiedCI over guessed metadata. No Swift/PhotoKit generation/test was executed. docs/native-live-photo-fixture-research.md records API types, sources and proposed independent metadata/frame/native-object/resource-identity, cancellation and file-lease checks for a later evidence-backed experiment. Current native/final-fresh/device positive gap is retained. Diff check only; documentation can be reverted independently.
+
 ## 2026-11-24: Validate independent remote Live Photo pair identities
 
 - Source: codex/feature-local-live-media from44dbafd; upstream remains672f02e. Existing local-first candidate44dbafd still preloads remote Live Photo motion, so a separate native-motion integration is required before claiming full local Live Photo playback.
