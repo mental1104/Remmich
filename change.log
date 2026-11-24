@@ -1,3 +1,10 @@
+## 2026-11-24: Prove only Live Photo still bytes for read-only matching
+
+- Source: codex/feature-live-photo-still-checksum fromf92b1e8413e78855556249d96a7b2eaa64e3bb2b; upstream remains672f02e, no sync/server/API/Controller/Media/LiveView/backup/SQLite/workflow/production/push/CI change. Extend only LocalMediaChecksum selection and the existing byte-reader's Live preflight.
+- For Live allow exactly one unadjusted originalPhoto/nonRAW-image plus one pairedVideo/video, known version, nil adjustment timestamp and complete aligned descriptors. Still-only/motion-only, RAW/alternate/adjusted/extra/duplicate/unknown resources remain insufficient. Ordinary image/video selection is unchanged. Hash only photo via existing network=false streaming resource reader; entire source/pair descriptors are compared before/after.
+- LocalPhotoChecksumProof digest explicitly proves still display bytes only, never motion, remote pairing, full Live backup or safe cleanup. Dedicated motion proof and independent fresh-pair/SHA1 checks remain mandatory. Never send the Live image PHAsset to forVideo or silently download iCloud/Immich media.
+- Add6 functions/28 declared scenarios with policy positives/negatives and real reader→real SHA1Stream over synthetic photo chunks, changed paired/edited/version/authority checks and partial cloud-only rejection. Keep old incomplete-Live unsupported assertion. Four-file SwiftFormat0.64.5 format/lint, diff, independent37-byte Node SHA1/Base64 and ordinary-policy static comparison pass on NAS. No Swift/Xcode here:28 new tests, actual PhotoKit and device display/playback unexecuted. See docs/local-media-checksum-matching.md; reverting this independent commit needs no data or queue migration.
+
 ## 2026-11-24: Validate independent remote Live Photo pair identities
 
 - Source: codex/feature-local-live-media from44dbafd; upstream remains672f02e. Existing local-first candidate44dbafd still preloads remote Live Photo motion, so a separate native-motion integration is required before claiming full local Live Photo playback.
