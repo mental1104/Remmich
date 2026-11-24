@@ -1,3 +1,9 @@
+## 2026-11-25: Let the backup page explicitly retry reading its saved queue
+
+- Source: independent codex/feature-backup-album-exclusions from5a9c426; upstream remains672f02e, no sync. Only PhotoBackupView plus these backup/compatibility records change; no Controller/domain/worker/API/schema/production/workflow change, push or CI.
+- Add the existing-form action "重新读取备份队列" using the current Controller.load path. Initial opening and explicit reread share one in-page loading guard; disable reread for loading/running/management-busy/no connection, and prevent conflicting scan/resume/task actions while the read is pending. A temporary initial load failure can be retried without closing the sheet. No automatic retry, scan or upload is introduced, and account-scoped draft/recovery semantics stay unchanged.
+- Actual NAS checks: scoped SwiftFormat0.64.5 lint for PhotoBackupView and gitdiff whitespace checks pass. No low-value implementation-mirroring UI test was added; SwiftUI compilation and real interaction remain unverified on NAS. Roll back this view/documentation commit independently without changing saved plans, jobs, receipts or media.
+
 ## 2026-11-25: Keep backup exclusion drafts account-bound and test actual scan persistence
 
 - Source: independent codex/feature-backup-album-exclusions froma1b5ae7; upstream remains672f02e, no sync. The existing314d972/a1b5ae7 selection/journal/UI slice remains outside the integration candidate. No server/API/schema/official-client/production/workflow changes, push, CI or merge todev.
