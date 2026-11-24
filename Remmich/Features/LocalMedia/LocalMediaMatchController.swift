@@ -279,11 +279,12 @@ extension LibraryMutationClient: LocalMediaMatchingReading {}
                         if case let .resolved(cloudID) = snapshot.cloudIdentity,
                            case let .candidate(candidate) = try LocalMediaMatch.resolve(expected: snapshot.identity, snapshot: snapshot, candidates: candidates[cloudID] ?? [])
                         {
-                            let fresh = try await remote.localMediaAsset(candidate.assetID.uuidString)
-                            try validateContext()
-                            if let value = LocalMediaAssociation.verified(remote: fresh, requestedID: candidate.assetID, ownerID: scope.userID, local: snapshot.identity, source: .mobileMetadata) {
+                            if let fresh = try await freshCandidate(candidate.assetID, using: remote, validateContext: validateContext),
+                               let value = LocalMediaAssociation.verified(remote: fresh, requestedID: candidate.assetID, ownerID: scope.userID, local: snapshot.identity, source: .mobileMetadata)
+                            {
                                 accept(value); confirmedRemoteIDs.insert(value.remoteID); confirmed = true
                             } else {
+                                // 确切404只撤销此候选；后面的独立本机字节路径仍可能找到其他有效副本。
                                 removeAssociation(candidate.assetID)
                             }
                         }
@@ -308,9 +309,8 @@ extension LibraryMutationClient: LocalMediaMatchingReading {}
                         for item in hashes {
                             guard let lookup = byID[item.query.id] else { throw LocalMediaMetadataError.invalidMetadata }
                             if case let .existing(id) = lookup.outcome {
-                                let fresh = try await remote.localMediaAsset(id.uuidString)
-                                try validateContext()
-                                if let value = LocalMediaAssociation.verified(remote: fresh, requestedID: id, ownerID: scope.userID, local: item.proof.source.identity,
+                                if let fresh = try await freshCandidate(id, using: remote, validateContext: validateContext),
+                                   let value = LocalMediaAssociation.verified(remote: fresh, requestedID: id, ownerID: scope.userID, local: item.proof.source.identity,
                                                                               source: .checksum, expectedChecksum: item.proof.digest.sha1Base64)
                                 {
                                     accept(value); confirmedRemoteIDs.insert(value.remoteID)
@@ -347,6 +347,25 @@ extension LibraryMutationClient: LocalMediaMatchingReading {}
         }
         task = operation
         return operation
+    }
+
+    /// id是metadata/precheck给出的单个候选；remote必须属于本轮，validateContext先核取消/账号/权限再解释响应。
+    /// 仅确切HTTP404返回nil交调用方撤销该ID并继续；其余错误原样抛出，不能降级成未命中或自动重试。
+    private func freshCandidate(_ id: UUID, using remote: any LocalMediaMatchingReading,
+                                validateContext: @MainActor () throws -> Void) async throws -> LocalMediaRemoteAsset?
+    {
+        try validateContext()
+        let fresh: LocalMediaRemoteAsset
+        do { fresh = try await remote.localMediaAsset(id.uuidString) }
+        catch {
+            try validateContext()
+            if case LibraryWriteError.http(404) = error {
+                return nil
+            }
+            throw error
+        }
+        try validateContext()
+        return fresh
     }
 
     /// run/manager/scope均绑定本次明确操作；expectedAccess开启后禁止在授权范围改变时继续发布旧清单。
