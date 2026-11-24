@@ -1,3 +1,9 @@
+## 2026-11-24: Clarify conditional404 handling versus current NAS400 semantics
+
+- Source: docs-only follow-up on isolated684d987 from44dbafd; no upstream sync/code/server/API/workflow/production/push/CI change. Root intentionally excludes that conditional404 patch from the current candidate as a fix for NAS deletion races.
+- Read-only owning source heads f6d145d/6e1e77e agree on getAssetInfo→AssetService.get→requireAccess and exception filter; the relevant getById method also matches. Missing/denied at access.ts48–51 returns400, and a record disappearing after the access check returns400 at asset.service.ts79–80. Owner ordinary trash may return200/isTrashed:true; generic400 is ambiguous and remains a visible incomplete-scan failure, never a silent no-match.
+-684d987 only helps a server/gateway that actually emits typed404; no specific old version was verified. Do not claim it fixes all current NAS deletion races or use that assumption to include it. Exact source lines/limitations are in docs/local-media-scanning.md; source snapshot /tmp/remmich-get-asset-status-source-20261124-5yN23Y/report.md. No new deleted-asset HTTP, test environment restart, production credentials/photos or test execution occurred. Diff check only for this documentation; revert independently with no state migration.
+
 ## 2026-11-24: Continue local matching after exact fresh-candidate404
 
 - Source: codex/fix-local-match-deleted-candidates from44dbafde3b4645df73de3581c010a682b9774887; upstream remains672f02e, no sync/server/API/SDK/workflow/production/push/CI change. Only candidate detail reads in LocalMediaMatchController use a narrow shared helper.
