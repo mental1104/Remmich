@@ -1,5 +1,7 @@
 # 原生标签树与照片关系管理
 
+后续指定缓存服务镜像 `c15f4ca` 的公开 HTTP 已验证根/子/孙创建、递归改名、删除保照片、逐项重复/权限/部分结果；标签阶段120条断言通过。未执行Swift或当前本地服务源码镜像。完整元数据失败与镜像边界见 [隔离 HTTP 验收](metadata-tags-http-acceptance-20261124.md)。
+
 这是 `codex/feature-asset-metadata-management` 上接续 `40f190d` 的独立标签提交，入口“编辑与管理 → Tags”。保留 Remmich SwiftUI/当前认证通道；没有修改搜索 SDK、服务端、官方 mobile、生产数据或今晚候选，也不触发 CI/push。
 
 ## 核对的官方合同

@@ -1,5 +1,7 @@
 # 原生日期、位置与评分管理
 
+后续真实 HTTP 验收已在指定缓存服务镜像 `c15f4ca` 复现三项派生不稳定：显式时区被地理时区替换、0坐标变null、Rejected=-1变null。即时 PUT200 不能证明最终稳定；这不是当前本地服务源码或Swift执行的结论。详见 [隔离验收证据与边界](metadata-tags-http-acceptance-20261124.md)。保留功能与错误语义，待服务端核当前实现并独立修复/重验。
+
 本独立切片从 `795fd39345528b84b573ebe32e85a63663fa7273` 创建，分支 `codex/feature-asset-metadata-management`。入口是资源详情的“编辑与管理 → Date, location and rating”。沿用 Remmich 的 SwiftUI 表单、当前认证通道及服务器；未修改服务端、官方 mobile、生成 SDK、今晚候选或生产数据。
 
 ## 已核对的真实契约
