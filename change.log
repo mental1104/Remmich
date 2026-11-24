@@ -1,3 +1,11 @@
+## 2026-11-24: Add an executable synthetic native Live Photo experiment
+
+- Source: isolated codex/feature-native-live-photo-fixture-research after0fa7104, basef92b1e8; upstream remains672f02e, no sync. Add only two Tests files and evidence docs; no product/host, official mobile, API/schema, production, private media, workflow, push or CI change.
+- ExifTool-owner Apple/QuickTime implementations plus Apple WWDC/public writer/Photos APIs support a test-only experiment: genuine JPEG MakerApple17, same-UUID3s H264/silent-PCM MOV and a signed-int8(-1) timed marker at1.5s. ImageIO17 mapping and Simulator acceptance remain explicit inferences, not Apple guarantees.
+- SyntheticLivePhotoFixture.make actually encodes/reopens/decodes files, checks UUID/timed tracks, then requires a real non-degraded/non-nil PHLivePhoto request. MainActor lease exposes native/files/identifier/pixels/real input SHA1 and SHA256 receipts with explicit close. Public native resource types are checked; unproven ResourceManager byte access to a reconstructed, non-library object is not required. Cancellation/request-ID races and finite waits use existing Sendable gates; failures retain synthetic files/stage/error receipts and do not skip or fabricate success.
+- Add one two-minute-bounded genuine positive test independently recomputing both input digests, native/resource shape and lease cleanup. Two-file SwiftFormat0.64.5 format/lint, diff and static source checks pass on NAS; no Swift/Xcode, so compilation, generated-pair decoding, PhotoKit/Simulator success, host final-double-fresh/playback and device acceptance are UNVERIFIED. The next unique unified native CI is the planned experiment, not a result.
+- Revert these Tests/docs only; no user files, Photos library, backup proof, associations or server state are changed. See docs/native-live-photo-fixture-research.md.
+
 ## 2026-11-24: Research public native Live Photo positive fixtures
 
 - Source: independent codex/feature-native-live-photo-fixture-research fromf92b1e8413e78855556249d96a7b2eaa64e3bb2b; no upstream sync/product/Tests/server/workflow/production/push/CI change. Documentation-only research uses official Apple API pages, WWDC16/501 and linked official slides.
