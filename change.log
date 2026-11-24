@@ -1,3 +1,10 @@
+## 2026-11-24: Verify checksum-only media lookup through isolated HTTP
+
+- Source: codex/feature-local-media-checksum-matching /288ed84; no server/upstream/workflow/production change, push or CI. Reused trusted cached7310097 image revisionc15f4ca in a new four-container internal project with fresh DB/Valkey/users/synthetic media, not the current parent source build.
+- Actual44 HTTP requests, including22 strictly read-only matching-window requests, prove regular owner photo/video bytes can match without any mobile-app metadata, preserve trash and nonce results, reject foreign detail/no auth and keep sync ack unchanged. Whole experiment has0 media downloads,0 metadata writes,0 ACK/reset. Four uploads and one trash operation were preparation only.
+- Preserve92 recorded assertions:90 pass and2 initial probe expectations contradicted by actual empty500/invalid-hash200 behavior; corrected observations and original failures both remain. Client already rejects malformed digests and avoids empty HTTP; no business gate relaxed. External-library fingerprint/clientChecksum exposure and Photos/Swift/device/UI remain unverified.
+- See docs/local-media-checksum-http-acceptance.md and safe /tmp/remmich-checksum-http-20261124-vENQWd archive. All new project containers/networks/data/env/credentials removed;92 evidence files scanned against5 temporary secrets. Revert this documentation independently; no data migration/recovery needed.
+
 ## 2026-11-24: Add local-current SHA1 fallback and read-only checksum lookup
 
 - Source: codex/feature-local-media-checksum-matching fromb79bfa2; upstream remains672f02e, no upstream/server/SDK/workflow/production change, push or CI. Add independent Domain/Photos hash files and one narrow LibraryMutationClient method; MediaLibraryController/Controller/Worker/SQLite/metadata stream/upload stay untouched.
