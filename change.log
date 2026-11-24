@@ -1,3 +1,10 @@
+## 2026-11-24: Verify ready external-library representatives through official checksum lookup
+
+- Source: isolated follow-up to288ed84/2533f64, no upstream/server/API/workflow/production change or push/CI. A new internal four-container project on trusted cached7310097 revisionc15f4ca uses only3 synthetic JPEG/MP4 files and fresh accounts/DB/Valkey; it is not a current-parent-source service build.
+- Public create/validate/scan discovers an owner external library with no mobile-app metadata. Before readiness all SHA1 queries accept and public checksums differ. Recreate only this test server for its new targetUUID, keep uploads/scan fingerprinting disabled, explicitly start one limit10 batch and observe actual completed/ready3/pending0/1830bytes.
+- Official precheck then selects the JPEG content representative and MP4; each selected fresh public checksum equals independent local SHA1Base64. A duplicate JPEG nonrepresentative retains a path checksum but precheck returns the correct representative. Existing DB trigger/order behavior explains this without direct checksum-column writes or relaxed client validation; repeat IDs/checksums/updatedAt and synthetic original bytes stay stable.
+-53 actual HTTP/33 read-window requests,134 recorded assertions:132 pass and2 corrected harness assumptions retained (omitted isExternal and a read-only search route misclassification).0 media transfers/metadata writes/ACK/reset/direct SQL writes. Full report docs/local-media-external-http-acceptance.md; safe /tmp/remmich-external-match-http-20261124-9GUDyN evidence. Project resources/data/env/credentials removed;113 files scanned against5 secrets. Real NAS readiness, current service source, Swift/Photos and device display/playback remain unverified; no backup/cleanup confirmation.
+
 ## 2026-11-24: Verify checksum-only media lookup through isolated HTTP
 
 - Source: codex/feature-local-media-checksum-matching /288ed84; no server/upstream/workflow/production change, push or CI. Reused trusted cached7310097 image revisionc15f4ca in a new four-container internal project with fresh DB/Valkey/users/synthetic media, not the current parent source build.
