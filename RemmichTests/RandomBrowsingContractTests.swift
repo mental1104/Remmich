@@ -79,8 +79,9 @@
                 await fixture.http.release()
                 await old.value
                 await fixture.http.waitForResponderExit()
+                await fixture.http.waitForHeldStop()
                 #expect(store.assets.map(\.id) == [randomB] && !store.isLoading && store.error == nil)
-                #expect(await fixture.http.stoppedRequests > 0)
+                #expect(await fixture.http.heldRequestWasStopped)
                 try await fixture.assertRequests(2)
             } onCancel: { Task { await fixture.http.stop() } }
             await fixture.http.stop()
@@ -109,14 +110,18 @@
                     }
                     let endpoint = kind.contains("endpoint") ? account.apiURL.appending(path: "retired-route") : account.apiURL
                     await fixture.repository.configure(session: account, activeEndpoint: endpoint)
-                    if !kind.hasPrefix("repo-") { store.invalidate() }
+                    if !kind.hasPrefix("repo-") {
+                        store.invalidate()
+                    }
                 }
                 await fixture.http.release()
                 await task.value
                 await fixture.http.waitForResponderExit()
                 #expect(store.assets.map(\.id) == (["account", "endpoint"].contains(kind) ? [] : [randomA]))
                 #expect(!store.isLoading && store.error == nil && store.wasCancelled == (kind == "stop"))
-                if ["account", "endpoint"].contains(kind) { #expect(!store.hasLoaded) }
+                if ["account", "endpoint"].contains(kind) {
+                    #expect(!store.hasLoaded)
+                }
                 try await fixture.assertRequests(2)
             } onCancel: { Task { await fixture.http.stop() } }
             await fixture.http.stop()
@@ -144,7 +149,9 @@
             await viewer.start()
             #expect(viewer.assets.map(\.id) == (ordering == .sourceOrder ? [randomA, randomB, randomC] : [randomD, randomB, randomC, randomA]))
             // 默认日期顺序中原选中项是末尾，start自然预取邻桶；来源顺序在明确选到末尾后才需要邻桶。
-            if ordering == .sourceOrder { await viewer.select(randomC) }
+            if ordering == .sourceOrder {
+                await viewer.select(randomC)
+            }
             #expect(loaded == [bucket, neighbor])
             #expect(viewer.assets.map(\.id) == (ordering == .sourceOrder ? [randomA, randomB, randomC, randomD] : [randomD, randomB, randomC, randomA]))
             #expect(viewer.selectedAssetID == (ordering == .sourceOrder ? randomC : randomA))
@@ -175,7 +182,9 @@
     }
 
     /// values是完整合成官方资产JSON；仅连接数组，不重新排序或模拟业务筛选。
-    private nonisolated func randomPhotosJSON(_ values: [String]) -> String { "[" + values.joined(separator: ",") + "]" }
+    private nonisolated func randomPhotosJSON(_ values: [String]) -> String {
+        "[" + values.joined(separator: ",") + "]"
+    }
 
     /// 本测试独占会话/host和真实repo；SDK注入沿用已有DEBUG搜索入口，Release构造不变。
     @MainActor private final class RandomBrowsingFixture {
@@ -223,6 +232,7 @@
 
     /// 从实际URLSession请求捕获不可变Sendable字节，限1MiB；既支持httpBody也支持SDK流。
     private nonisolated struct RandomBrowsingRequest: Sendable {
+        let id = UUID()
         let method: String
         let url: URL
         let authorization: String?
@@ -233,14 +243,19 @@
         init(_ request: URLRequest) throws {
             method = try #require(request.httpMethod); url = try #require(request.url)
             authorization = request.value(forHTTPHeaderField: "Authorization"); contentType = request.value(forHTTPHeaderField: "Content-Type")
-            if let body = request.httpBody { self.body = body; return }
+            if let body = request.httpBody {
+                guard body.count <= 1_000_000 else { throw URLError(.dataLengthExceedsMaximum) }
+                self.body = body; return
+            }
             let stream = try #require(request.httpBodyStream)
             stream.open(); defer { stream.close() }
             var data = Data(); var buffer = [UInt8](repeating: 0, count: 4096)
             while true {
                 let count = stream.read(&buffer, maxLength: buffer.count)
                 guard count >= 0 else { throw URLError(.cannotDecodeRawData) }
-                if count == 0 { break }
+                if count == 0 {
+                    break
+                }
                 guard data.count + count <= 1_000_000 else { throw URLError(.dataLengthExceedsMaximum) }
                 data.append(contentsOf: buffer.prefix(count))
             }
@@ -259,7 +274,9 @@
     private actor RandomBrowsingHTTP {
         private var replies: [RandomBrowsingReply]
         private(set) var requests: [RandomBrowsingRequest] = []
-        private(set) var stoppedRequests = 0
+        private var stoppedIDs: Set<UUID> = []
+        private var heldRequestID: UUID?
+        private var heldStop: CheckedContinuation<Void, Never>?
         private var gate: CheckedContinuation<Void, Never>?
         private var entered: CheckedContinuation<Bool, Never>?
         private var responderExit: CheckedContinuation<Void, Never>?
@@ -267,7 +284,9 @@
         private var finished = false
 
         /// replies不得隐形补充；多余请求明确失败并唤醒等待者。
-        init(replies: [RandomBrowsingReply]) { self.replies = replies }
+        init(replies: [RandomBrowsingReply]) {
+            self.replies = replies
+        }
 
         /// request为实际HTTP快照；消费一条预期响应，held仅暂停返回，不模拟SDK取消逻辑。
         func response(_ request: RandomBrowsingRequest) async throws -> RandomBrowsingReply {
@@ -275,27 +294,51 @@
             guard !replies.isEmpty else { operationFinished(); throw URLError(.badServerResponse) }
             let reply = replies.removeFirst()
             if reply.held {
+                heldRequestID = request.id
                 await withCheckedContinuation { gate = $0; entered?.resume(returning: true); entered = nil }
                 didReturn = true; responderExit?.resume(); responderExit = nil
             }
             return reply
         }
 
-        /// 只记录URLSession真正stopLoading事件，不将Store置cancel标志当底层取消证据。
-        func stopped() { stoppedRequests += 1 }
+        /// id来自实际协议请求；只记录URLSession真正stopLoading，不将新请求结束当成旧请求取消。
+        func stopped(_ id: UUID) {
+            stoppedIDs.insert(id)
+            if heldRequestID == id {
+                heldStop?.resume(); heldStop = nil
+            }
+        }
+
+        var heldRequestWasStopped: Bool {
+            heldRequestID.map { stoppedIDs.contains($0) } ?? false
+        }
+
+        /// 等同一旧请求收到stop；URLSession完成与协议取消事件可能来自不同队列。
+        func waitForHeldStop() async {
+            guard !heldRequestWasStopped else { return }
+            await withCheckedContinuation { heldStop = $0 }
+        }
 
         /// 请求失败或操作提前结束时唤醒等待者，避免错误编码被挂起掩盖。
-        func operationFinished() { finished = true; entered?.resume(returning: false); entered = nil }
+        func operationFinished() {
+            finished = true; entered?.resume(returning: false); entered = nil
+        }
 
         /// 返回是否已进入实际HTTP门；没有睡眠来猜测Task调度。
         func waitForHeld() async -> Bool {
-            if gate != nil { return true }
-            if finished { return false }
+            if gate != nil {
+                return true
+            }
+            if finished {
+                return false
+            }
             return await withCheckedContinuation { entered = $0 }
         }
 
         /// 释放唯一旧响应；测试随后必须等真实响应器与调用Task都退出。
-        func release() { gate?.resume(); gate = nil }
+        func release() {
+            gate?.resume(); gate = nil
+        }
 
         /// 确保迟到响应器已经返回，不能只等被取消的URLSession Task就宣称旧响应被处理。
         func waitForResponderExit() async {
@@ -304,52 +347,71 @@
         }
 
         /// 无论断言/取消是否成功都释放门闩与等待者；仅影响本测试actor。
-        func stop() { operationFinished(); release(); responderExit?.resume(); responderExit = nil }
+        func stop() {
+            operationFinished(); release(); responderExit?.resume(); responderExit = nil
+            heldStop?.resume(); heldStop = nil
+        }
     }
 
     /// 配置专用URLProtocol拦截全部请求；注册host以Mutex保护，不替换全局URLSession或访问真实网络。
     private final nonisolated class RandomBrowsingProtocol: URLProtocol, @unchecked Sendable {
         private static let fixtures = Mutex<[String: RandomBrowsingHTTP]>([:])
-        private let state = Mutex<(stopped: Bool, task: Task<Void, Never>?, fixture: RandomBrowsingHTTP?)>((false, nil, nil))
+        private let state = Mutex<(stopped: Bool, task: Task<Void, Never>?, fixture: RandomBrowsingHTTP?, requestID: UUID?)>((false, nil, nil, nil))
 
         /// host仅属于本测试，fixture为有限脚本；并行测试不共享响应序列。
-        static func install(_ fixture: RandomBrowsingHTTP, host: String) { fixtures.withLock { $0[host] = fixture } }
+        static func install(_ fixture: RandomBrowsingHTTP, host: String) {
+            fixtures.withLock { $0[host] = fixture }
+        }
 
         /// 只移除当前测试host，其他会话不受影响。
-        static func remove(host: String) { _ = fixtures.withLock { $0.removeValue(forKey: host) } }
+        static func remove(host: String) {
+            _ = fixtures.withLock { $0.removeValue(forKey: host) }
+        }
 
         /// 配置会话的任何意外host也要拦截并失败，不允许socket回源。
-        override class func canInit(with _: URLRequest) -> Bool { true }
+        override class func canInit(with _: URLRequest) -> Bool {
+            true
+        }
 
         /// 保留原始SDK请求供独立字节断言，不重写路径/JSON/身份。
-        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+            request
+        }
 
         /// 捕获Sendable快照后异步取得HTTP响应；真实stop或Task取消后禁止任何迟到成功/失败回调。
         override func startLoading() {
             do {
                 let captured = try RandomBrowsingRequest(request)
                 let fixture = try #require(Self.fixtures.withLock { $0[captured.url.host ?? ""] })
+                // gate可能在Task创建后立刻进入；先登记身份，stopLoading即使抢先调度也能归属到旧请求。
+                state.withLock { $0.fixture = fixture; $0.requestID = captured.id }
                 let task = Task { @Sendable [weak self, captured, fixture] in
                     do {
                         let reply = try await fixture.response(captured)
-                        guard let self, !Task.isCancelled, !state.withLock({ $0.stopped }) else { return }
+                        guard let self, !Task.isCancelled, !self.state.withLock({ $0.stopped }) else { return }
                         let response = try #require(HTTPURLResponse(url: captured.url, statusCode: reply.status, httpVersion: nil, headerFields: ["Content-Type": "application/json"]))
                         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
                         client?.urlProtocol(self, didLoad: Data(reply.json.utf8))
                         client?.urlProtocolDidFinishLoading(self)
                     } catch {
-                        guard let self, !Task.isCancelled, !state.withLock({ $0.stopped }) else { return }
+                        guard let self, !Task.isCancelled, !self.state.withLock({ $0.stopped }) else { return }
                         client?.urlProtocol(self, didFailWithError: error)
                     }
                 }
-                state.withLock { $0.task = task; $0.fixture = fixture; if $0.stopped { task.cancel() } }
+                state.withLock {
+                    $0.task = task; if $0.stopped {
+                        task.cancel()
+                    }
+                }
             } catch { client?.urlProtocol(self, didFailWithError: error) }
         }
 
         /// URLSession实际取消下层任务；不在锁中await，响应器gate仍由测试精确释放。
         override func stopLoading() {
-            let fixture = state.withLock { value in value.stopped = true; value.task?.cancel(); return value.fixture }
-            if let fixture { Task { await fixture.stopped() } }
+            let context = state.withLock { value in value.stopped = true; value.task?.cancel(); return (value.fixture, value.requestID) }
+            if let fixture = context.0, let id = context.1 {
+                Task { await fixture.stopped(id) }
+            }
         }
     }
 #endif
