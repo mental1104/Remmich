@@ -28,6 +28,13 @@ final class LibraryManagementController {
         self.configurationFactory = configurationFactory
     }
 
+    /// 返回绑定当前已验证会话的只读结果客户端，不占写入busy；调用方仍须在每个await后核对generation。
+    /// 换号/端点会由configure取消共享私有会话；尚未连接时明确失败，不构造公开网络回源。
+    func photoAIResults() throws -> PhotoAIResultsClient {
+        guard let client else { throw PhotoAIResultsError.unavailable }
+        return client.photoAIResults()
+    }
+
     /// session/endpoint为当前已验证上下文；任一变化使旧操作失效，缺省值清除通道。
     func configure(session: AccountSession?, endpoint: URL?) {
         guard account != session || client?.apiURL != endpoint else { return }

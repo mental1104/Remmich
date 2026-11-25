@@ -201,6 +201,11 @@ final nonisolated class LibraryMutationClient: Sendable {
         session.invalidateAndCancel()
     }
 
+    /// 仅读取当前账号已有AI结果；复用私有会话与鉴权，不创建聊天/生成通道或第二套凭据生命周期。
+    func photoAIResults() -> PhotoAIResultsClient {
+        PhotoAIResultsClient(apiURL: apiURL, token: token, session: session)
+    }
+
     /// id为元数据或本机checksum找到的候选；真实GET200状态用于校验账号、版本、offline/trash和服务端编辑。
     /// 只读取资产信息；仅HTTP400且精确JSON拒绝正文抛LocalMediaCandidateError，其余错误保留原语义。
     func localMediaAsset(_ id: String) async throws -> LocalMediaRemoteAsset {
