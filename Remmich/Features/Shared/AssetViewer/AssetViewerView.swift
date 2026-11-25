@@ -54,6 +54,9 @@ struct AssetViewerView: View {
     @State private var zoomedAssetID: String?
     @State private var chromeVisible = true
     @State private var showsManagement = false
+    @State private var showsCopilot = false
+    @State private var copilotAssetID: String?
+    @State private var photoCopilot = PhotoCopilotStore()
     @State private var viewerRefresh = AssetViewerRefreshController()
     @State private var showsInfo = false
     @State private var detailStates: [String: AssetViewerDetailState] = [:]
@@ -567,6 +570,16 @@ struct AssetViewerView: View {
                         Task { await loadAssetDetail(asset.id) }
                         refreshFromServer(afterEdit: false)
                     }
+                }
+            }
+            .sheet(isPresented: $showsCopilot) {
+                if let copilotAssetID {
+                    PhotoCopilotView(assetID: copilotAssetID, controller: media.management, store: photoCopilot)
+                }
+            }
+            .onChange(of: session.selectedAssetID) { _, current in
+                if copilotAssetID != current {
+                    photoCopilot.close(); showsCopilot = false
                 }
             }
     }
@@ -1789,6 +1802,14 @@ struct AssetViewerView: View {
 
                 Spacer(minLength: 12)
 
+                if media.savedPhotosLibrary == nil, media.management.client != nil,
+                   let asset = session.selectedAsset, asset.mediaKind == .image, UUID(uuidString: asset.id) != nil
+                {
+                    // 只在真实服务器IMAGE上显式打开；Live只用静态主体，不改媒体/本机优先管线或预创建模型会话。
+                    glassActionButton(systemImage: "sparkles", label: "Photo Copilot",
+                                      identifier: "asset-viewer-copilot", enabled: true)
+                    { copilotAssetID = asset.id; showsCopilot = true }
+                }
                 if media.management.client != nil {
                     glassActionButton(systemImage: "slider.horizontal.3", label: "编辑与管理",
                                       identifier: "asset-viewer-manage", enabled: true) { showsManagement = true }

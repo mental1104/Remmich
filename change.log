@@ -1,3 +1,8 @@
+## 2026-11-25: Park the unfinished Photo Copilot chat prototype outside the candidate
+
+- Source: codex/feature-photo-copilot-ui from0d5b4d4, no upstream sync. User now limits AI to reading existing ingested results; question/chat entry is explicitly deferred. Stop implementation immediately and retain these drafts only for review, not candidate integration.
+- Preserve new Store/View and the thin Viewer entry as unfinished source; DTO/SSE/client dependency is still on another branch and is not picked here. No Store tests, Swift compilation, HTTP/model/UI/device run or functional-completion claim. Actual three-file SwiftFormat and diff checks only; no push/CI/dev/parentpin/production/server/SDK changes. See docs/photo-copilot-chat-parked.md.
+
 ## 2026-11-25: Freeze the first five development stages in one candidate
 
 - Source: codex/integrate-remmich-management at3e18319, normal merge0d30e95. Retain all management/iPad/browsing slices, traceable RAW pickaf5c22a, network73d6f10 and actual automatic organization/processing lease bridge. Product source merges automatically; both additive record histories remain. Upstream672f02e/serverv3.4.2 unchanged; no upstream sync or API/database/official-client contract change.

@@ -1,5 +1,7 @@
 # Client and server maintenance
 
+Unfinished Photo Copilot chat Store/View/Viewer drafts from0d5b4d4 are parked on an isolated branch after the user restricted current AI work to read-only ingested results. They are not a candidate feature, lack the separate DTO/client dependency and have no Swift/HTTP/UI/model/device or Store-test evidence. No push/CI/dev/parentpin/production change. Do not integrate the question entry; see [parked boundary](photo-copilot-chat-parked.md).
+
 ## First-five development candidate, 2026-11-25
 
 The combined candidate now contains network73d6f10 and automatic processing0d30e95 over management/RAW3e18319. Development1–5 is100%;6/7 remains0% (71.4% equal-weight total), with runtime acceptance deferred. Whole-range NAS lint passes0/459 with1 existing skip, four Bash syntax checks and diff pass. Newly added Swift tests and real devices remain unexecuted;29d searchCI45556521240 still has two unresolved phone-panel failures. No new macOS chain, API/server/official-mobile/production change or parentgitlink promotion. See [the exact scope and verification limits](first-five-development-candidate.md); older per-slice “not integrated” statements below are historical snapshots.
