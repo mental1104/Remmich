@@ -54,6 +54,8 @@ struct AssetViewerView: View {
     @State private var zoomedAssetID: String?
     @State private var chromeVisible = true
     @State private var showsManagement = false
+    @State private var showsAIResults = false
+    @State private var aiResultsAssetID: String?
     @State private var viewerRefresh = AssetViewerRefreshController()
     @State private var showsInfo = false
     @State private var detailStates: [String: AssetViewerDetailState] = [:]
@@ -569,6 +571,13 @@ struct AssetViewerView: View {
                     }
                 }
             }
+            .sheet(isPresented: $showsAIResults) {
+                if let aiResultsAssetID {
+                    NavigationStack {
+                        PhotoAIResultsView(assetID: aiResultsAssetID, controller: media.management, isSheet: true)
+                    }
+                }
+            }
     }
 
     /// 原有启动、视频、地点与详情任务保持修饰顺序和task身份；返回类型与主体/观察器分开推断。
@@ -640,6 +649,10 @@ struct AssetViewerView: View {
     private var viewerObservation: some View {
         viewerLoading
             .onChange(of: session.selectedAssetID) { _, newAssetID in
+                // 结果只绑定显式打开的那张照片；换图关闭旧页，其GET由结果页退役，不触发分析或原片读取。
+                if aiResultsAssetID != newAssetID {
+                    showsAIResults = false
+                }
                 viewerRefresh.cancel()
                 interactiveMapFrame = nil
                 infoScrollDismissalBlocked = false
@@ -667,7 +680,7 @@ struct AssetViewerView: View {
                 }
             }
             .onChange(of: locations?.namespace) { _, _ in interactiveMapFrame = nil }
-            .onChange(of: media.management.generation) { _, _ in viewerRefresh.cancel() }
+            .onChange(of: media.management.generation) { _, _ in viewerRefresh.cancel(); showsAIResults = false }
             .onChange(of: isDismissing) {
                 _, value in if value {
                     viewerRefresh.cancel()
@@ -1789,6 +1802,15 @@ struct AssetViewerView: View {
 
                 Spacer(minLength: 12)
 
+                if media.savedPhotosLibrary == nil, let client = media.management.client,
+                   let asset = session.selectedAsset, asset.mediaKind == .image, UUID(uuidString: asset.id) != nil,
+                   let owner = UUID(uuidString: asset.ownerID), owner == UUID(uuidString: client.userID)
+                {
+                    // 仅本人服务器IMAGE提供已有结果入口；后端GET仍逐次fresh核权限，没有提问/生成或本机Photos调用。
+                    glassActionButton(systemImage: "doc.text.image", label: "已入库 AI 结果",
+                                      identifier: "asset-viewer-ai-results", enabled: true)
+                    { aiResultsAssetID = asset.id; showsAIResults = true }
+                }
                 if media.management.client != nil {
                     glassActionButton(systemImage: "slider.horizontal.3", label: "编辑与管理",
                                       identifier: "asset-viewer-manage", enabled: true) { showsManagement = true }

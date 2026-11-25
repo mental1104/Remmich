@@ -78,6 +78,16 @@ struct LibraryView: View {
                             if showsOnDeviceCard {
                                 onDeviceLink
                             }
+                            if let media, media.management.client != nil {
+                                // 只发现当前账号已有项目；进入后显式GET，不在Library预加载报告或触发模型。
+                                LibraryHubLink {
+                                    PhotoAIProjectsView(controller: media.management)
+                                } label: {
+                                    LibraryCollectionCard(title: "已入库 AI 结果", symbol: "doc.text.image", appearance: .glass) { EmptyView() }
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("library-ai-results")
+                            }
                             if let collectionSource, let media, let assetDetails {
                                 collectionCard(.recentlyTaken, source: collectionSource, media: media, assetDetails: assetDetails)
                                 collectionCard(.recentlyAdded, source: collectionSource, media: media, assetDetails: assetDetails)
