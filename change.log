@@ -1,3 +1,9 @@
+## 2026-11-25: Park the incomplete Photo Copilot chat draft
+
+- Source: codex/feature-photo-copilot-client from0d5b4d4, no upstream sync. The user now limits AI to stored result reads; stop chat work immediately. Save four new DTO/SSE/client/helper files for review only, without factory, Store/UI/Viewer, script or test implementation. This branch must not enter the current candidate or seed the read-only client.
+- Scoped format/diff only; Swift/HTTP/SSE/model/device execution remains UNVERIFIED. Root's21 existing backend contract tests do not validate this Swift draft. No new feature completion is claimed and no continued chat implementation is authorized here. See docs/photo-copilot-chat-parked.md.
+- No push/CI/dev merge/parent pin/server/production action. Preserve the isolated draft rather than reset/delete/stash; future chat activation needs a new scope decision and validation.
+
 ## 2026-11-25: Freeze the first five development stages in one candidate
 
 - Source: codex/integrate-remmich-management at3e18319, normal merge0d30e95. Retain all management/iPad/browsing slices, traceable RAW pickaf5c22a, network73d6f10 and actual automatic organization/processing lease bridge. Product source merges automatically; both additive record histories remain. Upstream672f02e/serverv3.4.2 unchanged; no upstream sync or API/database/official-client contract change.

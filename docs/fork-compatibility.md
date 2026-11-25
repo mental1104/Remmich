@@ -1,5 +1,7 @@
 # Client and server maintenance
 
+Photo Copilot chat draft from0d5b4d4 is PARKED and must not be merged into the current candidate. The user now requests stored AI result reads only. Four unconnected DTO/SSE/client/helper files are saved locally; no factory/UI/Viewer/tests or model requests exist. Formatting/diff are the only checks; Swift/runtime remains unverified. See [parked scope](photo-copilot-chat-parked.md).
+
 ## First-five development candidate, 2026-11-25
 
 The combined candidate now contains network73d6f10 and automatic processing0d30e95 over management/RAW3e18319. Development1–5 is100%;6/7 remains0% (71.4% equal-weight total), with runtime acceptance deferred. Whole-range NAS lint passes0/459 with1 existing skip, four Bash syntax checks and diff pass. Newly added Swift tests and real devices remain unexecuted;29d searchCI45556521240 still has two unresolved phone-panel failures. No new macOS chain, API/server/official-mobile/production change or parentgitlink promotion. See [the exact scope and verification limits](first-five-development-candidate.md); older per-slice “not integrated” statements below are historical snapshots.
