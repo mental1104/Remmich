@@ -5,6 +5,18 @@ import Testing
 /// 真实SQLite与合成磁盘资源经过实际worker，检查上传副作用前的检查点、完整配对、未知结果停止及取消。
 @Suite("Persistent foreground backup worker")
 struct PhotoBackupWorkerTests {
+    @Test @MainActor func deniesUnpreflightedWorkBeforeOriginalAccess() async throws {
+        let fixture = try await BackupWorkerFixture(kind: .photo)
+        defer { fixture.removeFiles() }
+        let transport = fixture.transport()
+        await #expect(throws: PhotoBackupContinuityError.self) {
+            try await fixture.worker.run(scope: fixture.scope, userID: "synthetic", allowCloud: true, client: transport,
+                                         preflightedJobIDs: [], validateContext: {}, progress: { _, _ in })
+        }
+        #expect(await transport.uploads == 0)
+        #expect(!FileManager.default.fileExists(atPath: fixture.exportDirectory.path))
+    }
+
     /// Live Photo两次上传和主体/动态最终回读分别只能看到已落盘的motion/primary/verifying阶段。
     @Test @MainActor func persistsEachCheckpointAndVerifiesTheCompletePair() async throws {
         let fixture = try await BackupWorkerFixture(kind: .livePhoto)
@@ -12,7 +24,7 @@ struct PhotoBackupWorkerTests {
         let digest = Data(repeating: 7, count: 20).base64EncodedString()
         let transport = fixture.transport(checksum: digest)
         let result = try await fixture.worker.run(scope: fixture.scope, userID: "synthetic", allowCloud: false,
-                                                  client: transport, validateContext: {}, progress: { _, _ in })
+                                                  client: transport, preflightedJobIDs: fixture.jobIDs, validateContext: {}, progress: { _, _ in })
         let restored = try await fixture.store.loadPhotoBackups(scope: fixture.scope)
         #expect(result.completed == 1 && result.failed == 0 && !result.stopped)
         #expect(restored.jobs.first?.stage == .completed)
@@ -31,7 +43,7 @@ struct PhotoBackupWorkerTests {
         defer { fixture.removeFiles() }
         let transport = fixture.transport(motionResponse: response)
         let result = try await fixture.worker.run(scope: fixture.scope, userID: "synthetic", allowCloud: false,
-                                                  client: transport, validateContext: {}, progress: { _, _ in })
+                                                  client: transport, preflightedJobIDs: fixture.jobIDs, validateContext: {}, progress: { _, _ in })
         let journal = try await fixture.store.loadPhotoBackups(scope: fixture.scope)
         #expect(result.completed == 0 && result.failed == 1 && result.stopped)
         #expect(journal.jobs.map(\.stage) == [.failed, .paused])
@@ -48,7 +60,7 @@ struct PhotoBackupWorkerTests {
         defer { fixture.removeFiles() }
         let transport = fixture.transport(motionResponse: .archived)
         let result = try await fixture.worker.run(scope: fixture.scope, userID: "synthetic", allowCloud: false,
-                                                  client: transport, validateContext: {}, progress: { _, _ in })
+                                                  client: transport, preflightedJobIDs: fixture.jobIDs, validateContext: {}, progress: { _, _ in })
         #expect(result.completed == 1 && result.failed == 0 && !result.stopped)
         #expect(try await fixture.store.loadPhotoBackups(scope: fixture.scope).jobs.first?.stage == .completed)
         #expect(await transport.assetReads == [fixture.primaryID.uuidString, fixture.motionID.uuidString])
@@ -61,7 +73,7 @@ struct PhotoBackupWorkerTests {
         defer { fixture.removeFiles() }
         let transport = fixture.transport(mismatch: !network, networkFailure: network)
         let result = try await fixture.worker.run(scope: fixture.scope, userID: "synthetic", allowCloud: false,
-                                                  client: transport, validateContext: {}, progress: { _, _ in })
+                                                  client: transport, preflightedJobIDs: fixture.jobIDs, validateContext: {}, progress: { _, _ in })
         let journal = try await fixture.store.loadPhotoBackups(scope: fixture.scope)
         #expect(result.completed == 0 && result.failed == 1 && result.stopped)
         #expect(journal.jobs.map(\.stage) == [.failed, .paused])
@@ -77,7 +89,7 @@ struct PhotoBackupWorkerTests {
         let transport = fixture.transport(held: true)
         let task = Task {
             try await fixture.worker.run(scope: fixture.scope, userID: "synthetic", allowCloud: false,
-                                         client: transport, validateContext: {}, progress: { _, _ in })
+                                         client: transport, preflightedJobIDs: fixture.jobIDs, validateContext: {}, progress: { _, _ in })
         }
         let observer = Task { _ = await task.result; await transport.workerFinished() }
         defer { observer.cancel() }
@@ -98,7 +110,7 @@ struct PhotoBackupWorkerTests {
         defer { fixture.removeFiles() }
         let transport = fixture.transport()
         let result = try await fixture.worker.run(scope: fixture.scope, userID: "synthetic", allowCloud: false,
-                                                  client: transport, validateContext: {}, progress: { _, _ in })
+                                                  client: transport, preflightedJobIDs: fixture.jobIDs, validateContext: {}, progress: { _, _ in })
         #expect(result.completed == 1 && result.duplicates == 1 && result.failed == 0)
         #expect(await transport.observedStages == [.uploadingPrimary, .verifying])
         #expect(await transport.hiddenFlags == [false])
@@ -112,7 +124,7 @@ struct PhotoBackupWorkerTests {
         let transport = fixture.transport(held: true)
         let context = BackupWorkerContext()
         let task = Task {
-            try await fixture.worker.run(scope: fixture.scope, userID: "synthetic", allowCloud: false, client: transport,
+            try await fixture.worker.run(scope: fixture.scope, userID: "synthetic", allowCloud: false, client: transport, preflightedJobIDs: fixture.jobIDs,
                                          validateContext: {
                                              if !context.current {
                                                  throw LibraryWriteError.changedAccount
@@ -149,6 +161,7 @@ struct PhotoBackupWorkerTests {
     let scope: MediaAccountScope
     let store: SQLiteLibraryIndexStore
     let worker: PhotoBackupWorker
+    let jobIDs: Set<UUID>
     let motionID = UUID()
     let primaryID = UUID()
     let exportDirectory: URL
@@ -167,6 +180,7 @@ struct PhotoBackupWorkerTests {
         var journal = PhotoBackupJournal(namespace: scope.cacheNamespace)
         try journal.enqueue([.init(localID: "first", modifiedAt: nil, kind: kind)] + (secondJob ? [.init(localID: "second", modifiedAt: nil, kind: .photo)] : []))
         try await store.savePhotoBackups(journal, scope: scope)
+        jobIDs = Set(journal.jobs.map(\.id))
         worker = PhotoBackupWorker(store: store, exporter: SyntheticBackupExporter(directory: exportDirectory, store: store, scope: scope))
     }
 

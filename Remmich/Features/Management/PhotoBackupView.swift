@@ -1,6 +1,6 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// 当前账号的持久前台备份入口；扫描与上传分开确认，离开前台只暂停，不删除手机或服务器资源。
 struct PhotoBackupView: View {
     let controller: LibraryManagementController
     @Environment(\.dismiss) private var dismiss
@@ -9,14 +9,13 @@ struct PhotoBackupView: View {
     @State private var albumSync: PhotoBackupAlbumSyncController
     @State private var albumAutomation: PhotoBackupAlbumAutomation
     @State private var loadingQueue = false
-    @State private var queueReadTask: Task<Void, Never>?
-    @State private var confirmsResume = false
+    @State private var pageTask: Task<Void, Never>?
+    @State private var starting = false
+    @State private var pauseTask: Task<Void, Never>?
+    @State private var importingHistory = false
     @State private var retryID: UUID?
-    @State private var resumesUnattempted = false
     @State private var confirmationOwner: UUID?
 
-    /// controller提供当前鉴权通道，backup由Media统一持有，页面草稿/手动任务与前台自动化共享同一持久队列事实。
-    /// albumSync/albumAutomation同由Media持有；页面只借用，关闭页面不能销毁正在运行的自动规则。
     init(controller: LibraryManagementController, backup: PhotoBackupController, albumSync: PhotoBackupAlbumSyncController, albumAutomation: PhotoBackupAlbumAutomation) {
         self.controller = controller
         _backup = State(initialValue: backup)
@@ -24,208 +23,374 @@ struct PhotoBackupView: View {
         _albumAutomation = State(initialValue: albumAutomation)
     }
 
+    private var accountLoaded: Bool {
+        backup.hasCurrentAccount(using: controller)
+    }
+
+    private var visibleJobs: [PhotoBackupJob] {
+        accountLoaded ? backup.jobs : []
+    }
+
+    private var working: Bool {
+        (accountLoaded && backup.running) || starting
+    }
+
+    private var blocked: Bool {
+        loadingQueue || starting || backup.running || backup.configuringAutomatic || controller.busy
+    }
+
+    private var issueCount: Int {
+        guard accountLoaded else { return 0 }
+        return backup.unattemptedSummary.failed + backup.unattemptedSummary.attemptedOrUnconfirmed
+    }
+
+    private var title: String {
+        if loadingQueue {
+            return "正在读取备份"
+        }
+        if controller.client == nil {
+            return "连接服务器后开始"
+        }
+        if !accountLoaded {
+            return "备份记录尚未读取"
+        }
+        if accountLoaded, backup.checkingHistory {
+            return "正在核查已有备份"
+        }
+        if working {
+            return backup.total == 0 ? "正在检查相簿" : "正在备份"
+        }
+        if backup.selected.isEmpty {
+            return "选择要备份的相簿"
+        }
+        if backup.requiresSelectionScan {
+            return "准备好备份"
+        }
+        if visibleJobs.contains(where: { $0.stage == .paused }) {
+            return "备份已暂停"
+        }
+        if issueCount > 0 {
+            return "部分项目需要查看"
+        }
+        if !visibleJobs.isEmpty, visibleJobs.allSatisfy({ $0.stage == .completed || $0.stage == .existing }) {
+            return "备份已就绪"
+        }
+        return "准备好备份"
+    }
+
+    private var albumSummary: String {
+        guard accountLoaded else { return "尚未读取" }
+        guard !backup.selected.isEmpty else { return "尚未选择" }
+        let names = backup.selected.sorted().compactMap { id in backup.albums.first { $0.id == id }?.title ?? albumSync.titles[id] }
+        if names.count == 1, backup.selected.count == 1 {
+            return names[0]
+        }
+        return "已选 \(backup.selected.count) 个相簿" + (backup.excluded.isEmpty ? "" : "，排除 \(backup.excluded.count) 个")
+    }
+
+    private var automaticSummary: String {
+        guard accountLoaded else { return "尚未读取" }
+        if backup.requiresSelectionScan, backup.foregroundAutomaticEnabled || backup.backgroundAutomaticEnabled {
+            return "等待保存设置"
+        }
+        return switch (backup.foregroundAutomaticEnabled, backup.backgroundAutomaticEnabled) {
+        case (true, true): "前台与后台已开启"
+        case (true, false): "前台已开启"
+        case (false, true): "后台已开启"
+        default: "已关闭"
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section("前台备份") {
-                    Text(backup.status)
-                    Text("队列及回执按账户保存。手动备份离开本页会停止；前台自动备份进入后台会停止。系统后台备份须另行开启并等待 iOS 调度。不会删除或修改手机原片。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    if backup.running {
-                        ProgressView(value: Double(backup.completed + backup.failed), total: Double(max(1, backup.total)))
-                        Button(backup.foregroundAutomaticEnabled || backup.backgroundAutomaticEnabled ? "停止并关闭自动备份" : "停止并保存队列", role: .destructive) {
-                            Task { await backup.stopManually(using: controller) }
-                        }
-                    } else {
-                        Button("重新读取备份队列") {
-                            guard queueReadTask == nil else { return }
-                            // 按钮创建的Task须随页面/账号退役取消，不能依赖SwiftUI只取消首次.task读取。
-                            queueReadTask = Task {
-                                await reloadBackupQueue()
-                                queueReadTask = nil
+                Section {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Label(title, systemImage: backup.running ? "arrow.triangle.2.circlepath" : "icloud.and.arrow.up")
+                            .font(.title2.weight(.semibold))
+                            .accessibilityIdentifier("backup-state")
+                        if accountLoaded, backup.running {
+                            if backup.total > 0 {
+                                ProgressView(value: Double(backup.completed + backup.failed), total: Double(backup.total))
+                                Text("已完成 \(backup.completed) / \(backup.total) 项").foregroundStyle(.secondary)
+                            } else {
+                                ProgressView("正在准备备份")
                             }
+                        } else {
+                            Text(!accountLoaded || backup.selected.isEmpty ? "备份照片与视频，保留手机原片。" : "已完成 \(visibleJobs.count { $0.stage == .completed }) · 服务器已有 \(visibleJobs.count { $0.stage == .existing }) · 待备份 \(backup.unattemptedSummary.eligibleJobIDs.count)")
+                                .foregroundStyle(.secondary)
                         }
-                        .disabled(loadingQueue || backup.running || backup.configuringAutomatic || controller.busy || controller.client == nil)
-                        Button("读取手机相簿…") { Task { await backup.loadAlbums() } }
-                            .disabled(backup.loadingAlbums || loadingQueue)
-                        if loadingQueue {
-                            ProgressView("正在读取备份队列")
-                        }
-                        if backup.loadingAlbums {
-                            ProgressView("正在读取手机相簿")
-                        }
-                        Toggle("前台自动备份（本账户）", isOn: Binding(
-                            get: { backup.foregroundAutomaticEnabled },
-                            set: { value in Task { await backup.setForegroundAutomaticEnabled(value, using: controller) } }
-                        ))
-                        .disabled(loadingQueue || backup.configuringAutomatic || controller.client == nil
-                            || (!backup.foregroundAutomaticEnabled && (backup.requiresSelectionScan || backup.selected.isEmpty || controller.busy)))
-                        Text("默认关闭。开启后只使用最近扫描保存的相簿、排除与 iCloud 选项；允许 iCloud 的已保存设置可能下载原片。默认仅处理安全的新项和未尝试项；连接失败重核须另行同意下方选项，其他失败、已尝试暂停及取消项仍需手动处理。手动停止会关闭并保存自动规则。")
-                            .font(.footnote).foregroundStyle(.secondary)
-                        Toggle("网络恢复后核查连接失败项（本账户）", isOn: Binding(
-                            get: { backup.foregroundNetworkRecoveryEnabled },
-                            set: { value in Task { await backup.setForegroundNetworkRecoveryEnabled(value, using: controller) } }
-                        ))
-                        .disabled(loadingQueue || backup.configuringAutomatic || controller.client == nil
-                            || (!backup.foregroundNetworkRecoveryEnabled && (!backup.foregroundAutomaticEnabled || backup.running
-                                    || backup.requiresSelectionScan || controller.busy)))
-                        Text("独立同意，默认关闭。仅前台新网络经服务器验证后，使用保存的相簿、排除和 iCloud 选项重核同版本连接失败项。已发送未知结果先重新导出、查重并核对回执，不直接重发；权限、源变化、取消和其他失败仍需手动处理，再次失败等待下一网络事件。")
-                            .font(.footnote).foregroundStyle(.secondary)
-                        Toggle("允许下载 iCloud 原片（可能使用移动数据）", isOn: $backup.allowCloud)
-                            .disabled(loadingQueue)
-                        Toggle("系统后台备份（本账户）", isOn: Binding(
-                            get: { backup.backgroundAutomaticEnabled },
-                            set: { value in Task { await backup.setBackgroundAutomaticEnabled(value, using: controller) } }
-                        ))
-                        .disabled(loadingQueue || backup.configuringAutomatic || controller.client == nil
-                            || (!backup.backgroundAutomaticEnabled && (backup.requiresSelectionScan || backup.selected.isEmpty || controller.busy)))
-                        Text("默认关闭，独立于前台开关。iOS 可延后运行；后台只使用保存的相簿、排除和 iCloud 选项，失败或未知历史保持待核查。系统到期会暂停并保存回执。")
-                            .font(.footnote).foregroundStyle(.secondary)
-                        ForEach(backup.albums) { album in
-                            Toggle(album.title, isOn: Binding(
-                                get: { backup.selected.contains(album.id) },
-                                set: {
-                                    if $0 {
-                                        backup.selected.insert(album.id)
-                                    } else {
-                                        backup.selected.remove(album.id)
-                                    }
-                                }
-                            ))
-                            .disabled(loadingQueue)
-                        }
-                        unavailableSelections
-                            .disabled(loadingQueue)
-                        exclusionChoices
-                            .disabled(loadingQueue)
-                        Button("扫描并更新备份队列") { backup.scan(using: controller) }
-                            .disabled(loadingQueue || backup.configuringAutomatic || !backup.hasLoadedAlbums || backup.loadingAlbums || backup.selected.isEmpty || controller.client == nil || controller.busy)
-                        Button("继续备份队列") {
-                            resumesUnattempted = false; retryID = nil; confirmationOwner = controller.generation; confirmsResume = true
-                        }
-                        .disabled(loadingQueue || backup.configuringAutomatic || backup.requiresSelectionScan || !backup.jobs.contains { [.queued, .paused, .failed].contains($0.stage) } || controller.client == nil || controller.busy)
-                        Button("仅继续未尝试项目") {
-                            resumesUnattempted = true; retryID = nil; confirmationOwner = controller.generation; confirmsResume = true
-                        }
-                        .disabled(loadingQueue || backup.configuringAutomatic || backup.requiresSelectionScan || backup.selected.isEmpty || backup.unattemptedSummary.eligibleJobIDs.isEmpty || controller.client == nil || controller.busy)
-                        Text("可重新核对并继续最多 \(backup.unattemptedSummary.eligibleJobIDs.count) 项。跳过：失败 \(backup.unattemptedSummary.failed) 项、已尝试或回执待核查 \(backup.unattemptedSummary.attemptedOrUnconfirmed) 项、已取消 \(backup.unattemptedSummary.cancelled) 项、已完成 \(backup.unattemptedSummary.completed) 项。相簿权限及成员会先重新核对；失败或未知项可单独明确重试。")
-                            .font(.footnote).foregroundStyle(.secondary)
+                    }.padding(.vertical, 8)
+                    if let notice = backup.notice {
+                        Text(notice).foregroundStyle(.secondary)
+                    }
+                    if issueCount > 0 || backup.notice != nil {
+                        NavigationLink(issueCount > 0 ? "查看问题（\(issueCount)）" : "查看问题") { taskDetails }
                     }
                 }
-                PhotoBackupAlbumSyncSection(sync: albumSync, manager: controller, backup: backup, automatic: albumAutomation)
-                if !backup.running, !backup.jobs.isEmpty {
-                    Section("当前账户队列（\(backup.jobs.count) 项）") {
-                        ForEach(Array(backup.jobs.enumerated()), id: \.element.id) { index, job in
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("第 \(index + 1) 项 · \(job.source.kind.rawValue) · \(job.stage.rawValue)")
-                                if let reason = job.failure {
-                                    Text(reason.message).font(.footnote).foregroundStyle(.secondary)
-                                }
-                                if [.queued, .paused, .failed].contains(job.stage) {
-                                    HStack {
-                                        Button("只重试这一项") {
-                                            resumesUnattempted = false; retryID = job.id; confirmationOwner = controller.generation; confirmsResume = true
-                                        }
-                                        .disabled(backup.requiresSelectionScan)
-                                        Button("取消任务", role: .destructive) { backup.cancelJob(job.id, using: controller) }
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .disabled(loadingQueue || backup.configuringAutomatic || controller.busy)
-                                }
+                Section {
+                    NavigationLink { albumSelection } label: {
+                        LabeledContent("备份相簿", value: albumSummary)
+                    }.disabled(blocked || !accountLoaded)
+                    Button {
+                        if backup.running || starting {
+                            pageTask?.cancel()
+                            pauseTask = Task { await backup.stopManually(using: controller); pauseTask = nil }
+                        } else {
+                            starting = true
+                            pageTask = Task {
+                                defer { starting = false; pageTask = nil }
+                                await backup.startBackup(using: controller)
                             }
                         }
+                    } label: {
+                        Text(working ? "暂停备份" : visibleJobs.isEmpty ? "开始备份" : "继续备份")
+                            .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
                     }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("backup-primary")
+                    .disabled(loadingQueue || pauseTask != nil || backup.configuringAutomatic || controller.client == nil || !accountLoaded || (!backup.running && !starting && (backup.selected.isEmpty || controller.busy)))
+                } footer: {
+                    if backup.running || starting {
+                        Text("暂停会同时关闭自动备份，已完成的项目会保留。")
+                    }
+                }
+                Section {
+                    NavigationLink { backupSettings } label: { LabeledContent("自动备份", value: automaticSummary) }
+                    NavigationLink("备份设置") { backupSettings }
+                    NavigationLink("相簿同步") {
+                        Form { PhotoBackupAlbumSyncSection(sync: albumSync, manager: controller, backup: backup, automatic: albumAutomation) }
+                            .navigationTitle("相簿同步")
+                    }.disabled(!accountLoaded)
                 }
             }
             .navigationTitle("照片备份")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { backup.cancelPageWork(); dismiss() } } }
-            .confirmationDialog(resumesUnattempted ? "仅继续未尝试项目？" : retryID == nil ? "继续当前账户的备份队列？" : "只重试所选任务？", isPresented: $confirmsResume, titleVisibility: .visible) {
-                Button("继续上传并查重") {
-                    guard !loadingQueue, confirmationOwner == controller.generation else { return }
-                    if resumesUnattempted {
-                        backup.resumeUnattempted(using: controller)
-                    } else {
-                        backup.resume(using: controller, jobID: retryID)
-                    }
-                }
-            } message: {
-                if resumesUnattempted {
-                    Text("重新核对保存的包含/排除相簿及已有照片权限后，最多继续 \(backup.unattemptedSummary.eligibleJobIDs.count) 个从未尝试且没有部分回执的项目；iCloud 使用已保存选项。失败、已尝试未知、取消和完成项保持原状态，不会重新开启前台自动备份。")
-                } else {
-                    Text("使用最近扫描保存的相簿排除和 iCloud 选项；更改后需重新扫描。成功回执仍会重新查重和核对配对；不自动重试未知结果。")
-                }
+        }
+        .fileImporter(isPresented: $importingHistory, allowedContentTypes: [.database, .data], allowsMultipleSelection: false) { result in
+            if case let .success(urls) = result, let url = urls.first {
+                pageTask = Task { await backup.importHistory(url, using: controller); pageTask = nil }
             }
-            .task { await reloadBackupQueue() }
-            .onChange(of: controller.generation) { _, _ in
-                queueReadTask?.cancel(); backup.cancelPageWork()
-                // Media负责自动实例的账号退役；旧页面迟到的dismiss不能取消已接管新账号的自动任务。
-                if !albumAutomation.running {
-                    albumSync.cancel()
-                }
-                dismiss()
+        }
+        .confirmationDialog("重新核查这一项？", isPresented: Binding(get: { retryID != nil }, set: {
+            if !$0 {
+                retryID = nil
             }
-            .onChange(of: scenePhase) {
-                _, phase in if phase != .active {
-                    albumSync.cancel()
-                    if phase != .background {
-                        return
-                    }
-                    queueReadTask?.cancel()
-                    backup.automaticConditionsChanged(using: controller, scope: controller.backupScope, active: false)
-                    backup.cancel()
-                }
+        }), titleVisibility: .visible, presenting: retryID) { id in
+            Button("核查并重试") {
+                guard confirmationOwner == controller.generation, !blocked else { return }
+                backup.retrySelectedJob(id, using: controller)
+                retryID = nil
             }
-            .onDisappear {
-                queueReadTask?.cancel(); backup.cancelPageWork(); if !albumAutomation.running {
-                    albumSync.cancel()
-                }
+        } message: { _ in Text("先检查服务器是否已有照片，再尝试备份，避免重复。") }
+        .task { await reloadBackupQueue() }
+        .onChange(of: controller.generation) { _, _ in
+            pageTask?.cancel(); backup.cancelPageWork()
+            if !albumAutomation.running {
+                albumSync.cancel()
+            }
+            dismiss()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                albumSync.cancel()
+            }
+            if phase == .background {
+                pageTask?.cancel()
+                backup.automaticConditionsChanged(using: controller, scope: controller.backupScope, active: false)
+                backup.cancel()
+            }
+        }
+        .onDisappear {
+            pageTask?.cancel(); backup.cancelPageWork()
+            if !albumAutomation.running {
+                albumSync.cancel()
             }
         }
         .interactiveDismissDisabled(backup.running && !backup.automaticRunning)
     }
 
-    /// 首次打开和明确重读共用现有load；同页只允许一次读取，不与扫描/上传或管理写入重叠。
-    /// 读取只恢复当前账户队列，不扫描或上传；失败保留现有资料，用户可以再次点击重读。
+    private var albumSelection: some View {
+        Form {
+            Section {
+                if backup.loadingAlbums {
+                    ProgressView("正在读取相簿")
+                }
+                ForEach(backup.albums) { album in
+                    Toggle(album.title, isOn: membership(album.id, excluded: false)).disabled(blocked)
+                }
+                Button("重新读取相簿") { Task { await backup.loadAlbums() } }.disabled(blocked || backup.loadingAlbums)
+            } header: { Text("备份这些相簿") } footer: { Text("选择将在下次开始备份时保存。") }
+            Section {
+                ForEach(backup.albums) { album in
+                    Toggle(album.title, isOn: membership(album.id, excluded: true)).disabled(blocked)
+                }
+            } header: { Text("排除相簿") } footer: { Text("排除的相簿不会备份，已上传照片会保留。") }
+            if !backup.unavailableAlbumIDs.isEmpty {
+                Section {
+                    Text("有 \(backup.unavailableAlbumIDs.count) 个相簿不可访问。")
+                    Button("移除不可用的选择") { backup.removeUnavailableAlbumSelections() }.disabled(blocked)
+                }
+            }
+            Section { Text(backup.status).foregroundStyle(.secondary) }
+        }
+        .navigationTitle("备份相簿")
+        .task {
+            if !backup.hasLoadedAlbums {
+                await backup.loadAlbums()
+            }
+        }
+    }
+
+    private func membership(_ id: String, excluded: Bool) -> Binding<Bool> {
+        Binding(get: { excluded ? backup.excluded.contains(id) : backup.selected.contains(id) }, set: { value in
+            if excluded {
+                if value {
+                    backup.excluded.insert(id)
+                } else {
+                    backup.excluded.remove(id)
+                }
+            } else {
+                if value {
+                    backup.selected.insert(id)
+                } else {
+                    backup.selected.remove(id)
+                }
+            }
+        })
+    }
+
+    private var backupSettings: some View {
+        Form {
+            if accountLoaded {
+                Section {
+                    Button(backup.importingHistory ? "正在读取备份记录" : "导入 Immich 备份记录") { importingHistory = true }
+                        .disabled(blocked)
+                    if backup.historyCount > 0 {
+                        Text("已读取 \(backup.historyCount) 项").foregroundStyle(.secondary)
+                    }
+                } footer: { Text("复用官方客户端的照片记录，避免重新下载历史原片。") }
+                if backup.selected.isEmpty {
+                    Section { Text("先选择备份相簿，再开始一次备份以保存选择。") }
+                } else if backup.requiresSelectionScan {
+                    Section { Text("返回主页面开始一次备份以保存选择，再开启自动备份。") }
+                }
+                Section {
+                    Toggle("前台自动备份", isOn: Binding(get: { backup.foregroundAutomaticEnabled }, set: { value in Task { await backup.setForegroundAutomaticEnabled(value, using: controller) } }))
+                        .disabled(automaticBlocked(enabling: !backup.foregroundAutomaticEnabled))
+                } footer: { Text("开启后在使用 App 时备份，使用最近保存的相簿选择。") }
+                Section {
+                    Toggle("后台自动备份", isOn: Binding(get: { backup.backgroundAutomaticEnabled }, set: { value in Task { await backup.setBackgroundAutomaticEnabled(value, using: controller) } }))
+                        .disabled(automaticBlocked(enabling: !backup.backgroundAutomaticEnabled))
+                } footer: { Text("由 iOS 安排时间，可能延后运行。") }
+                Section {
+                    Toggle("网络恢复后继续", isOn: Binding(get: { backup.foregroundNetworkRecoveryEnabled }, set: { value in Task { await backup.setForegroundNetworkRecoveryEnabled(value, using: controller) } }))
+                        .disabled(automaticBlocked(enabling: !backup.foregroundNetworkRecoveryEnabled) || (!backup.foregroundNetworkRecoveryEnabled && !backup.foregroundAutomaticEnabled))
+                } footer: { Text("仅在前台自动备份开启时，核查连接失败的项目后继续。") }
+                Section {
+                    Toggle("下载 iCloud 原片", isOn: $backup.allowCloud).disabled(blocked)
+                } footer: { Text("下次开始备份时生效，下载可能使用移动数据。") }
+            }
+            Section { NavigationLink("任务详情与问题") { taskDetails } }
+        }.navigationTitle("备份设置")
+    }
+
+    private func automaticBlocked(enabling: Bool) -> Bool {
+        loadingQueue || starting || backup.configuringAutomatic || controller.client == nil
+            || (enabling && (backup.running || backup.requiresSelectionScan || backup.selected.isEmpty || controller.busy))
+    }
+
+    private var taskDetails: some View {
+        Form {
+            Section { Text(accountLoaded ? backup.status : backup.notice ?? "请重新读取当前账号的备份记录。") }
+            Section {
+                Button("重新读取备份队列") {
+                    guard pageTask == nil else { return }
+                    pageTask = Task { await reloadBackupQueue(); pageTask = nil }
+                }.disabled(blocked)
+            }
+            Section("备份项目（\(visibleJobs.count)）") {
+                ForEach(Array(visibleJobs.enumerated()), id: \.element.id) { index, job in
+                    NavigationLink("第 \(index + 1) 项 · \(job.source.kind.backupLabel) · \(job.stage.backupLabel)") {
+                        Form {
+                            Section {
+                                Text(job.source.kind.backupLabel)
+                                Text(job.stage.backupLabel)
+                                if job.stage == .existing {
+                                    Text("已根据历史记录核对服务器，未重新下载或上传原片。").foregroundStyle(.secondary)
+                                }
+                                if let reason = job.failure {
+                                    Text(reason.backupLabel).foregroundStyle(.secondary)
+                                }
+                            }
+                            if let notice = backup.notice {
+                                Section("最近操作") { Text(notice).foregroundStyle(.secondary) }
+                            }
+                            if [.queued, .paused, .failed].contains(job.stage) {
+                                Section {
+                                    Button("核查并重试这一项") { confirmationOwner = controller.generation; retryID = job.id }
+                                        .disabled(blocked || backup.requiresSelectionScan)
+                                    Button("取消这一项", role: .destructive) { backup.cancelJob(job.id, using: controller) }.disabled(blocked)
+                                } footer: { Text("取消只停止此备份任务，保留手机与服务器照片。") }
+                            }
+                        }.navigationTitle("项目详情")
+                    }
+                }
+            }
+        }.navigationTitle("任务与问题")
+    }
+
     @MainActor private func reloadBackupQueue() async {
+        #if DEBUG
+            if PhotoBackupUITestHost.enabled {
+                return
+            }
+        #endif
         guard !loadingQueue, !backup.running, !backup.configuringAutomatic, !controller.busy else { return }
         loadingQueue = true
         defer { loadingQueue = false }
         await backup.load(using: controller)
+        guard !Task.isCancelled else { return }
         await albumSync.load(using: controller, backup: backup)
     }
+}
 
-    /// 只根据成功读取的当前授权列表判断缺项；按钮仅调整页面选择，下一次扫描前不能继续或重试旧队列。
-    @ViewBuilder private var unavailableSelections: some View {
-        let count = backup.unavailableAlbumIDs.count
-        if count > 0 {
-            Text("当前授权相簿列表中有 \(count) 个已保存或已选相簿不可用。可明确移除这些选择后重新扫描；不会删除照片。")
-                .font(.footnote).foregroundStyle(.secondary)
-            Button("移除不可用的选择") { backup.removeUnavailableAlbumSelections() }
-                .accessibilityIdentifier("backup-remove-unavailable-albums")
-        }
-        if backup.requiresSelectionScan {
-            Text("相簿选择尚未保存。请先重新选择并扫描，之后才可继续备份。")
-                .font(.footnote).foregroundStyle(.secondary)
+extension PhotoBackupSource.Kind {
+    var backupLabel: String {
+        switch self { case .photo: "照片"; case .video: "视频"; case .livePhoto: "实况照片"; case .rawJPEG: "RAW 与 JPEG" }
+    }
+}
+
+extension PhotoBackupJob.Stage {
+    var backupLabel: String {
+        switch self {
+        case .queued: "待备份"
+        case .exporting: "准备中"
+        case .uploadingMotion, .uploadingPrimary: "上传中"
+        case .verifying: "核查中"
+        case .paused: "已暂停"
+        case .failed: "需要处理"
+        case .cancelled: "已取消"
+        case .completed: "已完成"
+        case .existing: "服务器已有"
         }
     }
+}
 
-    /// 排除规则只在明确扫描保存后生效；与包含集合重叠时排除优先，已上传资源不会删除。
-    private var exclusionChoices: some View {
-        DisclosureGroup("排除相簿（扫描时应用）") {
-            Text("排除优先于包含。扫描后，不再符合选择的待执行项会取消；已上传回执保留，不删除手机或服务器照片。相簿内容变化后需重新扫描。")
-                .font(.footnote).foregroundStyle(.secondary)
-            ForEach(backup.albums) { album in
-                Toggle(album.title, isOn: Binding(
-                    get: { backup.excluded.contains(album.id) },
-                    set: {
-                        if $0 {
-                            backup.excluded.insert(album.id)
-                        } else {
-                            backup.excluded.remove(album.id)
-                        }
-                    }
-                ))
-            }
+extension PhotoBackupFailure {
+    var backupLabel: String {
+        switch self {
+        case .interrupted: "上次备份中断，请核查后继续。"
+        case .sourceMissing: "无法访问原片，请检查相簿与照片权限。"
+        case .sourceChanged: "照片已变化，请重新开始备份以更新。"
+        case .unsupportedResources: "暂不支持备份此照片组合。"
+        case .permission: "请检查照片与服务器权限。"
+        case .network: "连接失败，请检查网络后重试。"
+        case .livePhotoMismatch: "实况照片未完整匹配，需要核查。"
+        case .unconfirmedResponse: "备份结果尚未确认，请重新读取后核查。"
+        case .unavailable: "账号或服务器当前不可用。"
+        case .historyNeedsReview: "历史记录尚未确认，已阻止原片下载与重复上传。可导入更新的 Immich 记录后重新核查。"
+        case .storage: "无法保存备份进度，请检查存储空间。"
         }
     }
 }

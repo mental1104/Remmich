@@ -92,7 +92,8 @@ struct PhotoBackupAutomaticTests {
             await fixture.activate()?.value
             #expect(fixture.port.scans == 0 && fixture.port.permissionPrompts == 0)
             #expect(fixture.exporter.observations.isEmpty && fixture.server.counts == [0, 0])
-            #expect(try await fixture.coldJournal().foregroundAutomaticEnabled == denied)
+            let persistedConsent = try await fixture.coldJournal()
+            #expect(persistedConsent.foregroundAutomaticEnabled == denied)
         }
     }
 
@@ -392,7 +393,8 @@ struct PhotoBackupUnattemptedRecoveryTests {
             #expect(resumed.jobs.map(\.stage) == [.failed, .completed] && resumed.jobs.map(\.attempts) == [1, 1])
             #expect(resumed.foregroundAutomaticEnabled == false && fixture.server.counts == [2, 1])
             #expect(fixture.exporter.observations.map(\.localID) == ["first", "unattempted-tail"])
-            #expect(fixture.exporter.observations.allSatisfy(\.allowCloud))
+            let onlySavedCloudChoices = fixture.exporter.observations.allSatisfy(\.allowCloud)
+            #expect(onlySavedCloudChoices)
             let failed = try #require(resumed.jobs.first?.id)
             await fixture.retry(failed, using: cold)?.value
             let verified = try await fixture.coldJournal()
@@ -607,6 +609,8 @@ struct PhotoBackupSystemBackgroundTests {
     var authorization = PHAuthorizationStatus.authorized
     var scans = 0
     var permissionPrompts = 0
+    var allowsManualAlbums = false
+    var beforeManualAlbums: (@MainActor () async -> Void)?
     var exclusionMissing = false
 
     /// ids必须等于完整已保存包含/排除并集；缺失排除不能靠空快照静默放宽。
@@ -620,7 +624,9 @@ struct PhotoBackupSystemBackgroundTests {
     /// 自动测试若意外进入手动权限入口立即失败，而非假装授予访问。
     func requestAlbums() async throws -> PhotoBackupController.AlbumCatalog {
         permissionPrompts += 1
-        throw PhotoBackupController.AlbumReadError.permission
+        guard allowsManualAlbums else { throw PhotoBackupController.AlbumReadError.permission }
+        await beforeManualAlbums?()
+        return .init(albums: [.init(id: "include", title: "Included"), .init(id: "exclude", title: "Excluded")], limited: false)
     }
 }
 
@@ -1068,5 +1074,43 @@ private final nonisolated class AutomaticBackupURLProtocol: URLProtocol, @unchec
     /// URLSession取消只阻止响应交付，不修改持久队列事实。
     override func stopLoading() {
         stopped.withLock { $0 = true }
+    }
+}
+
+@MainActor
+extension PhotoBackupAutomaticTests {
+    /// Real start action through scan, SQLite, worker, duplicate proof and verified completion.
+    @Test(.timeLimit(.minutes(1))) func productStartCompletesSyntheticBackup() async throws {
+        try await withAutomaticBackupFixture(enabled: false) { fixture in
+            fixture.port.allowsManualAlbums = true
+            await fixture.controller.load(using: fixture.manager)
+            await fixture.controller.startBackup(using: fixture.manager)
+            let saved = try await fixture.coldJournal()
+            #expect(saved.jobs.map(\.stage) == [.completed])
+            #expect(fixture.exporter.observations.count == 1)
+            #expect(fixture.server.counts == [1, 1])
+            #expect(!fixture.controller.running && !fixture.manager.busy)
+        }
+    }
+}
+
+@MainActor
+extension PhotoBackupAutomaticTests {
+    @Test(.timeLimit(.minutes(1))) func finishedAutomaticOwnerStillPreventsASecondManualStart() async throws {
+        try await withAutomaticBackupFixture(enabled: true) { fixture in
+            fixture.port.allowsManualAlbums = true
+            fixture.port.beforeManualAlbums = { [weak fixture] in
+                guard let fixture else { return }
+                await fixture.activate()?.value
+                fixture.port.sources.append(.init(localID: "arrived-later", modifiedAt: nil, kind: .photo))
+            }
+            await fixture.controller.load(using: fixture.manager)
+            await fixture.controller.startBackup(using: fixture.manager)
+            let saved = try await fixture.coldJournal()
+            #expect(saved.jobs.count == 1 && saved.jobs.first?.stage == .completed)
+            #expect(fixture.exporter.observations.count == 1 && fixture.port.scans == 1)
+            #expect(fixture.server.counts == [1, 1])
+            #expect(!fixture.controller.running)
+        }
     }
 }

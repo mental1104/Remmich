@@ -46,6 +46,7 @@ nonisolated struct PhotoBackupRunResult: Sendable {
     /// scope/userID固定为本轮认证身份，allowCloud固定为用户此次确认的选择；validateContext在每次await前后检查代际。
     /// progress只发布当前任务及安全计数；调用者仍须检查代际。取消、存储错误或未知上传结果停止后续自动上传。
     func run(scope: MediaAccountScope, userID: String, allowCloud: Bool, client: any PhotoBackupUploading,
+             preflightedJobIDs: Set<UUID>,
              validateContext: @MainActor () throws -> Void,
              progress: @MainActor (PhotoBackupJob, PhotoBackupRunResult) -> Void) async throws -> PhotoBackupRunResult
     {
@@ -55,6 +56,7 @@ nonisolated struct PhotoBackupRunResult: Sendable {
                 try checkContext(validateContext)
                 guard var job = try await store.nextQueuedPhotoBackup(scope: scope) else { break }
                 try checkContext(validateContext)
+                guard preflightedJobIDs.contains(job.id) else { throw PhotoBackupContinuityError.missingHistory }
                 try job.begin()
                 try await checkpoint(job, scope: scope, validateContext: validateContext)
                 progress(job, result)

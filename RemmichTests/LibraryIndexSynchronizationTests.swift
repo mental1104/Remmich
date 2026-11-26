@@ -569,9 +569,9 @@ struct LibraryIndexSynchronizationTests {
         let recorder = IndexProgressRecorder()
         let synchronizer = LibraryIndexSynchronizer(source: source, store: store)
 
-        _ = try await synchronizer.fullSyncAndVerify(scope: Self.scope) { progress in
+        _ = try await synchronizer.fullSyncAndVerify(scope: Self.scope, progress: { progress in
             await recorder.append(progress)
-        }
+        })
 
         let progressValues = await recorder.values
         let finalProgress = try #require(progressValues.last)

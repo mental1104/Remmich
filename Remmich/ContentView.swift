@@ -11,7 +11,9 @@ import SwiftUI
 struct ContentView: View {
     var body: some View {
         #if DEBUG
-            if SearchUIFixtureLaunch.isEnabled {
+            if PhotoBackupUITestHost.enabled {
+                PhotoBackupUITestHost()
+            } else if SearchUIFixtureLaunch.isEnabled {
                 if ProcessInfo.processInfo.arguments.contains("-ui-testing-search-presets") {
                     SavedSearchUITestHost()
                 } else {

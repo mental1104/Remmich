@@ -17,7 +17,7 @@ nonisolated struct PhotoBackupSource: Codable, Hashable, Sendable {
 /// 备份失败的可持久化原因，不保存token、原始HTTP响应或私人文件路径。
 nonisolated enum PhotoBackupFailure: String, Codable, Sendable {
     case interrupted, sourceMissing, sourceChanged, unsupportedResources, permission, network
-    case livePhotoMismatch, unconfirmedResponse, unavailable, storage
+    case livePhotoMismatch, unconfirmedResponse, unavailable, storage, historyNeedsReview
 
     /// 返回安全可展示的原因；中断/网络错误也必须经用户明确恢复后再查重。
     var message: String {
@@ -31,6 +31,7 @@ nonisolated enum PhotoBackupFailure: String, Codable, Sendable {
         case .livePhotoMismatch: "The existing still image does not have the expected Live Photo pairing."
         case .unconfirmedResponse: "The server did not confirm the complete backup. Reload before retrying."
         case .unavailable: "The account or endpoint is unavailable."
+        case .historyNeedsReview: "Existing backup history needs review. No original will be downloaded or uploaded."
         case .storage: "The backup state could not be saved. No new upload will start."
         }
     }
@@ -44,7 +45,7 @@ nonisolated enum PhotoBackupStateError: Error, Equatable, Sendable {
 /// 单个原片/视频/Live Photo/RAW+JPEG逻辑任务；只有全部所需原始资源和必要配对已确认才可完成。
 nonisolated struct PhotoBackupJob: Codable, Identifiable, Sendable {
     enum Stage: String, Codable, Sendable {
-        case queued, exporting, uploadingMotion, uploadingPrimary, verifying, paused, failed, cancelled, completed
+        case queued, exporting, uploadingMotion, uploadingPrimary, verifying, paused, failed, cancelled, completed, existing
 
         /// 进程退出后这些状态都不是成功；冷恢复必须暂停，等待重新验证。
         var isInFlight: Bool {
@@ -95,6 +96,13 @@ nonisolated struct PhotoBackupJob: Codable, Identifiable, Sendable {
               motionAssetID == nil || source.kind == .livePhoto,
               stage != .completed || source.kind == .rawJPEG || (primaryAssetID != nil && (source.kind != .livePhoto || motionAssetID != nil))
         else { throw PhotoBackupStateError.invalidJournal }
+    }
+
+    /// Existing server checksum confirmed from imported history; deliberately not an original-byte receipt.
+    mutating func keepExistingBackup() throws {
+        guard stage == .queued, attempts == 0, primaryAssetID == nil, motionAssetID == nil,
+              rawReceipt == nil, jpegReceipt == nil else { throw PhotoBackupStateError.invalidTransition }
+        stage = .existing; failure = nil
     }
 
     /// 仅queued可开始；调用者须先持久化该转换，再读取PhotoKit或发HTTP。
@@ -166,28 +174,28 @@ nonisolated struct PhotoBackupJob: Codable, Identifiable, Sendable {
 
     /// 暂停未完成任务并保留所有已确认回执；完成/取消历史不因页面退出被改写。
     mutating func pause() {
-        guard stage != .completed, stage != .cancelled, stage != .failed else { return }
+        guard stage != .completed, stage != .existing, stage != .cancelled, stage != .failed else { return }
         failure = stage.isInFlight ? .interrupted : nil
         stage = .paused
     }
 
     /// reason为安全错误分类；只标记尚未完成的当前操作，不删除已上传的服务端资源。
     mutating func fail(_ reason: PhotoBackupFailure) {
-        guard stage != .completed, stage != .cancelled else { return }
+        guard stage != .completed, stage != .existing, stage != .cancelled else { return }
         stage = .failed
         failure = reason
     }
 
     /// 取消只停止本地任务；未确认的远端写入可能已发生，之后显式重试仍需查重。
     mutating func cancel() {
-        guard stage != .completed else { return }
+        guard stage != .completed, stage != .existing else { return }
         failure = stage.isInFlight ? .interrupted : nil
         stage = .cancelled
     }
 
     /// 用户明确恢复/重试，或明确新一轮相簿扫描要求重新查重；回执保留但不可用来跳过验证。
     mutating func queueForVerification() {
-        guard !stage.isInFlight else { return }
+        guard !stage.isInFlight, stage != .existing else { return }
         stage = .queued
         failure = nil
     }
@@ -223,7 +231,7 @@ nonisolated struct PhotoBackupUnattemptedSummary: Sendable {
         }.map(\.id))
         failed = jobs.count { $0.stage == .failed }
         cancelled = jobs.count { $0.stage == .cancelled }
-        completed = jobs.count { $0.stage == .completed }
+        completed = jobs.count { $0.stage == .completed || $0.stage == .existing }
         attemptedOrUnconfirmed = jobs.count - eligibleJobIDs.count - failed - cancelled - completed
     }
 }
@@ -384,18 +392,23 @@ nonisolated struct PhotoBackupJournal: Codable, Sendable {
     }
 
     /// 两种已同意的自动入口共用相同安全计划；不恢复失败、取消或已有未知上传回执的源。
-    private mutating func mergeScheduledAlbumScan(_ scan: PhotoBackupAlbumScan) throws -> Int {
+    private mutating func mergeScheduledAlbumScan(_ scan: PhotoBackupAlbumScan, preserveHistory: Bool = false) throws -> Int {
         try validate(namespace: namespace)
         guard !jobs.contains(where: \.stage.isInFlight),
               Set(selectedAlbumIDs) == scan.selection.included, Set(excludedAlbumIDs ?? []) == scan.selection.excluded
         else { throw PhotoBackupStateError.invalidTransition }
         let eligible = Set(scan.sources)
-        let blockedIDs = PhotoBackupUnattemptedSummary(jobs: jobs).blockedLocalIDs
+        let summary = PhotoBackupUnattemptedSummary(jobs: jobs)
+        let blockedIDs = summary.blockedLocalIDs.subtracting(jobs.filter { $0.failure == .historyNeedsReview && $0.attempts == 0 }.map(\.source.localID))
         let existing = Set(jobs.map(\.source))
         for index in jobs.indices where jobs[index].stage == .queued || jobs[index].stage == .paused {
             let job = jobs[index]
             if !eligible.contains(job.source) {
-                jobs[index].cancel()
+                if !preserveHistory || summary.eligibleJobIDs.contains(job.id) {
+                    jobs[index].cancel()
+                } else if job.stage == .queued {
+                    jobs[index].pause()
+                }
             } else if job.attempts == 0, job.failure == nil, job.motionAssetID == nil, job.primaryAssetID == nil,
                       job.rawReceipt == nil, job.jpegReceipt == nil, !blockedIDs.contains(job.source.localID)
             {
@@ -403,6 +416,9 @@ nonisolated struct PhotoBackupJournal: Codable, Sendable {
             } else if job.stage == .queued {
                 jobs[index].pause()
             }
+        }
+        for index in jobs.indices where jobs[index].failure == .historyNeedsReview && jobs[index].attempts == 0 && eligible.contains(jobs[index].source) {
+            jobs[index].queueForVerification()
         }
         // enqueue只接收从未出现过的完整源；不能把它的手动重验语义施加到既有完成/失败/取消任务。
         return try enqueue(scan.sources.filter { !existing.contains($0) && !blockedIDs.contains($0.localID) })
@@ -427,6 +443,21 @@ nonisolated struct PhotoBackupJournal: Codable, Sendable {
             jobs[index].cancel()
         }
         return try enqueue(scan.sources)
+    }
+
+    /// Product start saves the selected rules without turning failed/unknown/cancelled
+    /// history into new work. Reuse the conservative planner after updating the header.
+    @discardableResult mutating func applySafeAlbumScan(_ scan: PhotoBackupAlbumScan, allowCloud: Bool) throws -> Int {
+        try validate(namespace: namespace)
+        guard !jobs.contains(where: \.stage.isInFlight) else { throw PhotoBackupStateError.invalidTransition }
+        version = scan.sources.contains(where: { $0.kind == .rawJPEG }) || version == 3 ? 3 : max(version, scan.selection.excluded.isEmpty ? 1 : 2)
+        if version == 3 {
+            rawJPEGVersion = 1
+        }
+        selectedAlbumIDs = scan.selection.included.sorted()
+        excludedAlbumIDs = version == 1 ? nil : scan.selection.excluded.sorted()
+        self.allowCloud = allowCloud
+        return try mergeScheduledAlbumScan(scan, preserveHistory: true)
     }
 
     /// expected为当前认证账号namespace；拒绝跨账号、未知版本或重复任务ID的日志，不静默清空。
@@ -474,6 +505,19 @@ nonisolated struct PhotoBackupJournal: Codable, Sendable {
             count += 1
         }
         return count
+    }
+
+    /// Linear whole-batch classification; never turns an attempted/unknown result into new upload permission.
+    mutating func applyContinuityDecisions(_ decisions: [PhotoBackupSource: PhotoBackupContinuityDecision]) throws {
+        for index in jobs.indices where jobs[index].stage == .queued {
+            let job = jobs[index]
+            let untouched = job.attempts == 0 && job.primaryAssetID == nil && job.motionAssetID == nil && job.rawReceipt == nil && job.jpegReceipt == nil
+            switch decisions[job.source] {
+            case .existing? where untouched: try jobs[index].keepExistingBackup()
+            case .uploadNew? where untouched: break
+            default: jobs[index].fail(.historyNeedsReview)
+            }
+        }
     }
 
     /// id为已存在任务，change仅修改该任务；持久化由调用方在执行任何外部副作用前完成。

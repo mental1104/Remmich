@@ -22,9 +22,9 @@ struct LibraryIndexRefreshProgressTests {
         await source.replace(buckets)
         let recorder = IndexRefreshProgressRecorder()
         let result = if mode == "rebuild" {
-            try await sync.fullSyncAndVerify(scope: scope) { await recorder.append($0.indexedAssetCount) }
+            try await sync.fullSyncAndVerify(scope: scope, progress: { await recorder.append($0.indexedAssetCount) })
         } else {
-            try await sync.synchronizeRecent(scope: scope) { await recorder.append($0.indexedAssetCount) }
+            try await sync.synchronizeRecent(scope: scope, progress: { await recorder.append($0.indexedAssetCount) })
         }
         let expected = mode == "addition" ? 4 : mode == "removal" ? 2 : 3
         let values = await recorder.values

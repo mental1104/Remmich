@@ -429,7 +429,7 @@ private final nonisolated class NetworkRecoveryURLProtocol: URLProtocol, @unchec
     override func startLoading() {
         if let host = request.url?.host, let server = Self.servers.withLock({ $0[host] }), let gate = server.gate {
             let request = request
-            let task = Task { [self] in
+            let task = Task { @Sendable [self, request, server, gate] in
                 var held = false
                 do {
                     try Task.checkCancellation(); held = await gate.beforeResponse(); try Task.checkCancellation()

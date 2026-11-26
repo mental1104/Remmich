@@ -44,6 +44,9 @@ import Photos
         }
     }
 
+    private(set) var historyCount = 0
+    private(set) var importingHistory = false
+    private(set) var checkingHistory = false
     private(set) var loadingAlbums = false
     private(set) var hasLoadedAlbums = false
     private(set) var requiresSelectionScan = false
@@ -53,6 +56,7 @@ import Photos
     private(set) var failed = 0
     private(set) var total = 0
     private(set) var jobs: [PhotoBackupJob] = []
+    private(set) var notice: String?
     private(set) var status = "备份队列保存在当前账户；读取后由你明确扫描或继续。"
     private(set) var foregroundAutomaticEnabled = false
     private(set) var foregroundNetworkRecoveryEnabled = false
@@ -65,13 +69,23 @@ import Photos
         .init(jobs: jobs)
     }
 
+    /// Presentation must never expose a prior account after a failed new-account load.
+    func hasCurrentAccount(using manager: LibraryManagementController) -> Bool {
+        configurationScope != nil && configurationScope == manager.backupScope
+    }
+
     /// 只暴露当前已加载、无草稿且没有备份/配置写入的门禁，不向组织页面传递账号凭据或私有存储。
     func hasCurrentSavedSelection(using manager: LibraryManagementController) -> Bool {
         configurationScope == manager.backupScope && configurationScope != nil && !requiresSelectionScan && !running && !configuringAutomatic
     }
 
     @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var successfulScanID: UUID?
+    @ObservationIgnored private var pageWorkEpoch = UUID()
+    @ObservationIgnored private var uploadOwnership = UUID()
     @ObservationIgnored private let store: SQLiteLibraryIndexStore
+    @ObservationIgnored private let historyStore: PhotoBackupHistoryStore
+    @ObservationIgnored private let continuity: any PhotoBackupContinuityChecking
     @ObservationIgnored private let exporter: any PhotoBackupResourceExporting
     @ObservationIgnored private let albumLoader: @MainActor () async throws -> AlbumCatalog
     @ObservationIgnored private let albumScanner: @MainActor (Set<String>) throws -> [PhotoBackupAlbumSnapshot]
@@ -102,14 +116,58 @@ import Photos
          albumLoader: (@MainActor () async throws -> AlbumCatalog)? = nil,
          albumScanner: (@MainActor (Set<String>) throws -> [PhotoBackupAlbumSnapshot])? = nil,
          authorizationStatus: @escaping @MainActor () -> PHAuthorizationStatus = { PHPhotoLibrary.authorizationStatus(for: .readWrite) },
-         observeAutomaticPhotos: Bool = true)
+         observeAutomaticPhotos: Bool = true,
+         historyStore: PhotoBackupHistoryStore = .init(), continuity: (any PhotoBackupContinuityChecking)? = nil)
     {
         self.store = store
+        self.historyStore = historyStore
+        self.continuity = continuity ?? PhotoBackupContinuityChecker(historyStore: historyStore)
         self.exporter = exporter
         self.albumLoader = albumLoader ?? Self.readPhotoAlbums
         self.albumScanner = albumScanner ?? Self.albumSnapshots
         self.authorizationStatus = authorizationStatus
         self.observeAutomaticPhotos = observeAutomaticPhotos
+    }
+
+    /// Explicit file import is scoped to the current account/endpoint. It never starts backup or changes consent.
+    func importHistory(_ url: URL, using manager: LibraryManagementController) async {
+        guard !running, !configuringAutomatic, !importingHistory, let scope = manager.backupScope, configurationScope == scope else { return }
+        let owner = manager.generation
+        importingHistory = true; configuringAutomatic = true
+        defer { importingHistory = false; configuringAutomatic = false }
+        do {
+            let history = try await PhotoBackupRunCoordinator.perform(scope: scope) { [historyStore] in
+                try Self.validate(manager, owner: owner, scope: scope)
+                return try await historyStore.importExport(url, scope: scope)
+            }
+            try Task.checkCancellation(); try Self.validate(manager, owner: owner, scope: scope)
+            historyCount = history.records.count
+            notice = history.indexWarning ? "已绕过导出文件的异常索引读取记录；待备份项目仍会向服务器核查。" : nil
+            status = "已读取 \(historyCount) 项历史记录，尚未开始备份。"
+        } catch {
+            guard manager.generation == owner else { return }
+            notice = error is PhotoBackupContinuityError ? "无法读取此导出文件，或它不属于当前账号；原记录已保留。" : "导入未完成，现有记录已保留。"
+        }
+    }
+
+    /// Whole-batch gate shared by manual, retry, foreground and background paths.
+    /// No source export or upload is allowed until all decisions and their journal checkpoint commit.
+    private func prepareContinuity(_ journal: PhotoBackupJournal, scope: MediaAccountScope, client: LibraryMutationClient,
+                                   check: @MainActor () throws -> Void) async throws -> PhotoBackupJournal
+    {
+        checkingHistory = true
+        defer { checkingHistory = false }
+        status = "正在核查已有备份，不下载照片原片。"
+        let queued = journal.jobs.filter { $0.stage == .queued }
+        guard !queued.isEmpty else { return journal }
+        let decisions = try await continuity.decisions(for: queued.map(\.source), scope: scope, client: client, check: check)
+        try Task.checkCancellation(); try check()
+        var updated = journal
+        try updated.applyContinuityDecisions(decisions)
+        try await store.savePhotoBackups(updated, scope: scope)
+        try Task.checkCancellation(); try check()
+        apply(updated, scope: scope, restoreConfiguration: false)
+        return updated
     }
 
     /// manager绑定本次读取账号；只冷恢复/读取配置，同scope保留未扫描草稿，不自动扫描或上传。
@@ -134,14 +192,18 @@ import Photos
             try Self.validate(manager, owner: owner, scope: scope)
             // 草稿只属于原configurationScope；切换账号的冷恢复不能把旧账号选择带入新账号。
             apply(journal, scope: scope, restoreConfiguration: configurationScope != scope || !requiresSelectionScan)
+            historyCount = try await historyStore.load(scope: scope)?.records.count ?? 0
+            try Self.validate(manager, owner: owner, scope: scope)
+            notice = nil
             if requiresSelectionScan {
                 status = "队列已读取；本页相簿选择尚未保存，请重新选择并扫描后再继续。"
             } else {
-                status = jobs.isEmpty ? "选择手机相簿后扫描。不会删除或修改手机原片。" : "已恢复当前账户队列。点击继续后重新查重，不自动重发。"
+                status = jobs.isEmpty ? "选择手机相簿后扫描。不会删除或修改手机原片。" : "已恢复当前账户队列。点击继续后检查已有照片，不会自动重试。"
             }
         } catch {
             guard manager.generation == owner else { return }
-            status = error is CancellationError ? "队列读取已停止，现有选择和恢复资料已保留，未开始上传。" : "无法读取备份恢复资料，未清空队列或开始上传。"
+            notice = error is CancellationError ? nil : "无法读取备份记录，请在任务详情中重新读取。"
+            status = error is CancellationError ? "队列读取已停止，现有选择和备份记录已保留，未开始上传。" : "无法读取备份备份记录，未清空队列或开始上传。"
         }
     }
 
@@ -160,9 +222,11 @@ import Photos
             guard ids.allSatisfy({ !$0.isEmpty }), Set(ids).count == ids.count else { throw AlbumReadError.invalidCatalog }
             albums = catalog.albums
             hasLoadedAlbums = true
+            notice = nil
             status = catalog.limited ? "仅扫描当前已授权照片；不可用选择须明确移除后重新扫描。" : "相簿已读取；选择后扫描，不会自动上传。"
         } catch {
             guard !running else { return }
+            notice = "无法读取手机相簿，请检查照片权限后重试。"
             status = (error as? AlbumReadError) == .permission
                 ? "需要照片访问权限；已保存的相簿选择保持不变，未判断任何相簿为不可用。"
                 : "未成功读取手机相簿；已保存选择保持不变，请重新读取后再判断不可用选择。"
@@ -183,7 +247,7 @@ import Photos
         selected.subtract(missing)
         excluded.subtract(missing)
         requiresSelectionScan = true
-        status = "已移除不可用的本页选择，尚未保存；请重新选择并扫描。备份队列和已上传回执保持不变。"
+        status = "已移除不可用的本页选择，尚未保存；请重新选择并扫描。备份队列和已上传备份记录保持不变。"
     }
 
     /// 真实权限与枚举边界；limited只返回当前授权范围，不保留PHAssetCollection作为日后扫描的旧快照。
@@ -206,43 +270,107 @@ import Photos
     /// 返回持久化任务供调用方等待完整退役；nil表示读取/选择门禁拒绝或同步扫描失败，没有写入或上传。
     @discardableResult
     func scan(using manager: LibraryManagementController) -> Task<Void, Never>? {
+        scan(using: manager, requestID: UUID())
+    }
+
+    private func scan(using manager: LibraryManagementController, requestID: UUID, safeOnly: Bool = false) -> Task<Void, Never>? {
+        successfulScanID = nil
+        notice = nil
         guard !running, !configuringAutomatic, hasLoadedAlbums, !loadingAlbums, !selected.isEmpty, let scope = manager.backupScope else { return nil }
         guard configurationScope == scope else { status = "请先读取当前账户的备份队列，再扫描相簿。"; return nil }
         let owner = manager.generation
         let albumIDs = selected
         let excludedIDs = excluded
         let cloud = allowCloud
-        guard albumIDs.union(excludedIDs).isSubset(of: Set(albums.map(\.id))) else { status = "请先重新读取手机相簿，确认包含和排除的选择仍可访问。"; return nil }
+        guard albumIDs.union(excludedIDs).isSubset(of: Set(albums.map(\.id))) else {
+            notice = "部分相簿不可访问，请重新选择备份相簿。"
+            status = "请先重新读取手机相簿，确认包含和排除的选择仍可访问。"
+            return nil
+        }
         let scan: PhotoBackupAlbumScan
         do {
             let selection = try PhotoBackupAlbumSelection(included: albumIDs, excluded: excludedIDs)
             scan = try selection.scan(albumScanner(albumIDs.union(excludedIDs)))
         } catch {
             status = "相簿不可访问或扫描期间照片发生变化，未更新队列；请重新读取并扫描。"
+            notice = "无法读取所选相簿，请检查照片权限后重新选择。"
             return nil
         }
         running = true
+        total = 0; completed = 0; failed = 0
         task = Task {
-            defer { running = false; task = nil; requestAutomaticWork() }
+            defer {
+                running = false; task = nil
+                if !safeOnly || successfulScanID == requestID {
+                    requestAutomaticWork()
+                }
+            }
             do {
+                try Task.checkCancellation()
                 let journal = try await PhotoBackupRunCoordinator.perform(scope: scope) { [store] in
+                    try Task.checkCancellation()
                     try Self.validate(manager, owner: owner, scope: scope)
                     var journal = try await store.loadPhotoBackups(scope: scope)
                     try Self.validate(manager, owner: owner, scope: scope)
                     journal.recoverInterrupted()
-                    try journal.applyAlbumScan(scan, allowCloud: cloud)
+                    if safeOnly {
+                        try journal.applySafeAlbumScan(scan, allowCloud: cloud)
+                    } else {
+                        try journal.applyAlbumScan(scan, allowCloud: cloud)
+                    }
+                    try Task.checkCancellation()
                     try await store.savePhotoBackups(journal, scope: scope)
+                    try Task.checkCancellation()
                     try Self.validate(manager, owner: owner, scope: scope)
                     return journal
                 }
+                try Task.checkCancellation()
                 try Self.validate(manager, owner: owner, scope: scope)
                 apply(journal, scope: scope)
+                successfulScanID = requestID
                 status = foregroundAutomaticEnabled
                     ? "扫描已保存：可备份 \(scan.sources.count) 项；前台自动备份将使用本次保存的规则。"
                     : "扫描已保存：可备份 \(scan.sources.count) 项；不再符合选择的待执行项已取消。点击继续后上传。"
             } catch { showFailure(error, manager: manager, owner: owner) }
         }
         return task
+    }
+
+    /// Main action only continues safe, never-attempted work after this exact scan commits.
+    /// A finished Void task is not success. The receipt, account, endpoint, cancellation epoch
+    /// and both manual/automatic owners must still match after every suspension.
+    func startBackup(using manager: LibraryManagementController) async {
+        guard !running, !configuringAutomatic, !manager.busy, let scope = manager.backupScope else { return }
+        guard configurationScope == scope else {
+            notice = "请在任务详情中重新读取备份记录后再开始。"
+            return
+        }
+        let owner = manager.generation
+        let epoch = pageWorkEpoch
+        let uploadOwner = uploadOwnership
+        if !hasLoadedAlbums {
+            await loadAlbums()
+        }
+        guard !Task.isCancelled, pageWorkEpoch == epoch, uploadOwnership == uploadOwner, manager.generation == owner,
+              manager.backupScope == scope, configurationScope == scope, !manager.busy, !running, !configuringAutomatic else { return }
+        let requestID = UUID()
+        guard let scanTask = scan(using: manager, requestID: requestID, safeOnly: true) else { return }
+        await withTaskCancellationHandler {
+            await scanTask.value
+        } onCancel: {
+            scanTask.cancel()
+        }
+        guard !Task.isCancelled, pageWorkEpoch == epoch, uploadOwnership == uploadOwner, successfulScanID == requestID,
+              manager.generation == owner, manager.backupScope == scope,
+              configurationScope == scope, !requiresSelectionScan, !running,
+              task == nil, automaticTask == nil, !automaticRunning,
+              !configuringAutomatic, !manager.busy else { return }
+        let upload = resumeUnattempted(using: manager)
+        await withTaskCancellationHandler {
+            await upload?.value
+        } onCancel: {
+            upload?.cancel()
+        }
     }
 
     /// ids为包含与排除相簿的并集；先重新确认每个集合可访问，避免旧PHAssetCollection消失被当作空排除。
@@ -282,6 +410,12 @@ import Photos
         runSavedQueue(using: manager, mode: .verification(jobID))
     }
 
+    /// Product issue detail always rechecks the saved album exclusions before retrying.
+    @discardableResult
+    func retrySelectedJob(_ id: UUID, using manager: LibraryManagementController) -> Task<Void, Never>? {
+        runSavedQueue(using: manager, mode: .selectedVerification(id))
+    }
+
     /// 用户明确选择只继续未尝试尾队列；不会开启自动规则或把失败/未知回执当作新任务重发。
     @discardableResult
     func resumeUnattempted(using manager: LibraryManagementController) -> Task<Void, Never>? {
@@ -316,14 +450,23 @@ import Photos
     }
 
     /// verification保留现有明确重试语义；unattempted只计划安全尾队列，二者共用同一执行与持久化路径。
+    private nonisolated enum SelectionRetryError: Error { case outsideCurrentSelection }
+
     private nonisolated enum ResumeMode: Sendable {
-        case verification(UUID?), unattempted, background
+        case verification(UUID?), selectedVerification(UUID), unattempted, background
         /// 只选择新恢复语义；已有全部/单项明确核查路径保持原权限与计划行为。
         var onlyUnattempted: Bool {
             switch self {
             case .unattempted, .background: true
-            case .verification: false
+            case .verification, .selectedVerification: false
             }
+        }
+
+        var validatesSelection: Bool {
+            if case .verification = self {
+                return false
+            }
+            return true
         }
 
         /// 系统授权入口可扫描新源；手动安全尾队列仍不扩大原已排任务。
@@ -346,9 +489,16 @@ import Photos
             guard !selected.isEmpty else { status = "请先明确选择相簿并扫描保存，再继续未尝试项目。"; return nil }
             guard mode.isBackground || !unattemptedSummary.eligibleJobIDs.isEmpty else { status = "没有可直接继续的未尝试项目；失败、未知或取消项需单独检查。"; return nil }
             guard !mode.isBackground || (backgroundAutomaticEnabled && !backgroundSuppressedScopes.contains(scope.cacheNamespace)) else { return nil }
-            guard authorization == .authorized || authorization == .limited else { status = "请先确认照片授权，再继续未尝试项目；未启动上传。"; return nil }
+        }
+        if mode.validatesSelection {
+            guard authorization == .authorized || authorization == .limited else {
+                notice = "请先允许访问照片，再继续备份。"
+                return nil
+            }
         }
         let owner = manager.generation
+        notice = nil
+        uploadOwnership = UUID()
         running = true
         completed = 0; duplicates = 0; failed = 0
         task = Task {
@@ -368,6 +518,14 @@ import Photos
                     journal.recoverInterrupted()
                     switch mode {
                     case let .verification(id): try journal.resumeForVerification(only: id)
+                    case let .selectedVerification(id):
+                        try Task.checkCancellation()
+                        let selection = try PhotoBackupAlbumSelection(included: Set(journal.selectedAlbumIDs), excluded: Set(journal.excludedAlbumIDs ?? []))
+                        let scan = try selection.scan(self.albumScanner(selection.included.union(selection.excluded)))
+                        guard self.authorizationStatus() == authorization, !self.requiresSelectionScan else { throw AlbumReadError.permission }
+                        guard let job = journal.jobs.first(where: { $0.id == id }), scan.sources.contains(job.source)
+                        else { throw SelectionRetryError.outsideCurrentSelection }
+                        try journal.resumeForVerification(only: id)
                     case .unattempted, .background:
                         try Task.checkCancellation()
                         guard self.authorizationStatus() == authorization else { throw AlbumReadError.permission }
@@ -383,15 +541,27 @@ import Photos
                     }
                     try await store.savePhotoBackups(journal, scope: scope)
                     try Self.validate(manager, owner: owner, scope: scope)
+                    journal = try await self.prepareContinuity(journal, scope: scope, client: client, check: {
+                        try Self.validate(manager, owner: owner, scope: scope)
+                        guard !self.requiresSelectionScan else { throw CancellationError() }
+                        if mode.validatesSelection, self.authorizationStatus() != authorization {
+                            throw AlbumReadError.permission
+                        }
+                        if mode.isBackground, !self.backgroundAutomaticEnabled {
+                            throw CancellationError()
+                        }
+                    })
                     self.total = journal.jobs.count { $0.stage == .queued }
                     let cloud = journal.allowCloud
+                    let permitted = Set(journal.jobs.filter { $0.stage == .queued }.map(\.id))
                     // management占用整个执行周期，防止多个窗口同时通过同一写通道执行队列。
                     return try await manager.perform(publishChange: false) { _ in
                         try await PhotoBackupWorker(store: store, exporter: exporter).run(
                             scope: scope, userID: client.userID, allowCloud: cloud, client: client,
+                            preflightedJobIDs: permitted,
                             validateContext: {
                                 try Self.validate(manager, owner: owner, scope: scope)
-                                if mode.onlyUnattempted {
+                                if mode.validatesSelection {
                                     guard self.authorizationStatus() == authorization, !self.requiresSelectionScan else { throw AlbumReadError.permission }
                                 }
                                 if mode.isBackground, !self.backgroundAutomaticEnabled {
@@ -408,7 +578,7 @@ import Photos
                 try Self.validate(manager, owner: owner, scope: scope)
                 let current = try await store.loadPhotoBackups(scope: scope)
                 try Self.validate(manager, owner: owner, scope: scope)
-                apply(current, scope: scope, restoreConfiguration: !mode.onlyUnattempted || !requiresSelectionScan)
+                apply(current, scope: scope, restoreConfiguration: !mode.validatesSelection || !requiresSelectionScan)
                 status = result.stopped ? "已暂停；先处理连接、权限或未确认结果，再明确继续。" : "本轮已确认 \(result.completed) 项（重复 \(result.duplicates)），失败 \(result.failed) 项。"
                 if mode.isBackground {
                     backgroundLastResult = !result.stopped && result.failed == 0
@@ -420,7 +590,7 @@ import Photos
                 showFailure(error, manager: manager, owner: owner)
                 if manager.generation == owner, let journal = try? await store.loadPhotoBackups(scope: scope) {
                     if manager.generation == owner {
-                        apply(journal, scope: scope, restoreConfiguration: !mode.onlyUnattempted || !requiresSelectionScan)
+                        apply(journal, scope: scope, restoreConfiguration: !mode.validatesSelection || !requiresSelectionScan)
                     }
                 }
             }
@@ -454,10 +624,12 @@ import Photos
 
     /// 停止实际Task，worker负责将未完成任务持久化为暂停；已发送结果可能已被服务器保存。
     func cancel() {
+        pageWorkEpoch = UUID()
+        successfulScanID = nil
         task?.cancel()
         automaticTask?.cancel()
         if running {
-            status = "正在停止并保存队列；再次继续会重新查重。"
+            status = "正在停止并保存队列；再次继续会检查已有照片。"
         }
     }
 
@@ -505,7 +677,18 @@ import Photos
     /// error只影响原代际界面，不向用户显示私人PhotoKit标识或底层响应正文。
     private func showFailure(_ error: any Error, manager: LibraryManagementController, owner: UUID) {
         guard manager.generation == owner else { return }
-        status = error is CancellationError ? "已停止。队列与部分回执已保留；继续时重新查重。" : "操作未确认完成。恢复资料保留；检查权限、连接或存储后再试。"
+        if error is PhotoBackupContinuityError {
+            notice = "先在备份设置中导入官方 Immich 的备份记录，避免重新下载历史照片。"
+            status = "尚未接续已有备份，未下载或上传照片。"
+            return
+        }
+        if error is SelectionRetryError {
+            let message = "此项目不在当前备份相簿内，请先检查相簿选择。"
+            notice = message; status = message
+            return
+        }
+        notice = error is CancellationError ? nil : "备份未完成，请查看任务详情并检查连接或权限。"
+        status = error is CancellationError ? "已停止。队列与部分备份记录已保留；继续时检查已有照片。" : "操作未确认完成。备份记录保留；检查权限、连接或存储后再试。"
     }
 }
 
@@ -592,7 +775,7 @@ extension PhotoBackupController {
             }
             try Task.checkCancellation(); try Self.validate(manager, owner: owner, scope: scope)
             apply(journal, scope: scope, restoreConfiguration: false)
-            status = enabled ? "已同意网络恢复后核查连接失败项；只在新路由验证后重新查重，不立即重试。" : "网络恢复重核已关闭；失败项仍需手动继续。"
+            status = enabled ? "已同意网络恢复后核查连接失败项；只在新路由验证后检查已有照片，不立即重试。" : "网络恢复重核已关闭；失败项仍需手动继续。"
             if !enabled {
                 automaticWaitingForNetwork = false
             }
@@ -634,10 +817,10 @@ extension PhotoBackupController {
                 backgroundSuppressedScopes.remove(scope.cacheNamespace)
             }
             apply(journal, scope: scope, restoreConfiguration: false)
-            status = enabled ? "系统后台备份已开启，等待 iOS 分配运行时间；仅使用本账户保存的相簿与 iCloud 规则。" : "系统后台备份已关闭并保存，队列和回执保留。"
+            status = enabled ? "系统后台备份已开启，等待 iOS 分配运行时间；仅使用本账户保存的相簿与 iCloud 规则。" : "系统后台备份已关闭并保存，队列和备份记录保留。"
         } catch {
             guard manager.generation == owner else { return }
-            status = "后台备份开关未确认保存，请重新读取并明确设置；恢复资料保留。"
+            status = "后台备份开关未确认保存，请重新读取并明确设置；备份记录保留。"
         }
     }
 
@@ -676,7 +859,7 @@ extension PhotoBackupController {
                 configuringAutomatic = false
                 requestAutomaticWork()
             } else {
-                status = "前台自动备份已关闭并保存；队列与已确认回执保留，需明确重新开启或手动继续。"
+                status = "前台自动备份已关闭并保存；队列与已确认备份记录保留，需明确重新开启或手动继续。"
             }
         } catch {
             guard manager.generation == owner else { return }
@@ -697,7 +880,7 @@ extension PhotoBackupController {
             let saved = try await store.loadPhotoBackups(scope: scope)
             try Task.checkCancellation(); try Self.validate(manager, owner: owner, scope: scope)
             status = saved.foregroundAutomaticEnabled != true && saved.backgroundAutomaticEnabled != true
-                ? "已停止并关闭前台与系统后台备份，队列和回执保留。"
+                ? "已停止并关闭前台与系统后台备份，队列和备份记录保留。"
                 : "已停止当前任务，自动开关尚未全部确认关闭；请重新读取并设置。"
         } catch {
             guard manager.generation == owner else { return }
@@ -707,6 +890,8 @@ extension PhotoBackupController {
 
     /// 关闭备份页仅停止页面发起的手动操作；已明确开启的自动周期由整个App前台生命周期持有。
     func cancelPageWork() {
+        pageWorkEpoch = UUID()
+        successfulScanID = nil
         if !automaticRunning {
             task?.cancel()
         }
@@ -730,6 +915,7 @@ extension PhotoBackupController {
     /// previous/manual为已取消的前台任务；先等其退役，避免旧defer或检查点覆盖新账号运行状态。
     /// 返回实际任务；整个周期仍使用唯一PhotoBackupRunCoordinator，不拥有第二套队列/重试器。
     private func launchAutomaticWork(after previous: Task<Void, Never>?, manual: Task<Void, Never>?) -> Task<Void, Never> {
+        uploadOwnership = UUID()
         let epoch = automaticEpoch
         let operation = Task { [weak self] in
             await previous?.value; await manual?.value
@@ -776,6 +962,7 @@ extension PhotoBackupController {
                     if observeAutomaticPhotos, automaticMonitor == nil {
                         automaticMonitor = LocalPhotoChangeMonitor { [weak self] in self?.automaticLibraryChanged() }
                     }
+                    uploadOwnership = UUID()
                     running = true; ownsRun = true
                     let result = try await PhotoBackupRunCoordinator.perform(scope: scope) { [self] in
                         try validateAutomatic(manager, owner: owner, scope: scope, epoch: epoch, authorization: authorization)
@@ -797,11 +984,16 @@ extension PhotoBackupController {
                         total = journal.jobs.count { $0.stage == .queued }
                         completed = 0; duplicates = 0; failed = 0
                         guard let client = manager.client else { throw LibraryWriteError.unavailable }
+                        journal = try await prepareContinuity(journal, scope: scope, client: client, check: {
+                            try self.validateAutomatic(manager, owner: owner, scope: scope, epoch: epoch, authorization: authorization)
+                        })
+                        total = journal.jobs.count { $0.stage == .queued }
                         let cloud = journal.allowCloud
                         let attempted = Set(journal.jobs.filter { $0.stage == .queued }.map(\.id))
                         let result = try await manager.perform(publishChange: false) { [self] _ in
                             try await PhotoBackupWorker(store: store, exporter: exporter).run(
                                 scope: scope, userID: client.userID, allowCloud: cloud, client: client,
+                                preflightedJobIDs: attempted,
                                 // cleanup仍须在Task取消后保存安全暂停；正常Worker检查点先检查Task取消。
                                 validateContext: {
                                     try Self.validate(manager, owner: owner, scope: scope)
@@ -859,7 +1051,7 @@ extension PhotoBackupController {
                         apply(current, scope: scope, restoreConfiguration: false)
                         status = "前台自动备份已关闭；相簿、权限或未确认结果需明确检查后再开启，未自动重试。"
                     } else {
-                        status = "前台自动备份已停止，关闭开关未确认保存；恢复资料保留，请明确检查。"
+                        status = "前台自动备份已停止，关闭开关未确认保存；备份记录保留，请明确检查。"
                     }
                     return
                 }
@@ -894,3 +1086,40 @@ extension PhotoBackupController {
         else { throw CancellationError() }
     }
 }
+
+#if DEBUG
+    extension PhotoBackupController {
+        /// Isolated presentation fixtures; no credentials, PhotoKit or production SQLite.
+        static func uiFixture(_ mode: String, store: SQLiteLibraryIndexStore, scope: MediaAccountScope?) -> PhotoBackupController {
+            let choices: [Album] = [.init(id: "camera", title: "最近项目"), .init(id: "travel", title: "旅行")]
+            let controller = PhotoBackupController(store: store, exporter: BackupUIFixtureExporter(), albumLoader: { .init(albums: choices, limited: false) }, albumScanner: { _ in [] }, authorizationStatus: { .authorized }, observeAutomaticPhotos: false)
+            controller.albums = choices; controller.hasLoadedAlbums = true
+            if mode != "unconfigured" {
+                controller.selected = ["camera", "travel"]
+            }
+            if mode != "unconfigured" {
+                controller.jobs = (0 ..< 24).map { PhotoBackupJob(source: .init(localID: "synthetic-\($0)", modifiedAt: nil, kind: .photo)) }
+                if mode == "paused" {
+                    for index in controller.jobs.indices {
+                        controller.jobs[index].pause()
+                    }
+                }
+                if mode == "failed" {
+                    controller.jobs[0].fail(.network); controller.jobs[1].fail(.unconfirmedResponse)
+                }
+                if mode == "running" {
+                    controller.running = true; controller.completed = 8; controller.total = 24
+                }
+            }
+            controller.configurationScope = scope
+            controller.status = mode == "failed" ? "有 2 项需要核查，请检查连接后重试。" : "备份会保留手机原片。"
+            return controller
+        }
+    }
+
+    @MainActor private struct BackupUIFixtureExporter: PhotoBackupResourceExporting {
+        func export(_: PhotoBackupSource, allowCloud _: Bool) async throws -> PhotoBackupResources {
+            throw PhotoBackupExportError(reason: .sourceMissing)
+        }
+    }
+#endif

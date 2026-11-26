@@ -18,7 +18,7 @@ import Photos
         previewIDs.count
     }
 
-    private(set) var status = "先读取目标并明确选择已有自有相簿，再预览和确认补入。只修改相簿关系。"
+    private(set) var status = "选择服务器相簿后，检查可同步的照片。"
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var loadedScope: MediaAccountScope?
@@ -33,6 +33,10 @@ import Photos
     @ObservationIgnored private let authorization: @MainActor () -> PHAuthorizationStatus
     @ObservationIgnored private let observeChanges: Bool
     @ObservationIgnored private let rawJPEGResolver: PhotoBackupRawJPEGExistingResolver
+
+    func hasCurrentAccount(using manager: LibraryManagementController) -> Bool {
+        loadedScope != nil && loadedScope == manager.backupScope
+    }
 
     /// 同步选择来自保存的日志，不引用UI草稿；cloud只用于防止确认期间意愿变化，不触发任何原片读取。
     private struct Selection: Equatable {
@@ -103,10 +107,10 @@ import Photos
             }
             let localNames = try names(Set(journal.selectedAlbumIDs).union(journal.excludedAlbumIDs ?? []))
             state = saved; targets = values; titles = localNames; loadedScope = scope; prepared = false; previewIDs = []
-            status = "已读取当前账户目标。名称相同也须明确选择；缺失或无权限目标不会自动创建或替换。"
+            status = "服务器相簿已更新。"
         } catch {
             if generation == run, manager.generation == owner {
-                prepared = false; status = "未能确认相簿组织配置；保留已有映射与恢复资料，请检查授权/连接后重读。"
+                prepared = false; status = "无法读取同步设置，请检查权限或连接后重试。"
             }
         }
     }
@@ -135,7 +139,7 @@ import Photos
             }
             saved.version = PhotoBackupAlbumSyncState.currentVersion
             try await store.savePhotoBackupAlbumSyncPlan(saved, scope: scope); try check()
-            state = saved; prepared = false; previewIDs = []; status = "映射已保存。预览后才会补入；解除映射保留远端相簿与现有成员。"
+            state = saved; prepared = false; previewIDs = []; status = "同步目标已保存，检查内容后即可同步。"
         }
     }
 
@@ -198,7 +202,7 @@ import Photos
             saved.version = PhotoBackupAlbumSyncState.currentVersion
             try await store.savePhotoBackupAlbumSyncPlan(saved, scope: scope); try check()
             state = saved; previewIDs = planned; previewSelection = selection; unmatched = missing; prepared = true
-            status = "预览 \(planned.count) 个逻辑项目；\(missing) 项待匹配或待完整回执。确认后只补入缺失关系，不上传/下载原片。"
+            status = "可同步 \(planned.count) 项，另有 \(missing) 项待核查。"
         }
     }
 
@@ -249,7 +253,7 @@ import Photos
                 if operation.phase == .confirmed {
                     confirmed += 1
                 }
-                status = "已核对 \(processed)/\(selected.count) 组，完整确认 \(confirmed) 组。"
+                status = "已检查 \(processed)/\(selected.count) 项，已同步 \(confirmed) 项。"
                 if stop {
                     break
                 }
@@ -258,14 +262,14 @@ import Photos
             let final = try await store.loadPhotoBackupAlbumSync(scope: scope); try freshCheck()
             state = final
             manager.publishChanges(ifGeneration: manager.generation)
-            status = "本轮组织已停止或完成；以逐组确认状态为准。未知/部分结果会在下次明确预览后先fresh核查，不自动重发。"
+            status = "本次处理结束，请检查同步结果。"
         }
     }
 
     /// 页面关闭/后台/换号撤销当前操作；sending已在HTTP前落盘，迟到结果不能覆盖新上下文。
     func cancel() {
         generation = UUID(); task?.cancel(); prepared = false; monitor?.stop(); monitor = nil
-        status = "相簿组织已停止；映射及部分回执保留，未知项须重新预览核查。"
+        status = "同步已暂停，已完成的内容会保留。"
     }
 
     /// 所有明确写流程共用manager忙门和原Coordinator；先取得管理忙门，避免自动备份抢占新组织操作。
@@ -276,7 +280,7 @@ import Photos
         guard !running, !loading, !backup.running, !manager.busy, let scope = manager.backupScope, loadedScope == scope,
               backup.hasCurrentSavedSelection(using: manager) else { return nil }
         let run = generation, owner = manager.generation, access = authorization()
-        guard access == .authorized || access == .limited else { status = "需要已有照片访问权限，未启动组织。"; return nil }
+        guard access == .authorized || access == .limited else { status = "请先允许访问照片，再开始同步。"; return nil }
         running = true
         if observeChanges, monitor == nil {
             monitor = LocalPhotoChangeMonitor { [weak self] in self?.cancel() }
@@ -298,7 +302,7 @@ import Photos
                 }
             } catch {
                 if generation == run, manager.generation == owner {
-                    prepared = false; status = "组织未确认完成；保留已上传状态与关系回执。检查权限/连接或重新预览后继续。"
+                    prepared = false; status = "同步未完成，请检查权限或连接后重新检查。"
                 }
             }
         }
@@ -387,7 +391,7 @@ extension PhotoBackupAlbumSyncController {
             saved.version = PhotoBackupAlbumSyncState.currentVersion; saved.creations.append(intent)
             try await saveCreationState(saved, scope: scope, check: check)
             targets = values
-            status = "创建预览已保存：‘\(intent.name)’。当前有 \(values.count { $0.albumName == intent.name }) 本同名相簿；确认会另建空相簿，不会按名称认领。原目标及成员保留。"
+            status = "已有 \(values.count { $0.albumName == intent.name }) 个同名相簿，确认后仍会另建一本。"
         }
     }
 
@@ -411,7 +415,7 @@ extension PhotoBackupAlbumSyncController {
                     saved.creations[index].phase = .unknown
                 }
                 try await saveCreationState(saved, scope: scope, check: check)
-                status = saved.creations[index].phase == .rejected ? "创建请求被拒绝。原映射保留；修正权限/输入后可重新预览明确创建。" : "创建结果未知，未重发。请只读重核并明确选择现有目标；同名或新增列表项不能证明是本次创建。"
+                status = saved.creations[index].phase == .rejected ? "无法创建相簿，请检查权限与名称后重试。" : "创建结果待确认，请先核查后选择目标。"
                 return
             }
             try check()
@@ -437,7 +441,7 @@ extension PhotoBackupAlbumSyncController {
                 saved.creations[index].phase = .unknown
                 try await saveCreationState(saved, scope: scope, check: check)
                 targets = values
-                status = "已刷新现有目标；无法唯一核实本次创建。请在相簿选择器明确选目标，未按名称认领，也未再次POST。"
+                status = "相簿列表已更新，请明确选择服务器相簿。"
             }
         }
     }
@@ -449,7 +453,7 @@ extension PhotoBackupAlbumSyncController {
             guard let index = saved.creations.firstIndex(where: { $0.id == id }), saved.creations[index].phase == .prepared else { throw LibraryWriteError.unavailable }
             saved.creations[index].phase = .abandoned
             try await saveCreationState(saved, scope: scope, check: check)
-            status = "未发送的创建预览已取消；没有创建或删除远端相簿。"
+            status = "已取消新建。"
         }
     }
 
@@ -471,7 +475,7 @@ extension PhotoBackupAlbumSyncController {
         if !targets.contains(where: { UUID(uuidString: $0.id) == id }) {
             targets.append(fresh)
         }
-        status = "新空相簿已fresh核实并保存映射；原相簿与成员保留。照片仍须另行预览并确认增量补入。"
+        status = "新相簿已选为目标，检查内容后即可同步。"
     }
 
     /// 保存同一账本的创建状态；写前后核上下文，失败上抛，不发POST或覆盖上传任务。
@@ -578,3 +582,20 @@ extension PhotoBackupAlbumSyncController {
         try check()
     }
 }
+
+#if DEBUG
+    extension PhotoBackupAlbumSyncController {
+        func configureUIFixture(scope: MediaAccountScope?) {
+            loadedScope = scope
+            let target = UUID(uuidString: "11111111-1111-4111-8111-111111111111")!
+            titles = ["camera": "最近项目", "travel": "旅行"]
+            targets = [.init(id: target.uuidString, albumName: "手机照片", ownerId: "fixture")]
+            state = PhotoBackupAlbumSyncState(namespace: "synthetic")
+            state.mappings = [.init(localAlbumID: "camera", targetID: target, targetName: "手机照片")]
+            if ProcessInfo.processInfo.arguments.contains("-ui-testing-backup-create-preview") {
+                state = .init(namespace: "synthetic", mappings: state.mappings, version: 2,
+                              creations: [.init(localAlbumID: "camera", name: "新相簿")])
+            }
+        }
+    }
+#endif

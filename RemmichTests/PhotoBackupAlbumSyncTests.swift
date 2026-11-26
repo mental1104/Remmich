@@ -600,7 +600,8 @@ struct PhotoBackupAlbumSyncTests {
             #expect(restored.state.creations.first?.phase == .unknown)
             await fixture.server.setMode(.normal)
             await fixture.run(restored.recoverCreation(id, using: fixture.manager, backup: fixture.backup))
-            #expect(try await fixture.coldState().mappings.isEmpty)
+            let rejectedMapping = try await fixture.coldState()
+            #expect(rejectedMapping.mappings.isEmpty)
             #expect(await fixture.server.creationCount() == 1)
         }
     }
@@ -687,7 +688,8 @@ struct PhotoBackupAlbumSyncTests {
             await fixture.server.setSharedRole(role)
             await fixture.sync.load(using: fixture.manager, backup: fixture.backup)
             await fixture.run(fixture.sync.setMapping(localID: "include", targetID: albumSyncTarget2, using: fixture.manager, backup: fixture.backup))
-            #expect(try await fixture.coldState().mappings.isEmpty)
+            let persistedMappings = try await fixture.coldState().mappings
+            #expect(persistedMappings.isEmpty)
             #expect(await fixture.server.putCount(albumSyncPrimary) == 0)
             #expect(await fixture.server.member(albumSyncPrimary, target: albumSyncTarget2) == false)
         }
@@ -733,7 +735,8 @@ struct PhotoBackupAlbumSyncTests {
             #expect(try await fixture.coldState().creations.first?.phase == .received)
             await fixture.server.setMode(.normal); await fixture.server.setSharedRole("createdEditor")
             await fixture.run(fixture.sync.recoverCreation(id, using: fixture.manager, backup: fixture.backup))
-            #expect(try await fixture.coldState().mappings.isEmpty)
+            let persistedMappings = try await fixture.coldState().mappings
+            #expect(persistedMappings.isEmpty)
             #expect(try await fixture.coldState().creations.first?.phase == .received)
             #expect(await fixture.server.creationCount() == 1)
         }
@@ -753,8 +756,9 @@ struct PhotoBackupAlbumSyncTests {
                 }
                 await fixture.run(driver.contentsChanged())
                 #expect(driver.enabled && !driver.running)
-                #expect(try await fixture.coldState().automaticEnabled)
-                #expect(try await fixture.coldState().operations.first?.phase == .confirmed)
+                let savedAfterAutomaticSync = try await fixture.coldState()
+                #expect(savedAfterAutomaticSync.automaticEnabled)
+                #expect(savedAfterAutomaticSync.operations.first?.phase == .confirmed)
                 #expect(await fixture.server.putCount(albumSyncPrimary) == 1)
                 #expect(driver.managementChanged(fixture.manager.revision) == nil)
                 await fixture.run(driver.contentsChanged())
@@ -864,7 +868,8 @@ struct PhotoBackupAlbumSyncTests {
                 if !denied {
                     #expect(fixture.backup.excluded == ["draft"])
                 }
-                #expect(try await fixture.store.loadPhotoBackups(scope: fixture.scope).excludedAlbumIDs == ["exclude"])
+                let persistedExclusionRules = try await fixture.store.loadPhotoBackups(scope: fixture.scope)
+                #expect(persistedExclusionRules.excludedAlbumIDs == ["exclude"])
                 #expect(fixture.photos.hashReads == 0 && fixture.photos.authorizationRequests == 0)
             }
         }
@@ -1004,7 +1009,7 @@ struct PhotoBackupAlbumSyncTests {
             let exporter = AlbumAutomationExporter(directory: fixture.root.appending(path: "worker-original"), expected: fixture.photos.source)
             let worker = PhotoBackupWorker(store: fixture.store, exporter: exporter)
             let client = try #require(fixture.manager.client)
-            let result = try await worker.run(scope: fixture.scope, userID: fixture.scope.userID, allowCloud: journal.allowCloud, client: client, validateContext: {}, progress: { _, _ in })
+            let result = try await worker.run(scope: fixture.scope, userID: fixture.scope.userID, allowCloud: journal.allowCloud, client: client, preflightedJobIDs: Set(journal.jobs.map(\.id)), validateContext: {}, progress: { _, _ in })
             #expect(result.completed == 1 && result.failed == 0 && result.duplicates == 1)
             let completed = try await fixture.store.loadPhotoBackups(scope: fixture.scope)
             #expect(completed.jobs.first?.primaryChecksum == "qZk+NkcGgWq6PiVxeFDCbJzQ2J0=")
@@ -1070,7 +1075,7 @@ struct PhotoBackupAlbumSyncTests {
             #expect(final.automaticEnabled && final.operations.count == (boundary == "complete" ? 1 : 0))
             #expect(final.operations.first?.phase == (boundary == "complete" ? .confirmed : nil))
             #expect(await fixture.server.putCount(albumSyncPrimary) == (boundary == "complete" ? 1 : 0))
-            #expect(await fixture.server.originalCheckCount() == 1)
+            #expect(await fixture.server.bulkCheckCount() == 1)
             #expect(exporter.calls == 1 && exporter.cloudChoices == [true] && fixture.photos.authorizationRequests == 0)
             #expect(!FileManager.default.fileExists(atPath: exporter.directory.path))
             #expect(try await fixture.store.loadPhotoBackups(scope: fixture.scope).jobs.map(\.stage) == [.completed])
@@ -1468,12 +1473,13 @@ private actor AlbumSyncHTTPServer {
             }
             let offline: Any = mismatch == "unknown-online" ? NSNull() : mismatch == "offline"
             let revision: Any = mismatch == "unknown-version" ? NSNull() : albumSyncRevision.addingTimeInterval(mismatch == "revision" ? 1 : 0).ISO8601Format()
+            let livePhotoID: Any = kind == .livePhoto ? albumSyncMotion.uuidString : NSNull()
             return try json(["id": mismatch == "id" ? albumSyncJPEG.uuidString : asset.uuidString, "ownerId": mismatch == "owner" ? albumSyncTarget1.uuidString : albumSyncOwner,
                              "type": mismatch == "type" || kind == .video ? "VIDEO" : "IMAGE", "visibility": mismatch == "locked" ? "locked" : "timeline", "isTrashed": mismatch == "trashed", "isOffline": offline, "isEdited": false,
                              "isFavorite": false, "originalFileName": asset == albumSyncJPEG ? "synthetic.jpg" : "synthetic.dng",
                              "checksum": mismatch == "checksum" ? jpegChecksum : asset == albumSyncJPEG ? jpegChecksum : rawChecksum,
                              "updatedAt": revision,
-                             "livePhotoVideoId": kind == .livePhoto ? albumSyncMotion.uuidString : NSNull(), "exifInfo": NSNull()])
+                             "livePhotoVideoId": livePhotoID, "exifInfo": NSNull()])
         }
         if request.method == "PUT", let target = targets.first(where: { path == "/api/albums/" + $0.uuidString + "/assets" }) {
             // 解码真正客户端请求，未知字段或批量身份均拒绝。

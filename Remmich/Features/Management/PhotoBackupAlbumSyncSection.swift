@@ -25,78 +25,124 @@ struct PhotoBackupAlbumSyncSection: View {
     }
 
     var body: some View {
-        Section("相簿同步 · 手动增量补入") {
-            Toggle("自动相簿同步（本账户）", isOn: Binding(get: { automatic.enabled }, set: { value in Task { await automatic.setEnabled(value, using: manager) } }))
-                .disabled(automatic.configuring || (!automatic.enabled && (manager.client == nil || backup.requiresSelectionScan || backup.running || backup.configuringAutomatic || sync.state.mappings.isEmpty)))
-            Text(automatic.status).font(.footnote).foregroundStyle(.secondary)
-            Text("默认关闭。开启后在前台，或已开启系统后台备份的有效租约内，将安全新项目补入已映射目标。使用保存包含/排除，不创建相簿，不重放未知/失败/取消项，不为组织上传或下载原片。")
-                .font(.footnote).foregroundStyle(.secondary)
-            Text(sync.status)
-            Text("将当前包含且未排除的本地相簿，明确选择自有或具有编辑权限的共享相簿，或单独确认新建空相簿。只补入已确认照片的缺失成员关系；不上传、不从iCloud或Immich下载原片，不改名、不删除相簿/照片，也不自动移除成员。")
-                .font(.footnote).foregroundStyle(.secondary)
-            Text("普通照片、视频及Live主体可用当前匹配，或同源完整备份记录的原片摘要；RAW+JPEG可用双回执，或本机可用且未编辑的双原图摘要分别核对已有服务器原图。未完整证明项目跳过，不转为上传，不为组织下载iCloud。")
-                .font(.footnote).foregroundStyle(.secondary)
-            if sync.running {
-                ProgressView("已核对 \(sync.processed) 组，完整确认 \(sync.confirmed) 组")
-                Button(automatic.enabled ? "停止并关闭自动相簿同步" : "停止相簿组织", role: .destructive) {
-                    sync.cancel()
-                    if automatic.enabled || automatic.running {
-                        Task { await automatic.setEnabled(false, using: manager) }
+        Section("手机相簿 → 服务器相簿") {
+            if sync.hasCurrentAccount(using: manager) {
+                Toggle("自动同步", isOn: Binding(get: { automatic.enabled }, set: { value in Task { await automatic.setEnabled(value, using: manager) } }))
+                    .disabled(automatic.configuring || (!automatic.enabled && (manager.client == nil || backup.requiresSelectionScan || backup.running || backup.configuringAutomatic || sync.state.mappings.isEmpty)))
+                Text("只添加已备份照片，不删除已有照片。")
+                    .foregroundStyle(.secondary)
+                Text(automatic.status).foregroundStyle(.secondary)
+                Text(sync.status).foregroundStyle(.secondary)
+                if sync.running {
+                    ProgressView("已核对 \(sync.processed) 组，完整确认 \(sync.confirmed) 组")
+                    Button(automatic.enabled ? "暂停并关闭自动同步" : "暂停同步", role: .destructive) {
+                        sync.cancel()
+                        if automatic.enabled || automatic.running {
+                            Task { await automatic.setEnabled(false, using: manager) }
+                        }
+                    }
+                } else {
+                    if sync.loading {
+                        ProgressView("读取当前目标")
+                    }
+                    if unavailableTargets > 0 {
+                        Text("有 \(unavailableTargets) 个服务器相簿不可用，请点击对应项重新选择。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    ForEach(backup.selected.sorted(), id: \.self) { localID in
+                        NavigationLink {
+                            Form {
+                                Section("服务器相簿") {
+                                    Picker("同步到", selection: Binding<UUID?>(
+                                        get: { sync.state.mappings.first { $0.localAlbumID == localID }?.targetID },
+                                        set: { sync.setMapping(localID: localID, targetID: $0, using: manager, backup: backup) }
+                                    )) {
+                                        Text("不进行同步").tag(UUID?.none)
+                                        ForEach(sync.targets) { album in
+                                            if let id = UUID(uuidString: album.id) {
+                                                Text(album.albumName).tag(Optional(id))
+                                            }
+                                        }
+                                        if let saved = sync.state.mappings.first(where: { $0.localAlbumID == localID }),
+                                           !sync.targets.contains(where: { UUID(uuidString: $0.id) == saved.targetID })
+                                        {
+                                            Text("\(saved.targetName)（不可用）").tag(Optional(saved.targetID))
+                                        }
+                                    }.pickerStyle(.inline).disabled(creationBlocked)
+                                }
+                                Section("新建服务器相簿") { creationControls(localID: localID) }
+                                Section { Text(sync.status).foregroundStyle(.secondary) }
+                            }
+                            .navigationTitle(localTitle(localID))
+                            .confirmationDialog("新建服务器相簿？", isPresented: Binding(get: {
+                                if case .create? = confirmation {
+                                    return true
+                                }
+                                return false
+                            }, set: {
+                                if !$0 {
+                                    confirmation = nil
+                                }
+                            }), titleVisibility: .visible, presenting: confirmation) { action in
+                                if case let .create(id) = action {
+                                    Button("新建并使用") {
+                                        guard confirmationOwner == manager.generation else { return }
+                                        sync.createAndMap(id, using: manager, backup: backup)
+                                    }
+                                }
+                            } message: { action in
+                                if case let .create(id) = action {
+                                    Text("新建‘\(sync.state.creations.first { $0.id == id }?.name ?? "")’，即使同名也会另建相簿。")
+                                }
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(localTitle(localID))
+                                Text("→ \(sync.state.mappings.first { $0.localAlbumID == localID }?.targetName ?? "选择服务器相簿")")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }.disabled(creationBlocked)
+                    }
+                    Button("检查同步内容") { sync.prepare(using: manager, backup: backup) }
+                        .disabled(sync.loading || manager.busy || backup.running || backup.configuringAutomatic || backup.requiresSelectionScan || sync.state.mappings.isEmpty || unavailableTargets > 0)
+                    if sync.prepared {
+                        Text("可同步 \(sync.previewCount) 项，另有 \(sync.unmatched) 项待核查。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Button("同步照片") { confirmationOwner = manager.generation; confirmation = .members }
+                            .disabled(sync.previewCount == 0 || manager.busy || backup.running || backup.configuringAutomatic || backup.requiresSelectionScan || unavailableTargets > 0)
+                    }
+                    if !sync.state.operations.isEmpty {
+                        Text("已同步 \(sync.state.operations.count { $0.phase == .confirmed }) 项。")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
             } else {
-                if sync.loading {
-                    ProgressView("读取当前目标")
-                }
-                if unavailableTargets > 0 {
-                    Text("有 \(unavailableTargets) 个已保存目标当前不可用。请重新读取，或明确解除/改选映射；不会自动创建或选择其他相簿。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                ForEach(backup.selected.sorted(), id: \.self) { localID in
-                    Picker(sync.titles[localID] ?? backup.albums.first(where: { $0.id == localID })?.title ?? "手机相簿", selection: Binding<UUID?>(
-                        get: { sync.state.mappings.first { $0.localAlbumID == localID }?.targetID },
-                        set: { value in sync.setMapping(localID: localID, targetID: value, using: manager, backup: backup) }
-                    )) {
-                        Text("未映射").tag(UUID?.none)
-                        ForEach(sync.targets) { album in
-                            if let id = UUID(uuidString: album.id) {
-                                Text("\(album.albumName) · \(album.id.prefix(8))").tag(Optional(id))
-                            }
-                        }
-                        if let saved = sync.state.mappings.first(where: { $0.localAlbumID == localID }), !sync.targets.contains(where: { UUID(uuidString: $0.id) == saved.targetID }) {
-                            Text("原目标不可用 · \(saved.targetName) · \(saved.targetID.uuidString.prefix(8))").tag(Optional(saved.targetID))
-                        }
-                    }
+                Text("请读取当前账号的服务器相簿。")
+                Button("读取服务器相簿") { Task { await sync.load(using: manager, backup: backup) } }
                     .disabled(sync.loading || manager.busy || backup.running || backup.configuringAutomatic || backup.requiresSelectionScan)
-                    creationControls(localID: localID)
-                }
-                Button("预览相簿补入计划") { sync.prepare(using: manager, backup: backup) }
-                    .disabled(sync.loading || manager.busy || backup.running || backup.configuringAutomatic || backup.requiresSelectionScan || sync.state.mappings.isEmpty || unavailableTargets > 0)
-                if sync.prepared {
-                    Text("本次最多 \(sync.previewCount) 个逻辑组，\(sync.unmatched) 项待匹配或待完整回执。Live Photo只加入主体；RAW+JPEG需两份原图均确认才算整组完成。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Button("确认并立即补入") { confirmationOwner = manager.generation; confirmation = .members }
-                        .disabled(sync.previewCount == 0 || manager.busy || backup.running || backup.configuringAutomatic || backup.requiresSelectionScan || unavailableTargets > 0)
-                }
-                if !sync.state.operations.isEmpty {
-                    Text("已有记录：\(sync.state.operations.count { $0.phase == .confirmed }) 组已确认；\(sync.state.operations.count { $0.phase != .confirmed && !$0.confirmedAssetIDs.isEmpty }) 组保留部分确认。未知/中断项须重新预览核查。")
-                        .font(.footnote).foregroundStyle(.secondary)
+                if sync.loading {
+                    ProgressView("正在读取相簿")
                 }
             }
         }
-        .confirmationDialog("确认相簿操作？", isPresented: Binding(get: { confirmation != nil }, set: {
+        .confirmationDialog("确认相簿操作？", isPresented: Binding(get: {
+            if case .members? = confirmation {
+                return true
+            }
+            return false
+        }, set: {
             if !$0 {
                 confirmation = nil
             }
         }), titleVisibility: .visible, presenting: confirmation) { action in
             switch action {
             case .members:
-                Button("补入并逐项核查") {
+                Button("确认同步") {
                     guard confirmationOwner == manager.generation else { return }
                     sync.synchronize(using: manager, backup: backup)
                 }
             case let .create(id):
-                Button("确认新建并映射") {
+                Button("新建并使用") {
                     guard confirmationOwner == manager.generation else { return }
                     sync.createAndMap(id, using: manager, backup: backup)
                 }
@@ -104,11 +150,15 @@ struct PhotoBackupAlbumSyncSection: View {
         } message: { action in
             switch action {
             case .members:
-                Text("最多核对 \(sync.previewCount) 个逻辑组。只使用已保存UUID目标；本次不会创建、改名或删除相簿/照片，中断保留待核查状态。")
+                Text("将最多 \(sync.previewCount) 项照片添加到所选服务器相簿，保留已有内容。")
             case let .create(id):
                 Text("创建 ‘\(sync.state.creations.first { $0.id == id }?.name ?? "")’。即使已有同名相簿也会另建一本。原目标及照片保留；照片要另行预览补入。结果未知时不会重发创建。")
             }
         }
+    }
+
+    private func localTitle(_ id: String) -> String {
+        sync.titles[id] ?? backup.albums.first { $0.id == id }?.title ?? "手机相簿"
     }
 
     /// localID为已保存包含相簿；名称草稿只在本面板内，不改变备份/iCloud草稿，预览成功才保存创建意图。
@@ -116,20 +166,20 @@ struct PhotoBackupAlbumSyncSection: View {
         if let intent = sync.state.creations.first(where: { $0.localAlbumID == localID && $0.unresolved }) {
             Text("待处理创建：\(intent.name)").font(.footnote)
             if intent.phase == .prepared {
-                Button("确认创建新相簿…") { confirmationOwner = manager.generation; confirmation = .create(intent.id) }
+                Button("确认新建…") { confirmationOwner = manager.generation; confirmation = .create(intent.id) }
                     .disabled(creationBlocked)
-                Button("取消未发送的创建预览") { sync.abandonPreparedCreation(intent.id, using: manager, backup: backup) }
+                Button("取消新建") { sync.abandonPreparedCreation(intent.id, using: manager, backup: backup) }
                     .disabled(creationBlocked)
             } else {
-                Text(intent.receiptID == nil ? "创建结果未知。请只读核查后明确选择现有目标；同名不能证明是本次创建，不会再次发送POST。" : "已有本次201身份回执，需重新核实目标后完成映射，不会再次创建。")
+                Text(intent.receiptID == nil ? "创建结果待确认，请先核查再选择目标。" : "相簿已创建，请核查后使用。")
                     .font(.footnote).foregroundStyle(.secondary)
-                Button("只读核查创建结果") { sync.recoverCreation(intent.id, using: manager, backup: backup) }
+                Button("核查创建结果") { sync.recoverCreation(intent.id, using: manager, backup: backup) }
                     .disabled(creationBlocked)
             }
         } else {
-            TextField("新相簿名（单独确认后创建）", text: Binding(get: { creationNames[localID] ?? sync.titles[localID] ?? "" }, set: { creationNames[localID] = $0 }))
+            TextField("相簿名", text: Binding(get: { creationNames[localID] ?? sync.titles[localID] ?? "" }, set: { creationNames[localID] = $0 }))
                 .disabled(creationBlocked)
-            Button("预览创建新相簿并映射") {
+            Button("新建相簿…") {
                 sync.prepareCreation(localID: localID, name: creationNames[localID] ?? sync.titles[localID] ?? "", using: manager, backup: backup)
             }
             .disabled(creationBlocked || (creationNames[localID] ?? sync.titles[localID] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

@@ -225,8 +225,27 @@ final nonisolated class LibraryMutationClient: Sendable {
     /// queries为最多64个不重复nonce的本机完整字节摘要；官方precheck只查现有资源，accept仅返回未命中，绝不上传。
     /// 精确200、逐ID唯一回执及duplicate/isTrashed必须完整；结果仍须调用方fresh owner/版本/编辑状态验证。
     @concurrent func lookupLocalMediaChecksums(_ queries: [LocalMediaChecksumQuery]) async throws -> [LocalMediaChecksumLookup] {
-        guard queries.count <= LocalMediaChecksumQuery.batchLimit,
-              Set(queries.map(\.id)).count == queries.count else { throw LocalPhotoChecksumError.invalidInput }
+        try await lookupChecksumValues(queries.map { ($0.id, $0.digest.sha1Hex) })
+    }
+
+    /// Official cached hashes, not newly-read bytes. Reuse only the transport validation,
+    /// without manufacturing LocalPhotoByteDigest/proof or claiming media was read.
+    @concurrent func lookupBackupHistoryChecksums(_ values: [String]) async throws -> [String: LocalMediaChecksumLookup.Outcome] {
+        guard values.count <= 64, Set(values).count == values.count else { throw LocalPhotoChecksumError.invalidInput }
+        let queries: [(UUID, String)] = try values.map { value in
+            guard let bytes = Data(base64Encoded: value), bytes.count == 20, bytes.base64EncodedString() == value else { throw LocalPhotoChecksumError.invalidDigest }
+            return (UUID(), bytes.map { String(format: "%02x", $0) }.joined())
+        }
+        let results = try await lookupChecksumValues(queries)
+        let byID = Dictionary(uniqueKeysWithValues: results.map { ($0.id, $0.outcome) })
+        return try Dictionary(uniqueKeysWithValues: zip(values, queries).map { value, query in
+            guard let outcome = byID[query.0] else { throw LibraryWriteError.malformedResponse }
+            return (value, outcome)
+        })
+    }
+
+    @concurrent private func lookupChecksumValues(_ queries: [(UUID, String)]) async throws -> [LocalMediaChecksumLookup] {
+        guard queries.count <= 64, Set(queries.map(\.0)).count == queries.count else { throw LocalPhotoChecksumError.invalidInput }
         guard !queries.isEmpty else { return [] }
         // id仅本次nonce，checksum固定十六进制SHA1；不附带文件、Photos标识、metadata或上传参数。
         struct Body: Encodable { let assets: [Item]; struct Item: Encodable { let id: String; let checksum: String } }
@@ -253,11 +272,11 @@ final nonisolated class LibraryMutationClient: Sendable {
         }
         // 官方根对象；不能用其他数组或空响应冒充所有资源未命中。
         struct Response: Decodable { let results: [Item] }
-        let body = Body(assets: queries.map { .init(id: $0.id.uuidString.lowercased(), checksum: $0.digest.sha1Hex) })
+        let body = Body(assets: queries.map { .init(id: $0.0.uuidString.lowercased(), checksum: $0.1) })
         let data = try await send("POST", ["assets", "bulk-upload-check"], body: JSONEncoder().encode(body), expectedStatus: 200)
         guard data.count <= 262_144 else { throw LibraryWriteError.malformedResponse }
         let results = try JSONDecoder().decode(Response.self, from: data).results
-        let expected = Set(queries.map { $0.id.uuidString.lowercased() })
+        let expected = Set(queries.map { $0.0.uuidString.lowercased() })
         guard results.count == queries.count, Set(results.map(\.id)) == expected else { throw LibraryWriteError.malformedResponse }
         var mapped: [String: LocalMediaChecksumLookup.Outcome] = [:]
         for result in results {
@@ -276,8 +295,8 @@ final nonisolated class LibraryMutationClient: Sendable {
         }
         try Task.checkCancellation()
         return try queries.map { query in
-            guard let outcome = mapped[query.id.uuidString.lowercased()] else { throw LibraryWriteError.malformedResponse }
-            return .init(id: query.id, outcome: outcome)
+            guard let outcome = mapped[query.0.uuidString.lowercased()] else { throw LibraryWriteError.malformedResponse }
+            return .init(id: query.0, outcome: outcome)
         }
     }
 

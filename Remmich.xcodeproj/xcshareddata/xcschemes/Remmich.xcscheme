@@ -12,23 +12,29 @@
          </BuildActionEntry>
       </BuildActionEntries>
    </BuildAction>
-   <!-- 此方案只运行既有App逻辑测试；双设备UI回归仍由原RemmichSearchUI方案完整负责。 -->
-   <TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv="YES">
+   <!-- 本地备份验收可通过同一Remmich方案执行；既有搜索UI方案继续保留。 -->
+   <TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv="NO">
       <Testables>
          <TestableReference skipped="NO" parallelizable="NO">
             <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="F84699503066C25F00C68930" BuildableName="RemmichTests.xctest" BlueprintName="RemmichTests" ReferencedContainer="container:Remmich.xcodeproj"/>
+         </TestableReference>
+         <TestableReference skipped="NO" parallelizable="NO">
+            <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="D20000000000000000000005" BuildableName="RemmichUITests.xctest" BlueprintName="RemmichUITests" ReferencedContainer="container:Remmich.xcodeproj"/>
          </TestableReference>
       </Testables>
       <MacroExpansion>
          <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="F84699433066C25E00C68930" BuildableName="Remmich.app" BlueprintName="Remmich" ReferencedContainer="container:Remmich.xcodeproj"/>
       </MacroExpansion>
+      <CommandLineArguments>
+         <CommandLineArgument argument="-ui-testing-signed-out" isEnabled="YES"/>
+      </CommandLineArguments>
    </TestAction>
    <LaunchAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB" launchStyle="0" useCustomWorkingDirectory="NO" ignoresPersistentStateOnLaunch="NO" debugDocumentVersioning="YES" debugServiceExtension="internal" allowLocationSimulation="NO">
       <BuildableProductRunnable runnableDebuggingMode="0">
          <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="F84699433066C25E00C68930" BuildableName="Remmich.app" BlueprintName="Remmich" ReferencedContainer="container:Remmich.xcodeproj"/>
       </BuildableProductRunnable>
    </LaunchAction>
-   <ProfileAction buildConfiguration="Release" shouldUseLaunchSchemeArgsEnv="YES" savedToolIdentifier="" useCustomWorkingDirectory="NO" debugDocumentVersioning="YES">
+   <ProfileAction buildConfiguration="Release" shouldUseLaunchSchemeArgsEnv="NO" savedToolIdentifier="" useCustomWorkingDirectory="NO" debugDocumentVersioning="YES">
       <BuildableProductRunnable runnableDebuggingMode="0">
          <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="F84699433066C25E00C68930" BuildableName="Remmich.app" BlueprintName="Remmich" ReferencedContainer="container:Remmich.xcodeproj"/>
       </BuildableProductRunnable>

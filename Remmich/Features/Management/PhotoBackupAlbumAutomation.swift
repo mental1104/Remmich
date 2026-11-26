@@ -7,7 +7,7 @@ import Photos
     private(set) var enabled = false
     private(set) var configuring = false
     private(set) var running = false
-    private(set) var status = "自动相簿同步默认关闭；仅前台或已开启系统后台时使用保存的映射与相簿规则。"
+    private(set) var status = "自动同步已关闭。"
     @ObservationIgnored private let sync: PhotoBackupAlbumSyncController
     @ObservationIgnored private let backup: PhotoBackupController
     @ObservationIgnored private let matching: LocalMediaMatchController
@@ -95,10 +95,10 @@ import Photos
             if value {
                 suppressedScopes.remove(scope.cacheNamespace)
             }
-            status = value ? "已开启自动增量补入；仅前台或有效系统后台备份租约处理安全新关系，不创建或重试未知/失败/取消项。" : "自动规则已关闭并保存；已发送请求仍可能已保存，其他实例在下次检查时停止，不回滚已有成员。"
+            status = value ? "自动同步已开启，使用已选的服务器相簿。" : "自动同步已关闭，已添加的照片会保留。"
         } catch {
             if manager.generation == owner {
-                status = "自动相簿开关未确认保存；请重读并明确设置，不自动扩大同步范围。"
+                status = "自动同步设置未保存，请重新读取后重试。"
             }
         }
         await previous?.value
@@ -163,7 +163,7 @@ import Photos
         enabled = saved.automaticEnabled && !suppressedScopes.contains(scope.cacheNamespace)
         guard enabled else { monitor?.stop(); monitor = nil; return true }
         let access = authorization()
-        guard access == .authorized || access == .limited else { status = "自动相簿等待已有照片授权；不主动弹框，不从iCloud或Immich下载原片。"; return false }
+        guard access == .authorized || access == .limited else { status = "自动同步需要照片访问权限。"; return false }
         if active, observePhotos, monitor == nil {
             monitor = LocalPhotoChangeMonitor { [weak self] in self?.contentsChanged() }
         }
@@ -176,7 +176,7 @@ import Photos
         guard sync.prepared else { status = sync.status; return false }
         let planned = sync.previewCount
         guard planned > 0 else {
-            sync.cancel(); status = "本次没有安全的新相簿关系；失败/未知/取消及部分回执仍保留手动核查。"
+            sync.cancel(); status = "暂无可自动同步的新照片，未确认的项目需要单独核查。"
             return true
         }
         guard let work = sync.synchronize(using: manager, backup: backup, automatic: true, validateExternal: check) else { pending = true; return false }
@@ -232,7 +232,7 @@ import Photos
                 } catch {
                     guard epoch == run, manager.generation == owner else { return }
                     running = false
-                    status = "本轮自动相簿已停止；未知/失败/取消项保留，需手动核查，不自动重放。"
+                    status = "自动同步已暂停，未确认的项目需要单独核查。"
                     return
                 }
             }

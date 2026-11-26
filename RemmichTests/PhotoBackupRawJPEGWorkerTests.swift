@@ -208,7 +208,7 @@ private nonisolated let rawJPEGTestJPEGID = UUID(uuidString: "22222222-2222-4222
         let owner = manager.generation
         let workerStore = cold ? SQLiteLibraryIndexStore(databaseURL: database) : store
         let worker = PhotoBackupWorker(store: workerStore, exporter: PhotoKitBackupResourceExporter(rawJPEGReader: system))
-        return try await worker.run(scope: scope, userID: "synthetic", allowCloud: false, client: client, validateContext: { [manager, scope] in
+        return try await worker.run(scope: scope, userID: "synthetic", allowCloud: false, client: client, preflightedJobIDs: Set(workerStore.loadPhotoBackups(scope: scope).jobs.map(\.id)), validateContext: { [manager, scope] in
             guard manager.generation == owner, manager.backupScope == scope else { throw LibraryWriteError.changedAccount }
         }, progress: { _, _ in })
     }
