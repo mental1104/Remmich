@@ -9,6 +9,118 @@ import Testing
 @Suite("Native foreground original backup")
 @MainActor struct PhotoBackupNativeAutomaticTests {
     @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func preparingQueuePersistsPauseAndDefersMatchedVersionsWithoutReadingOriginals(_ cloud: Bool) async throws {
+        try await withNativeAutomatic(enabled: true, cloud: cloud) { f in
+            let before = try await f.journal()
+            try #require(before.nativeForegroundBackupEnabled == true && f.port.scans == 0)
+            let baseline = try #require(before.jobs.first { $0.source.localID == "baseline" })
+            let baselineBytes = try nativeAutomaticPayload(baseline)
+            let matched = nativeAutomaticAsset("display-matched", at: 2)
+            f.port.assets += [matched, nativeAutomaticAsset("needs-original-check", at: 3)]
+            f.port.displayEvidence[matched.source.localID] = nativeAutomaticDisplayEvidence(matched.source)
+            let task = try #require(await f.controller.prepareQueue(using: f.manager))
+            await f.track(task)?.value
+            let prepared = try await f.journal()
+            #expect(prepared.nativeForegroundBackupEnabled == false && !f.controller.nativeForegroundBackupEnabled)
+            #expect(prepared.allowCloud == cloud && !f.controller.requiresSelectionScan)
+            #expect(prepared.jobs.count == 2 && !prepared.jobs.contains { $0.source.localID == matched.source.localID })
+            let candidate = try #require(prepared.jobs.first { $0.source.localID == "needs-original-check" })
+            #expect(candidate.stage == .queued && candidate.attempts == 0 && candidate.primaryAssetID == nil && candidate.motionAssetID == nil)
+            let retained = try #require(prepared.jobs.first { $0.id == baseline.id })
+            #expect(try nativeAutomaticPayload(retained) == baselineBytes)
+            #expect(f.port.evidenceReads > 0 && f.port.scans == 1 && f.port.albumReads == 0)
+            let scans = f.port.scans
+            await f.activate()?.value
+            await f.request()?.value
+            await f.track(f.controller.networkRouteValidated(using: f.manager, scope: f.scope, eventID: UUID()))?.value
+            #expect(f.port.scans == scans && f.exporter.observations.isEmpty && f.server.counts == [0, 0, 0, 0])
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func preparingNativeQueueWithCloudDraftStillPersistsPauseAndPreservesTheDraft(_ savedCloud: Bool) async throws {
+        try await withNativeAutomatic(enabled: true, cloud: savedCloud) { f in
+            let before = try await f.journal()
+            try #require(before.version == 5 && before.nativeForegroundBackupEnabled == true)
+            f.port.assets.append(nativeAutomaticAsset("cloud-draft-candidate", at: 2))
+            let draft = !savedCloud
+            f.controller.allowCloud = draft
+            try #require(f.controller.requiresSelectionScan && f.controller.nativeForegroundBackupEnabled && f.port.scans == 0)
+            let task = try #require(await f.controller.prepareQueue(using: f.manager))
+            await f.track(task)?.value
+            let prepared = try await f.journal()
+            #expect(prepared.version == 5 && prepared.nativeForegroundBackupEnabled == false)
+            #expect(prepared.allowCloud == draft && f.controller.allowCloud == draft && !f.controller.requiresSelectionScan)
+            let candidate = try #require(prepared.jobs.first { $0.source.localID == "cloud-draft-candidate" })
+            #expect(candidate.stage == .queued && candidate.attempts == 0)
+            await f.activate()?.value
+            await f.request()?.value
+            await f.track(f.controller.networkRouteValidated(using: f.manager, scope: f.scope, eventID: UUID()))?.value
+            let cold = f.makeController()
+            await cold.load(using: f.manager)
+            await f.track(cold.automaticConditionsChanged(using: f.manager, scope: f.scope, active: true))?.value
+            #expect(!cold.nativeForegroundBackupEnabled && cold.allowCloud == draft)
+            #expect(f.port.scans == 1 && f.port.albumReads == 0 && f.exporter.observations.isEmpty && f.server.counts == [0, 0, 0, 0])
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func preparingLegacyQueueCannotPromoteAlbumAutomaticConsent() async throws {
+        try await withNativeAutomatic(cloud: true, legacy: true) { f in
+            let before = try await f.journal()
+            try #require(before.foregroundAutomaticEnabled == true && f.controller.requiresSelectionScan)
+            await f.activate()?.value
+            let task = try #require(await f.controller.prepareQueue(using: f.manager))
+            await f.track(task)?.value
+            let prepared = try await f.journal()
+            #expect(prepared.version == 4 && prepared.scanSource == .nativeLibrary && prepared.nativeForegroundBackupEnabled != true)
+            #expect(prepared.allowCloud && prepared.foregroundAutomaticEnabled != true && prepared.backgroundAutomaticEnabled != true
+                && prepared.foregroundNetworkRecoveryEnabled != true)
+            #expect(!prepared.jobs.isEmpty && prepared.jobs.allSatisfy { $0.stage == .queued && $0.attempts == 0 })
+            #expect(!f.controller.requiresSelectionScan && !f.controller.nativeForegroundBackupEnabled)
+            await f.request()?.value
+            #expect(f.port.scans == 1 && f.port.albumReads == 0 && f.exporter.observations.isEmpty && f.server.counts == [0, 0, 0, 0])
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: ["cancel", "account"])
+    func retiredQueuePreparationCannotAddCandidatesOrStartOriginals(_ reason: String) async throws {
+        try await withNativeAutomatic(enabled: true, cloud: true) { f in
+            let before = try await f.journal()
+            let baseline = try #require(before.jobs.first)
+            let baselineBytes = try nativeAutomaticPayload(baseline)
+            f.port.assets.append(nativeAutomaticAsset("late-prepared-candidate", at: 2))
+            let gate = NativeAutomaticConsentGate()
+            f.port.beforeScanReturn = { await gate.hold() }
+            defer { gate.release(); f.port.beforeScanReturn = nil }
+            let task = try #require(await f.controller.prepareQueue(using: f.manager))
+            _ = f.track(task)
+            _ = f.track(Task { await task.value; gate.operationFinished() })
+            try #require(await gate.waitForEntry())
+            if reason == "cancel" {
+                task.cancel()
+            } else {
+                f.manager.configure(session: f.otherAccount, endpoint: f.endpoint)
+            }
+            gate.release(); await task.value
+            let saved = try await f.journal()
+            #expect(saved.nativeForegroundBackupEnabled == false && saved.allowCloud)
+            #expect(saved.jobs.count == before.jobs.count && !saved.jobs.contains { $0.source.localID == "late-prepared-candidate" })
+            let retained = try #require(saved.jobs.first { $0.id == baseline.id })
+            #expect(try nativeAutomaticPayload(retained) == baselineBytes)
+            #expect(f.exporter.observations.isEmpty && f.server.counts == [0, 0, 0, 0])
+            if reason == "account" {
+                let other = try await f.store.loadPhotoBackups(scope: MediaAccountScope(session: f.otherAccount))
+                #expect(other.jobs.isEmpty && other.nativeForegroundBackupEnabled != true)
+            } else {
+                let scans = f.port.scans
+                await f.activate()?.value; await f.request()?.value
+                #expect(f.port.scans == scans && f.exporter.observations.isEmpty && f.server.counts == [0, 0, 0, 0])
+            }
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
     func defaultOffAndLegacyConsentNeverAuthorizeNativeOriginals(_ legacy: Bool) async throws {
         try await withNativeAutomatic(legacy: legacy) { f in
             f.port.assets.append(nativeAutomaticAsset("not-authorized", at: 2))
@@ -244,13 +356,33 @@ private nonisolated func nativeAutomaticPayload(_ job: PhotoBackupJob) throws ->
     let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]; return try encoder.encode(job)
 }
 
+private nonisolated func nativeAutomaticDisplayEvidence(_ source: PhotoBackupSource) -> PhotoBackupDisplayAliasEvidence {
+    let identity = LocalPhotoIdentity(localIdentifier: source.localID, modificationDate: source.modifiedAt, mediaKind: .image)
+    let association = LocalMediaAssociation(remoteID: UUID(), remoteRevision: Date(timeIntervalSince1970: 20),
+                                            localIdentity: identity, checksum: nativeAutomaticDigest, source: .exactCloudIdentity)
+    let work = LocalPhotoDisplayLocalWork(localID: source.localID, cloudID: "synthetic:matched-cloud-id", identityVersion: "synthetic-current-version",
+                                          evidenceHash: "synthetic-accepted-evidence", result: .matched, reason: .matched)
+    return .init(association: association, work: work)
+}
+
 @MainActor private final class NativeAutomaticPhotos {
     var authorization: PHAuthorizationStatus = .authorized
     var assets = [nativeAutomaticAsset("baseline", at: 1)]
     private(set) var scans = 0
     var albumReads = 0
+    var displayEvidence: [String: PhotoBackupDisplayAliasEvidence] = [:]
+    private(set) var evidenceReads = 0
+    var beforeScanReturn: (@MainActor () async throws -> Void)?
     func scan(_ validate: @escaping @MainActor @Sendable () throws -> Void) async throws -> [PhotoBackupScannedAsset] {
-        scans += 1; try Task.checkCancellation(); try validate(); return assets
+        scans += 1; try Task.checkCancellation(); try validate()
+        try await beforeScanReturn?()
+        try Task.checkCancellation(); try validate()
+        return assets
+    }
+
+    func evidence(_ ids: [String]) -> [PhotoBackupDisplayAliasEvidence] {
+        evidenceReads += 1
+        return ids.compactMap { displayEvidence[$0] }
     }
 }
 
@@ -323,7 +455,7 @@ private nonisolated func nativeAutomaticPayload(_ job: PhotoBackupJob) throws ->
         .init(store: store, exporter: exporter, albumLoader: {
             port.albumReads += 1; Issue.record("Native backup must not request album permission or selection"); throw LibraryWriteError.unavailable
         }, authorizationStatus: { port.authorization }, observeAutomaticPhotos: false, preflight: NativeAutomaticPreflight(),
-        scanSource: .nativeLibrary, libraryScanner: { validate in try await port.scan(validate) }, candidateEvidence: { _, _ in [] })
+        scanSource: .nativeLibrary, libraryScanner: { validate in try await port.scan(validate) }, candidateEvidence: { ids, _ in port.evidence(ids) })
     }
 
     func makeController() -> PhotoBackupController {

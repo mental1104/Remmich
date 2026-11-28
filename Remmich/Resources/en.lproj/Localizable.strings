@@ -1753,3 +1753,21 @@
 "Native library backup is paused. Saved progress is retained and new Photos items will wait until you enable backup again." = "Native library backup is paused. Saved progress is retained and new Photos items will wait until you enable backup again.";
 "The library backup setting could not be saved. No new automatic backup will start. Reload and confirm the setting again." = "The library backup setting could not be saved. No new automatic backup will start. Reload and confirm the setting again.";
 "Native library backup is waiting for Photos access, a connection, or a confirmed queue. Saved progress is retained." = "Native library backup is waiting for Photos access, a connection, or a confirmed queue. Saved progress is retained.";
+
+/* Visible original-backup queue */
+"Backup Queue" = "Backup Queue";
+"Prepare Backup Queue" = "Prepare Backup Queue";
+"Cancel Queue Preparation" = "Cancel Queue Preparation";
+"View Photos thumbnails and each upload stage. Preparing the queue pauses automatic backup; originals are read only after you start backup." = "View Photos thumbnails and each upload stage. Preparing the queue pauses automatic backup; originals are read only after you start backup.";
+"No Backup Tasks" = "No Backup Tasks";
+"Scan the Photos library to prepare backup tasks. Opening this page does not upload originals." = "Scan the Photos library to prepare backup tasks. Opening this page does not upload originals.";
+"Tasks" = "Tasks";
+"Current Stage" = "Current Stage";
+"Waiting for Duplicate Check" = "Waiting for Duplicate Check";
+"Retry This Item" = "Retry This Item";
+"Cancel Task" = "Cancel Task";
+"Preview unavailable" = "Preview unavailable";
+"Local Photos preview" = "Local Photos preview";
+"Checking or Uploading Original" = "Checking or Uploading Original";
+"Originals are downloaded from Photos or iCloud only after backup starts. Checksums are checked on Immich before upload; duplicates keep the existing server item." = "Originals are downloaded from Photos or iCloud only after backup starts. Checksums are checked on Immich before upload; duplicates keep the existing server item.";
+"iCloud Original Downloads" = "iCloud Original Downloads";

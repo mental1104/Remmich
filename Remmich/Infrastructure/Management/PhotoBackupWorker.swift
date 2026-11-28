@@ -97,9 +97,12 @@ nonisolated struct PhotoBackupRunResult: Sendable {
                     }
                     try job.exported()
                     try await checkpoint(job, scope: scope, validateContext: validateContext)
+                    progress(job, result)
+                    try checkContext(validateContext)
                     if job.source.kind == .rawJPEG {
                         try await uploadImages(&job, resources: resources, scope: scope, userID: userID, client: client,
-                                               metadata: preflight?.uploadMetadata[job.source], validateContext: validateContext)
+                                               metadata: preflight?.uploadMetadata[job.source], validateContext: validateContext,
+                                               progress: { progress($0, result) })
                     } else {
                         // 普通原片的字节证明独立于可选云身份；不能因缺cloudID/creationDate跳过fresh校验。
                         let originalChecksum: String?
@@ -118,6 +121,8 @@ nonisolated struct PhotoBackupRunResult: Sendable {
                             }
                             try job.recordMotion(id)
                             try await checkpoint(job, scope: scope, validateContext: validateContext)
+                            progress(job, result)
+                            try checkContext(validateContext)
                         }
                         let primary = try await client.upload(file: resources.primary.file, filename: resources.primary.name,
                                                               created: resources.created, modified: resources.modified, favorite: resources.favorite,
@@ -128,6 +133,8 @@ nonisolated struct PhotoBackupRunResult: Sendable {
                         }
                         try job.recordPrimary(primaryID, duplicate: primary.status == "duplicate", checksum: originalChecksum ?? primary.checksum)
                         try await checkpoint(job, scope: scope, validateContext: validateContext)
+                        progress(job, result)
+                        try checkContext(validateContext)
                         // created与duplicate都回读真实主体；部分Live Photo回执永远不能替代最终配对核对。
                         let confirmed = try await client.asset(primaryID.uuidString)
                         try checkContext(validateContext)
@@ -207,7 +214,8 @@ nonisolated struct PhotoBackupRunResult: Sendable {
     /// resources来自完整导出，scope/userID/context固定，metadata为已观察的可选云身份；第二份失败保留第一份回执。
     private func uploadImages(_ job: inout PhotoBackupJob, resources: PhotoBackupResources, scope: MediaAccountScope,
                               userID: String, client: any PhotoBackupUploading, metadata: LocalMediaMobileMetadata?,
-                              validateContext: @MainActor () throws -> Void) async throws
+                              validateContext: @MainActor () throws -> Void,
+                              progress: @MainActor (PhotoBackupJob) -> Void) async throws
     {
         guard let pair = job.source.rawJPEG, let jpeg = resources.jpeg, resources.motion == nil,
               resources.primary.name == pair.raw.originalFilename, jpeg.name == pair.jpeg.originalFilename
@@ -230,9 +238,13 @@ nonisolated struct PhotoBackupRunResult: Sendable {
             try Self.verifyImage(asset, receipt: receipt, userID: userID)
             try job.recordImage(receipt, role: role)
             try await checkpoint(job, scope: scope, validateContext: validateContext)
+            progress(job)
+            try checkContext(validateContext)
         }
         try job.imagesUploaded()
         try await checkpoint(job, scope: scope, validateContext: validateContext)
+        progress(job)
+        try checkContext(validateContext)
         // 第一份确认后仍可能被回收/删除；整组完成前再分别fresh读取，不能把先前部分确认当成最终快照。
         guard let raw = job.rawReceipt, let jpeg = job.jpegReceipt else { throw LibraryWriteError.malformedResponse }
         for receipt in [raw, jpeg] {

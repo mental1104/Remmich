@@ -74,6 +74,7 @@ import Photos
     }
 
     private(set) var jobs: [PhotoBackupJob] = []
+    @ObservationIgnored let queue = PhotoBackupQueuePresentation()
     /// 界面读取时按当前语言格式化，不改变队列、取消代际或后台执行状态。
     var status: String {
         L10n.text(statusMessage)
@@ -317,6 +318,49 @@ import Photos
             } catch { showFailure(error, manager: manager, owner: owner) }
         }
         return task
+    }
+
+    /// Preparing the preview is a manual pause, never consent to read/upload originals.
+    /// Read the persisted source mode: a changed iCloud draft also sets requiresSelectionScan
+    /// on a native v5 journal and must not be mistaken for a legacy, never-consented queue.
+    @discardableResult
+    func prepareQueue(using manager: LibraryManagementController) async -> Task<Void, Never>? {
+        guard usesNativeLibrarySource, !running, !configuringAutomatic, !manager.busy,
+              let scope = manager.backupScope, configurationScope == scope else { return nil }
+        let owner = manager.generation, previous = automaticTask
+        let validatePreparation: @MainActor @Sendable () throws -> Void = {
+            try Task.checkCancellation()
+            try Self.validate(manager, owner: owner, scope: scope)
+            guard self.configurationScope == scope else { throw LibraryWriteError.changedAccount }
+        }
+        configuringAutomatic = true
+        automaticEpoch = UUID(); automaticRequested = false; automaticNetworkRecoveryRequested = false
+        automaticTask = nil
+        previous?.cancel(); automaticMonitor?.stop(); automaticMonitor = nil
+        automaticSuppressedScopes.insert(scope.cacheNamespace)
+        defer { configuringAutomatic = false }
+        await previous?.value
+        do {
+            try validatePreparation()
+            let saved = try await PhotoBackupRunCoordinator.perform(scope: scope) { [store] in
+                try validatePreparation()
+                var journal = try await store.loadPhotoBackups(scope: scope)
+                try validatePreparation()
+                if journal.scanSource == .nativeLibrary {
+                    try journal.setNativeForegroundBackupEnabled(false)
+                    try await store.updatePhotoBackupAutomationSettings(scope: scope, nativeForeground: false)
+                    try validatePreparation()
+                }
+                return journal
+            }
+            try validatePreparation()
+            apply(saved, scope: scope, restoreConfiguration: false)
+            configuringAutomatic = false
+            return scanLibrary(using: manager)
+        } catch {
+            showFailure(error, manager: manager, owner: owner)
+            return nil
+        }
     }
 
     /// Explicit metadata-only full-library scan. It neither exports originals nor starts an upload worker.
@@ -746,6 +790,7 @@ import Photos
                     }
                     try await store.savePhotoBackups(journal, scope: scope)
                     try Self.validate(manager, owner: owner, scope: scope)
+                    self.queue.restore(journal.jobs, scope: scope)
                     self.total = journal.jobs.count { $0.stage == .queued }
                     let cloud = journal.allowCloud
                     self.writeDiagnostics(phase: "preflighting", force: true)
@@ -773,6 +818,7 @@ import Photos
                                 }
                             },
                             progress: { job, result in
+                                self.queue.update(job, scope: scope)
                                 self.completed = result.completed; self.duplicates = result.duplicates; self.failed = result.failed
                                 self.skipped = result.skipped; self.review = result.review
                                 self.processed = result.completed + result.failed + result.skipped + result.review
@@ -879,6 +925,7 @@ import Photos
         backgroundAutomaticEnabled = !usesNativeLibrarySource && journal.backgroundAutomaticEnabled == true && !backgroundSuppressedScopes.contains(scope.cacheNamespace)
         configurationScope = scope
         jobs = journal.jobs
+        queue.restore(journal.jobs, scope: scope)
         unattemptedSummary = .init(jobs: journal.jobs)
         total = jobs.count
     }
@@ -933,6 +980,9 @@ import Photos
             try Task.checkCancellation(); try Self.validate(manager, owner: owner, scope: scope)
             try await store.checkpointPhotoBackupMatches(jobs, scope: scope, associations: associations)
             try Task.checkCancellation(); try Self.validate(manager, owner: owner, scope: scope)
+            for job in jobs {
+                queue.update(job, scope: scope)
+            }
             processed += jobs.count
             localMatches?.acceptBackupMatches(associations, using: manager)
             statusMessage = "已保存匹配进度 \(processed) 项；中断后可继续剩余项目。"
@@ -1041,6 +1091,7 @@ extension PhotoBackupController {
     /// 返回本轮退役/自动任务以便测试等待；同条件重复通知复用任务，不并发重扫。
     @discardableResult
     func automaticConditionsChanged(using manager: LibraryManagementController, scope: MediaAccountScope?, active: Bool? = nil) -> Task<Void, Never>? {
+        queue.retainAccount(manager.savedAccountScope)
         let nextActive = active ?? automaticActive
         guard automaticManager !== manager || automaticManagerGeneration != manager.generation || automaticScope != scope || automaticActive != nextActive else {
             return automaticTask

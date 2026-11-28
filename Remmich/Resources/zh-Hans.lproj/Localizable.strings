@@ -1753,3 +1753,21 @@
 "Native library backup is paused. Saved progress is retained and new Photos items will wait until you enable backup again." = "原生资料库备份已暂停。已保存的进度保留，新增 Photos 项目会等待你再次开启备份。";
 "The library backup setting could not be saved. No new automatic backup will start. Reload and confirm the setting again." = "资料库备份设置未能保存，不会启动新的自动备份。请重新读取并确认设置。";
 "Native library backup is waiting for Photos access, a connection, or a confirmed queue. Saved progress is retained." = "原生资料库备份正在等待 Photos 权限、网络连接或已确认的队列；已保存的进度保留。";
+
+/* Visible original-backup queue */
+"Backup Queue" = "备份队列";
+"Prepare Backup Queue" = "准备待备份队列";
+"Cancel Queue Preparation" = "取消队列准备";
+"View Photos thumbnails and each upload stage. Preparing the queue pauses automatic backup; originals are read only after you start backup." = "查看本机缩略图和逐项上传状态。准备队列会暂停自动备份；由你开始备份后才读取原片。";
+"No Backup Tasks" = "暂无备份任务";
+"Scan the Photos library to prepare backup tasks. Opening this page does not upload originals." = "扫描照片资料库后生成待校验任务。打开此页面不会上传原片。";
+"Tasks" = "任务";
+"Current Stage" = "当前阶段";
+"Waiting for Duplicate Check" = "等待查重";
+"Retry This Item" = "重试此项";
+"Cancel Task" = "取消任务";
+"Preview unavailable" = "缩略图暂不可用";
+"Local Photos preview" = "本机 Photos 缩略图";
+"Checking or Uploading Original" = "查重并上传原图";
+"Originals are downloaded from Photos or iCloud only after backup starts. Checksums are checked on Immich before upload; duplicates keep the existing server item." = "开始备份后才从 Photos 或 iCloud 准备原片；上传前按 checksum 查重，重复项复用服务器已有文件。";
+"iCloud Original Downloads" = "iCloud 原片下载";

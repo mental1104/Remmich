@@ -19,7 +19,8 @@ struct PhotoBackupView: View {
     @State private var confirmationOwner: UUID?
     @State private var showsConfiguration = false
     @State private var importsHistory = false
-    @State private var visibleJobs = 100
+    @State private var preparingQueue = false
+    @State private var queuePreparationTask: Task<Void, Never>?
 
     /// controller提供当前鉴权通道，backup由Media统一持有，页面草稿/手动任务与前台自动化共享同一持久队列事实。
     /// albumSync/albumAutomation同由Media持有；页面只借用，关闭页面不能销毁正在运行的自动规则。
@@ -119,33 +120,52 @@ struct PhotoBackupView: View {
                         }
                     }
                 }
-                if !backup.running, !backup.jobs.isEmpty {
-                    Section {
-                        DisclosureGroup("Recent Tasks (\(backup.jobs.count))") {
-                            ForEach(Array(backup.jobs.prefix(visibleJobs).enumerated()), id: \.element.id) { index, job in
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text("第 \(index + 1) 项 · \(kindTitle(for: job.source.kind)) · \(stateTitle(for: job))")
-                                    if let reason = job.failure {
-                                        Text(L10n.string(reason.message)).font(.footnote).foregroundStyle(.secondary)
+                Section {
+                    NavigationLink {
+                        PhotoBackupQueueView(controller: controller, backup: backup, retry: { id in
+                            resumesUnattempted = false; retryID = id; confirmationOwner = controller.generation; confirmsResume = true
+                        }, cancel: { id in
+                            backup.cancelJob(id, using: controller)
+                        })
+                        .toolbar {
+                            ToolbarItemGroup(placement: .bottomBar) {
+                                if preparingQueue {
+                                    Button("Cancel Queue Preparation", role: .cancel) { queuePreparationTask?.cancel() }
+                                        .accessibilityIdentifier("backup-queue-cancel-preparation")
+                                } else if backup.running {
+                                    Button("Pause Backup", role: .destructive) {
+                                        Task { await backup.stopManually(using: controller) }
                                     }
-                                    if [.queued, .paused, .failed].contains(job.stage) {
-                                        HStack {
-                                            Button("只重试这一项") {
-                                                resumesUnattempted = false; retryID = job.id; confirmationOwner = controller.generation; confirmsResume = true
-                                            }
-                                            .disabled(backup.requiresSelectionScan)
-                                            Button("取消任务", role: .destructive) { backup.cancelJob(job.id, using: controller) }
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .disabled(loadingQueue || backup.configuringAutomatic || controller.busy)
+                                    .accessibilityIdentifier("backup-queue-pause")
+                                } else {
+                                    Button("Prepare Backup Queue") {
+                                        Task { await prepareVisibleQueue() }
                                     }
+                                    .disabled(preparingQueue || backup.configuringAutomatic || controller.client == nil || controller.busy)
+                                    .accessibilityIdentifier("backup-queue-prepare")
+                                    Spacer()
+                                    Button(originalBackupActionTitle) {
+                                        resumesUnattempted = false; retryID = nil; confirmationOwner = controller.generation; confirmsResume = true
+                                    }
+                                    .disabled(preparingQueue || backup.configuringAutomatic || backup.requiresSelectionScan || backup.queue.pending == 0 || controller.client == nil || controller.busy)
+                                    .accessibilityIdentifier("backup-queue-start")
                                 }
                             }
-                            if visibleJobs < backup.jobs.count {
-                                Button("显示后续任务") { visibleJobs += 100 }
+                        }
+                        .task {
+                            // Entering an empty queue prepares metadata and candidates only.
+                            // Original work remains behind the existing manual confirmation.
+                            if backup.queue.total == 0, !backup.running {
+                                await prepareVisibleQueue()
                             }
                         }
+                    } label: {
+                        LabeledContent("Backup Queue") { Text(backup.queue.total, format: .number) }
                     }
+                    .accessibilityIdentifier("backup-queue-entry")
+                    .disabled(loadingQueue || backup.configuringAutomatic)
+                } footer: {
+                    Text("View Photos thumbnails and each upload stage. Preparing the queue pauses automatic backup; originals are read only after you start backup.")
                 }
             }
             .navigationTitle("Library Sync")
@@ -190,7 +210,7 @@ struct PhotoBackupView: View {
                 } catch { /* 新代际或页面退役会取消等待，不重排队列。 */ }
             }
             .onChange(of: controller.generation) { _, _ in
-                queueReadTask?.cancel(); backup.cancelPageWork()
+                queueReadTask?.cancel(); queuePreparationTask?.cancel(); backup.cancelPageWork()
                 // Media负责自动实例的账号退役；旧页面迟到的dismiss不能取消已接管新账号的自动任务。
                 if !albumAutomation.running {
                     albumSync.cancel()
@@ -203,18 +223,39 @@ struct PhotoBackupView: View {
                     if phase != .background {
                         return
                     }
-                    queueReadTask?.cancel()
+                    queueReadTask?.cancel(); queuePreparationTask?.cancel()
                     backup.automaticConditionsChanged(using: controller, scope: controller.backupScope, active: false)
                     backup.cancel()
                 }
             }
             .onDisappear {
-                queueReadTask?.cancel(); backup.cancelPageWork(); if !albumAutomation.running {
+                queueReadTask?.cancel(); queuePreparationTask?.cancel(); backup.cancelPageWork(); if !albumAutomation.running {
                     albumSync.cancel()
                 }
             }
         }
         .interactiveDismissDisabled(backup.running && !backup.automaticRunning)
+    }
+
+    @MainActor private func prepareVisibleQueue() async {
+        guard !preparingQueue, !loadingQueue, !backup.running, !backup.configuringAutomatic else { return }
+        preparingQueue = true
+        let preparation = Task {
+            if let operation = await backup.prepareQueue(using: controller) {
+                await withTaskCancellationHandler {
+                    await operation.value
+                } onCancel: {
+                    operation.cancel()
+                }
+            }
+        }
+        queuePreparationTask = preparation
+        defer { preparingQueue = false; queuePreparationTask = nil }
+        await withTaskCancellationHandler {
+            await preparation.value
+        } onCancel: {
+            preparation.cancel()
+        }
     }
 
     /// Full-library display identity counts come from the reconciler, independently of backup and timeline indexing.
