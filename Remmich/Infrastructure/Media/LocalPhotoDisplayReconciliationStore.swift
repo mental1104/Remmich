@@ -219,6 +219,7 @@ actor LocalPhotoDisplayReconciliationStore: LocalPhotoDisplayReconciliationStori
                     try db.execute("INSERT INTO local_work(local_id,result,payload,inventory) VALUES(?,?,?,?) ON CONFLICT(local_id) DO UPDATE SET result=excluded.result,payload=excluded.payload,inventory=excluded.inventory", [.text(row.localID), .text(row.result.rawValue), .blob(payload), .text(checkpoint.inventoryFingerprint)])
                 }
                 for (value, payload) in encodedLinks {
+                    try db.execute("DELETE FROM source_facts WHERE remote_id=?", [.text(value.remoteID.uuidString)])
                     guard let evidence = try db.text("SELECT evidence_hash FROM metadata_assets WHERE snapshot_id=? AND asset_id=?", [.text(active.id.uuidString), .text(value.remoteID.uuidString)]) else { throw LocalPhotoDisplayReconciliationError.invalidState }
                     try db.execute("INSERT INTO alias_links(local_id,remote_id,access,payload,evidence_hash,observed_snapshot) VALUES(?,?,?,?,?,?) ON CONFLICT(local_id) DO UPDATE SET remote_id=excluded.remote_id,access=excluded.access,payload=excluded.payload,evidence_hash=excluded.evidence_hash,observed_snapshot=excluded.observed_snapshot",
                                    [.text(value.localIdentity.localIdentifier), .text(value.remoteID.uuidString), .text(checkpoint.access.rawValue), .blob(payload), .text(evidence), .text(active.id.uuidString)])
@@ -256,22 +257,61 @@ actor LocalPhotoDisplayReconciliationStore: LocalPhotoDisplayReconciliationStori
                          associationCount: db.integer("SELECT COUNT(*) FROM display_links"))
     }
 
-    /// Immich-unlinked persistence is intentionally deferred. These stubs never grant a fallback capability.
-    func lookupSourceFacts(assetIDs: [UUID], scope _: MediaAccountScope, access _: LocalPhotoLibraryAccess) throws -> [LocalPhotoDisplaySourceFact] {
+    /// A negative source fact is usable only within the complete metadata snapshot and Photos access that authorized it.
+    /// It says no portable identity was declared, never that the asset is absent from Photos or iCloud.
+    func lookupSourceFacts(assetIDs: [UUID], scope: MediaAccountScope, access: LocalPhotoLibraryAccess) throws -> [LocalPhotoDisplaySourceFact] {
         try Task.checkCancellation()
         guard assetIDs.count <= 64, Set(assetIDs).count == assetIDs.count else { throw LocalPhotoDisplayReconciliationError.invalidBatch }
-        return []
+        guard !assetIDs.isEmpty, access == .full || access == .limited else { return [] }
+        let db = try database(scope)
+        guard try snapshot(db) != nil else { return [] }
+        let sql = "SELECT payload,remote_id,access FROM source_facts WHERE " + Self.currentSourceFactPredicate
+            + " AND access=? AND remote_id IN (" + Self.placeholders(assetIDs.count) + ") ORDER BY remote_id"
+        let values = [DisplayDBValue.text(access.rawValue)] + assetIDs.map { .text($0.uuidString) }
+        return try db.query(sql, values) { row in
+            let fact = try JSONDecoder().decode(LocalPhotoDisplaySourceFact.self, from: row.data(0))
+            try Self.validateSourceFact(fact)
+            guard fact.assetID.uuidString == row.string(1), fact.access.rawValue == row.string(2), fact.access == access
+            else { throw LocalPhotoDisplayReconciliationError.invalidDatabase }
+            return fact
+        }
     }
 
-    func saveSourceFact(_: LocalPhotoDisplaySourceFact, scope _: MediaAccountScope, permit _: LocalMediaSavePermit) throws -> Bool {
+    func saveSourceFact(_ fact: LocalPhotoDisplaySourceFact, scope: MediaAccountScope, permit: LocalMediaSavePermit) throws -> Bool {
         try Task.checkCancellation()
-        return false
+        try Self.validateSourceFact(fact)
+        guard try permit.writeIfCurrent({ try Task.checkCancellation() }) else { return false }
+        let db = try database(scope, permit: permit), payload = try JSONEncoder().encode(fact)
+        var saved = false
+        let current = try permit.writeIfCurrent {
+            try db.transaction {
+                guard let active = try self.snapshot(db),
+                      try db.integer("SELECT COUNT(*) FROM metadata_rows WHERE snapshot_id=? AND asset_id=?", [.text(active.id.uuidString), .text(fact.assetID.uuidString)]) == 0,
+                      try db.integer("SELECT COUNT(*) FROM alias_links WHERE remote_id=? AND " + Self.currentAliasPredicate, [.text(fact.assetID.uuidString)]) == 0,
+                      try db.integer("SELECT COUNT(*) FROM display_links WHERE remote_id=? AND " + Self.currentLinkPredicate, [.text(fact.assetID.uuidString)]) == 0
+                else { return }
+                try Task.checkCancellation()
+                try db.execute("INSERT INTO source_facts(remote_id,access,snapshot_id,payload) VALUES(?,?,?,?) ON CONFLICT(remote_id,access) DO UPDATE SET snapshot_id=excluded.snapshot_id,payload=excluded.payload",
+                               [.text(fact.assetID.uuidString), .text(fact.access.rawValue), .text(active.id.uuidString), .blob(payload)])
+                try Task.checkCancellation()
+                saved = true
+            }
+        }
+        return current && saved
     }
 
-    func removeSourceFacts(ids: [UUID], scope _: MediaAccountScope, permit: LocalMediaSavePermit) throws -> Bool {
+    func removeSourceFacts(ids: [UUID], scope: MediaAccountScope, permit: LocalMediaSavePermit) throws -> Bool {
         try Task.checkCancellation()
         guard ids.count <= 64, Set(ids).count == ids.count else { throw LocalPhotoDisplayReconciliationError.invalidBatch }
-        return try permit.writeIfCurrent { try Task.checkCancellation() }
+        guard try permit.writeIfCurrent({ try Task.checkCancellation() }) else { return false }
+        guard !ids.isEmpty else { return true }
+        let db = try database(scope, permit: permit)
+        return try permit.writeIfCurrent {
+            try db.transaction {
+                try db.execute("DELETE FROM source_facts WHERE remote_id IN (" + Self.placeholders(ids.count) + ")", ids.map { .text($0.uuidString) })
+                try Task.checkCancellation()
+            }
+        }
     }
 
     /// Cross-inventory candidates, not permission to skip current counter migration.
@@ -334,6 +374,7 @@ actor LocalPhotoDisplayReconciliationStore: LocalPhotoDisplayReconciliationStori
         try Task.checkCancellation()
         return try permit.writeIfCurrent {
             try db.transaction {
+                try db.execute("DELETE FROM source_facts WHERE remote_id=?", [.text(value.remoteID.uuidString)])
                 let old = try db.query("SELECT payload FROM alias_links WHERE local_id=?", [.text(value.localIdentity.localIdentifier)], map: Self.decodeLink).first
                 if old != value {
                     try db.execute("DELETE FROM local_work WHERE local_id=?", [.text(value.localIdentity.localIdentifier)])
@@ -353,6 +394,7 @@ actor LocalPhotoDisplayReconciliationStore: LocalPhotoDisplayReconciliationStori
         try Task.checkCancellation()
         return try permit.writeIfCurrent {
             try db.transaction {
+                try db.execute("DELETE FROM source_facts WHERE remote_id=?", [.text(id.uuidString)])
                 try db.execute("DELETE FROM local_work WHERE local_id IN (SELECT local_id FROM alias_links WHERE remote_id=?)", [.text(id.uuidString)])
                 try db.execute("DELETE FROM alias_links WHERE remote_id=?", [.text(id.uuidString)])
                 try db.execute("DELETE FROM display_links WHERE remote_id=?", [.text(id.uuidString)])
@@ -441,12 +483,19 @@ actor LocalPhotoDisplayReconciliationStore: LocalPhotoDisplayReconciliationStori
 
     private nonisolated static let currentAliasPredicate = currentLinkPredicate.replacingOccurrences(of: "display_links.", with: "alias_links.")
 
+    private nonisolated static let currentSourceFactPredicate = "source_facts.snapshot_id=(SELECT value FROM meta WHERE key='active') AND NOT EXISTS(SELECT 1 FROM metadata_rows m WHERE m.snapshot_id=source_facts.snapshot_id AND m.asset_id=source_facts.remote_id) AND NOT EXISTS(SELECT 1 FROM alias_links WHERE alias_links.remote_id=source_facts.remote_id AND " + currentAliasPredicate + ") AND NOT EXISTS(SELECT 1 FROM display_links WHERE display_links.remote_id=source_facts.remote_id AND " + currentLinkPredicate + ")"
+
     private nonisolated static func placeholders(_ count: Int) -> String {
         Array(repeating: "?", count: count).joined(separator: ",")
     }
 
     private nonisolated static func validateIDs(_ ids: [String]) throws {
         guard ids.count <= 64, Set(ids).count == ids.count, ids.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 4096 }) else { throw LocalPhotoDisplayReconciliationError.invalidBatch }
+    }
+
+    private nonisolated static func validateSourceFact(_ value: LocalPhotoDisplaySourceFact) throws {
+        guard value.displayRevision.timeIntervalSince1970.isFinite, value.observedAt.timeIntervalSince1970.isFinite,
+              value.access == .full || value.access == .limited else { throw LocalPhotoDisplayReconciliationError.invalidBatch }
     }
 
     private nonisolated static func validateLink(_ value: LocalMediaAssociation) throws {
@@ -584,6 +633,7 @@ actor LocalPhotoDisplayReconciliationStore: LocalPhotoDisplayReconciliationStori
             guard try permit.writeIfCurrent({
                 try db.transaction {
                     for value in values[start ..< min(start + 64, values.count)] {
+                        try db.execute("DELETE FROM source_facts WHERE remote_id=?", [.text(value.remoteID.uuidString)])
                         try db.execute("INSERT INTO display_links(remote_id,local_id,access,payload) VALUES(?,?,?,?) ON CONFLICT(remote_id) DO NOTHING",
                                        [.text(value.remoteID.uuidString), .text(value.localIdentity.localIdentifier), .text(document.access.rawValue), .blob(JSONEncoder().encode(value))])
                         try db.execute("INSERT INTO alias_links(local_id,remote_id,access,payload) VALUES(?,?,?,?) ON CONFLICT(local_id) DO NOTHING",
@@ -637,6 +687,7 @@ private final nonisolated class DisplayReconciliationDatabase {
                 try execute("CREATE INDEX IF NOT EXISTS display_local ON display_links(local_id,access)")
                 try execute("CREATE TABLE IF NOT EXISTS alias_links(local_id TEXT PRIMARY KEY,remote_id TEXT NOT NULL,access TEXT NOT NULL,payload BLOB NOT NULL,evidence_hash TEXT,observed_snapshot TEXT)")
                 try execute("CREATE INDEX IF NOT EXISTS alias_remote ON alias_links(remote_id,access,local_id)")
+                try execute("CREATE TABLE IF NOT EXISTS source_facts(remote_id TEXT NOT NULL,access TEXT NOT NULL,snapshot_id TEXT NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,payload BLOB NOT NULL,PRIMARY KEY(remote_id,access))")
                 try execute("CREATE TABLE IF NOT EXISTS local_work(local_id TEXT PRIMARY KEY,result TEXT NOT NULL,payload BLOB NOT NULL,inventory TEXT NOT NULL)")
                 try execute("CREATE TABLE IF NOT EXISTS work_counts(inventory TEXT NOT NULL,result TEXT NOT NULL,count INTEGER NOT NULL CHECK(count>=0),PRIMARY KEY(inventory,result))")
                 try execute("CREATE TRIGGER IF NOT EXISTS work_count_insert AFTER INSERT ON local_work BEGIN INSERT INTO work_counts(inventory,result,count) VALUES(new.inventory,new.result,1) ON CONFLICT(inventory,result) DO UPDATE SET count=count+1; END")

@@ -19,6 +19,7 @@ struct ImmichThumbnail: View {
     var didFail: () -> Void = {}
 
     @State private var retryID = 0
+    @State private var pendingSourceRetries = 0
 
     var body: some View {
         let request = media.imageRequest(for: descriptor, priority: priority)
@@ -27,6 +28,7 @@ struct ImmichThumbnail: View {
             request: request,
             transaction: .init(animation: animatesImageLoading ? .easeOut(duration: 0.18) : nil)
         ) { state in
+            let pendingSource = Self.isPendingSource(state.error)
             ZStack {
                 if showsBackground {
                     Rectangle()
@@ -39,6 +41,7 @@ struct ImmichThumbnail: View {
                     rendered(Image(uiImage: placeholderImage))
                 } else if state.error != nil, !isCacheOnly {
                     Button {
+                        pendingSourceRetries = 0
                         retryID += 1
                     } label: {
                         Image(systemName: "arrow.clockwise")
@@ -63,13 +66,22 @@ struct ImmichThumbnail: View {
                 }
             }
             .clipped()
+            .task(id: "\(retryID)|\(pendingSource)") {
+                guard pendingSource, pendingSourceRetries < 3 else { return }
+                do {
+                    try await Task.sleep(for: .milliseconds(250 * (1 << pendingSourceRetries)))
+                    try Task.checkCancellation()
+                    pendingSourceRetries += 1
+                    retryID += 1
+                } catch { /* A disappearing cell must not schedule another image request. */ }
+            }
         }
         .pipeline(media.pipeline ?? .shared)
         .priority(priority)
         .onCompletion { result in
             media.recordThumbnailUICompletion(result, descriptor: descriptor)
             switch result {
-            case let .success(response): didLoad(response)
+            case let .success(response): pendingSourceRetries = 0; didLoad(response)
             case let .failure(error):
                 if let pipelineError = error as? ImagePipeline.Error, case .cancelled = pipelineError {
                     return
@@ -82,6 +94,16 @@ struct ImmichThumbnail: View {
         }
         .onDisappear(.cancel)
         .id("\(descriptor.assetID)-\(descriptor.updatedAt.timeIntervalSinceReferenceDate)-\(retryID)")
+    }
+
+    /// Only transient identity restoration may retry here. HTTP, Photos resource errors and
+    /// cancellation retain their existing behavior, so scrolling cannot create a network retry loop.
+    private static func isPendingSource(_ error: (any Error)?) -> Bool {
+        guard let error else { return false }
+        if error is LocalPhotoDisplayEvidencePending {
+            return true
+        }
+        return (error as? ImagePipeline.Error)?.dataLoadingError is LocalPhotoDisplayEvidencePending
     }
 
     private func rendered(_ image: Image) -> some View {

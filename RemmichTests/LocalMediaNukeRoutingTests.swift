@@ -9,6 +9,92 @@ import UIKit
 /// 真实恢复/匹配Controller→MediaLibraryController→Nuke链；仅替换Photos/远端metadata/字节来源，不复制路由算法。
 @Suite("Local media Nuke routing", .serialized)
 @MainActor struct LocalMediaNukeRoutingTests {
+    @Test(.timeLimit(.minutes(1))) func strictServerOnlyEvidenceActuallyLoadsImmichThumbnailThroughNuke() async throws {
+        let fixture = try await routingFixture(strictPhotoSourcePolicy: true, hasAssociation: false)
+        defer { fixture.close() }
+        let request = try #require(fixture.media.imageRequest(for: fixture.descriptor(.thumbnail)))
+        let pipeline = try #require(fixture.media.pipeline)
+        let response = try await pipeline.imageTask(with: request).response
+        #expect(response.image.size == CGSize(width: 11, height: 7))
+        #expect(fixture.reader.imageReads == 0 && fixture.reader.originalReads == 0)
+        let facts = try #require(fixture.sourceFacts)
+        let saved = await facts.savedFacts
+        #expect(saved.count == 1 && saved.first?.displayRevision == routingRevision)
+        #expect(fixture.matches.permitsImmichFallback(assetID: fixture.assetID, revision: routingRevision))
+        #expect(fixture.evidenceServer?.requests == ["asset", "metadata"])
+        try routingAssertRemote(fixture.loader.requests, fixture: fixture, derivative: .thumbnail)
+        #expect(fixture.media.mediaReadOrigin(assetID: fixture.assetID, revision: routingRevision) == .immichResource)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func lateServerOnlyThumbnailCannotPublishAfterPositivePhotosIdentityAppears() async throws {
+        let fixture = try await routingFixture(strictPhotoSourcePolicy: true, hasAssociation: false, holdRemote: true)
+        defer { fixture.close() }
+        let gate = try #require(fixture.remoteGate)
+        let request = try #require(fixture.media.imageRequest(for: fixture.descriptor(.thumbnail)))
+        let pipeline = try #require(fixture.media.pipeline)
+        let imageTask = pipeline.imageTask(with: request)
+        let pending = Task { try await imageTask.response }
+        let watcher = Task { _ = await pending.result; gate.finished() }
+        guard await gate.waitForEntry() else {
+            await watcher.value
+            Issue.record("Server-only request must reach the actual remote DataLoader before retirement.")
+            return
+        }
+        #expect(fixture.matches.permitsImmichFallback(assetID: fixture.assetID, revision: routingRevision))
+        let facts = try #require(fixture.sourceFacts)
+        _ = try await facts.merge(fixture.association, scope: MediaAccountScope(session: fixture.session), access: .full, permit: LocalMediaSavePermit())
+        fixture.matches.acceptBackupMatches([fixture.association], using: fixture.media.management)
+        #expect(fixture.matches.association(assetID: fixture.assetID, revision: routingRevision) == fixture.association)
+        #expect(!fixture.matches.permitsImmichFallback(assetID: fixture.assetID, revision: routingRevision))
+        gate.release(); await gate.waitForReturn(); await watcher.value
+        do {
+            _ = try await pending.value
+            Issue.record("A retired server-only request must not publish Immich pixels.")
+        } catch {
+            let failure = try #require(error as? ImagePipeline.Error)
+            #expect(failure.dataLoadingError is LocalPhotoDisplayEvidencePending)
+        }
+        #expect(fixture.media.mediaReadOrigin(assetID: fixture.assetID, revision: routingRevision) == nil)
+        #expect(fixture.reader.imageReads == 0 && fixture.reader.originalReads == 0)
+        try routingAssertRemote(fixture.loader.requests, fixture: fixture, derivative: .thumbnail)
+    }
+
+    @Test func thumbnailRequestConstructionDoesNotSynchronouslyObservePhotos() async throws {
+        let fixture = try await routingFixture()
+        defer { fixture.close() }
+        fixture.reader.thumbnailVersion = "already-prepared-version"
+        for _ in 0 ..< 1000 {
+            _ = try #require(fixture.media.imageRequest(for: fixture.descriptor(.thumbnail)))
+        }
+        #expect(fixture.reader.freshSourceVersionReads == 0 && fixture.reader.imageReads == 0)
+        #expect(fixture.loader.requests.isEmpty)
+    }
+
+    @Test func speculativeKnownPhotosRequestsCannotOccupyVisibleCloudLoadingSlots() async throws {
+        let fixture = try await routingFixture()
+        defer { fixture.close() }
+        let pipeline = try #require(fixture.media.pipeline)
+        let speculative = try #require(fixture.media.imageRequest(for: fixture.descriptor(.thumbnail), priority: .low, isSpeculative: true))
+        #expect(speculative.options.contains(.returnCacheDataDontLoad))
+        do {
+            _ = try await pipeline.imageTask(with: speculative).response
+            Issue.record("A cold speculative Photos request must not start a cloud read.")
+        } catch {
+            guard case .dataMissingInCache = try #require(error as? ImagePipeline.Error) else {
+                Issue.record("Expected a cache-only miss before the producer starts."); return
+            }
+        }
+        #expect(fixture.reader.imageReads == 0 && fixture.loader.requests.isEmpty)
+        let lowPriorityVisible = try #require(fixture.media.imageRequest(for: fixture.descriptor(.thumbnail), priority: .low))
+        #expect(!lowPriorityVisible.options.contains(.returnCacheDataDontLoad))
+        let visible = try #require(fixture.media.imageRequest(for: fixture.descriptor(.thumbnail), priority: .normal))
+        #expect(!visible.options.contains(.returnCacheDataDontLoad))
+        let result = try await pipeline.imageTask(with: visible).response
+        #expect(result.image.size == CGSize(width: 3, height: 2))
+        #expect(fixture.reader.imageReads == 1 && fixture.loader.requests.isEmpty)
+    }
+
     /// 生产规则不能由预取优先级或useLocalPhotos参数绕过，也不能以Photos暂不可见推断server-only。
     @Test(arguments: [true, false])
     func strictThumbnailPolicyDoesNotFetchImmichAfterLocalMiss(_ hasAuthorizedIdentity: Bool) async throws {
@@ -17,7 +103,7 @@ import UIKit
         if !hasAuthorizedIdentity {
             fixture.inventory.authorization = .denied
         }
-        let request = try #require(fixture.media.imageRequest(for: fixture.descriptor(.thumbnail), priority: .low,
+        let request = try #require(fixture.media.imageRequest(for: fixture.descriptor(.thumbnail), priority: .normal,
                                                               useSavedPhotos: false, useLocalPhotos: false))
         let pipeline = try #require(fixture.media.pipeline)
         do {
@@ -353,6 +439,10 @@ private nonisolated let routingAssetID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
     let session: AccountSession
     let profileSession: URLSession
     let exportStore: SQLiteLibraryIndexStore
+    let association: LocalMediaAssociation
+    let sourceFacts: RoutingSourceFactPersistence?
+    let remoteGate: RoutingGate?
+    let evidenceServer: RoutingEmptyEvidenceServer?
     var assetID: String {
         routingAssetID
     }
@@ -364,7 +454,10 @@ private nonisolated let routingAssetID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
     /// 关闭实际账号/会话，移除本例恢复目录；绝不使用普通用户的export store或全局URLProtocol注册。
     func close() {
-        reader.gate.release(); media.clearAll(); profileSession.invalidateAndCancel()
+        reader.gate.release(); remoteGate?.release(); media.clearAll(); profileSession.invalidateAndCancel()
+        if evidenceServer != nil {
+            RoutingEvidenceProtocol.remove(host: session.apiURL.host!)
+        }
         let store = exportStore, directory = root, namespace = MediaAccountScope(session: session).cacheNamespace
         Task {
             // Retire this private SQLite connection before unlinking its files; pending old loads
@@ -377,7 +470,7 @@ private nonisolated let routingAssetID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
 /// 真实原子保存后按共享匹配协议冷恢复；Reader运行时核对当前Photos身份，不直接设置私有map或强制独立扫描。
 @MainActor private func routingFixture(localImage: Bool = true, photosObjectExists: Bool = true, video: Bool = false,
-                                       strictPhotoSourcePolicy: Bool = false) async throws -> RoutingFixture
+                                       strictPhotoSourcePolicy: Bool = false, hasAssociation: Bool = true, holdRemote: Bool = false) async throws -> RoutingFixture
 {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("LocalRouting-\(UUID())", isDirectory: true)
     let endpoint = URL(string: "https://routing-\(UUID().uuidString.lowercased()).invalid/prefix/api")!
@@ -395,17 +488,28 @@ private nonisolated let routingAssetID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
                                       isTrashed: false, isOffline: false, isEdited: false, checksum: Data(repeating: 0xAA, count: 20).base64EncodedString(), updatedAt: routingRevision)
     let association = try #require(LocalMediaAssociation.verified(remote: asset, requestedID: asset.id, ownerID: session.userID, local: identity, source: .mobileMetadata))
     let store = LocalMediaAssociationStore(directory: root.appendingPathComponent("matches"))
-    let saved = try await store.save(.init(scope: scope, enabled: true, access: .full, associations: [association], followsBackup: true), scope: scope, permit: LocalMediaSavePermit())
+    let saved = try await store.save(.init(scope: scope, enabled: true, access: .full, associations: hasAssociation ? [association] : [], followsBackup: true), scope: scope, permit: LocalMediaSavePermit())
     #expect(saved)
     let inventory = RoutingInventory(id: identity.localIdentifier)
     let remote = RoutingRemote(asset: asset)
+    let sourceFacts = hasAssociation ? nil : RoutingSourceFactPersistence(scope: scope)
+    let displayPersistence: any LocalPhotoDisplayAssociationPersisting = if let sourceFacts {
+        sourceFacts
+    } else {
+        LocalPhotoDisplayAssociationStore(directory: root.appendingPathComponent("display-matches"))
+    }
+    let evidenceServer = hasAssociation ? nil : RoutingEmptyEvidenceServer(ownerID: session.userID)
+    if let evidenceServer {
+        RoutingEvidenceProtocol.install(evidenceServer, host: endpoint.host!)
+    }
     let matches = LocalMediaMatchController(inventory: inventory, metadata: RoutingMetadata(snapshot: snapshot), checksum: RoutingChecksum(),
                                             remote: remote, persistence: store,
-                                            displayPersistence: LocalPhotoDisplayAssociationStore(directory: root.appendingPathComponent("display-matches")),
+                                            displayPersistence: displayPersistence,
                                             observeChanges: false, strictPhotoSourcePolicy: strictPhotoSourcePolicy)
     let reader = RoutingPhotoReader(localImage: localImage, objectExists: photosObjectExists, inventory: inventory)
     let remotePNG = try #require(reader.remoteSizedImage.pngData())
-    let loader = RoutingDataLoader(image: remotePNG)
+    let remoteGate = holdRemote ? RoutingGate() : nil
+    let loader = RoutingDataLoader(image: remotePNG, gate: remoteGate)
     let transfers = LibraryTransferQueue(rootURL: root.appendingPathComponent("transfers"), nativeTasksProvider: { [] }, sessionIdentifier: "io.github.espeonblue.routing-unused-\(UUID())")
     let exportStore = SQLiteLibraryIndexStore(databaseURL: root.appendingPathComponent("unused.sqlite"))
     let exports = MediaExportController(store: exportStore, photos: RoutingNoExports(), transfers: transfers)
@@ -415,10 +519,10 @@ private nonisolated let routingAssetID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
     let media = MediaLibraryController(imageDataLoader: loader, exports: exports, localMediaMatches: matches, localPhotoReader: reader, profileImageSession: profileSession)
     media.configure(session: session, activeEndpoint: endpoint)
     let restore = try #require(matches.restoreAndRefresh(using: media.management, scope: scope)); await restore.value
-    #expect(matches.association(assetID: routingAssetID, revision: routingRevision) == association)
+    #expect(matches.association(assetID: routingAssetID, revision: routingRevision) == (hasAssociation ? association : nil))
     let restoredCalls = await remote.calls
     #expect(matches.enabled && matches.followsBackup && restoredCalls.isEmpty)
-    return .init(root: root, media: media, matches: matches, inventory: inventory, reader: reader, loader: loader, session: session, profileSession: profileSession, exportStore: exportStore)
+    return .init(root: root, media: media, matches: matches, inventory: inventory, reader: reader, loader: loader, session: session, profileSession: profileSession, exportStore: exportStore, association: association, sourceFacts: sourceFacts, remoteGate: remoteGate, evidenceServer: evidenceServer)
 }
 
 /// owner/endpoint全部合成，namespace独占；版本与正常根路由保持真实账号形状。
@@ -428,13 +532,13 @@ private nonisolated func routingSession(owner: String, endpoint: URL) -> Account
 }
 
 /// 展示GET必须edited=true，显式原图GET不得附加edited；检查DataLoader实际收到的请求。
-@MainActor private func routingAssertRemote(_ requests: [URLRequest], fixture: RoutingFixture, original: Bool = false) throws {
+@MainActor private func routingAssertRemote(_ requests: [URLRequest], fixture: RoutingFixture, original: Bool = false, derivative: MediaDerivative = .preview) throws {
     let request = try #require(requests.first)
     let url = try #require(request.url)
     #expect(requests.count == 1 && request.httpMethod == "GET")
     #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic-routing")
     #expect(url.host == fixture.session.apiURL.host && url.path == "/prefix/api/assets/\(routingAssetID)/\(original ? "original" : "thumbnail")")
-    #expect(url.query == (original ? nil : "size=preview&edited=true"))
+    #expect(url.query == (original ? nil : "size=\(derivative == .thumbnail ? "thumbnail" : "preview")&edited=true"))
 }
 
 /// A strict Photos miss must be the actual resourceUnavailable boundary, never an arbitrary
@@ -526,6 +630,7 @@ private actor RoutingRemote: LocalMediaMatchingReading {
     let gate = RoutingGate()
     var holdImage = false
     var thumbnailVersion: String?
+    private(set) var freshSourceVersionReads = 0
     var returnsOriginal = false
     private(set) var originalReads = 0
     var holdVideo = false
@@ -548,6 +653,13 @@ private actor RoutingRemote: LocalMediaMatchingReading {
     }
 
     func thumbnailSourceVersion(for _: LocalPhotoIdentity, validateContext: @MainActor () throws -> Void) throws -> String? {
+        try Task.checkCancellation(); try validateContext()
+        freshSourceVersionReads += 1
+        return canReadCurrentObject ? thumbnailVersion : nil
+    }
+
+    /// The fixture's version is already an in-memory observation; request construction must use this path.
+    func cachedThumbnailSourceVersion(for _: LocalPhotoIdentity, validateContext: @MainActor () throws -> Void) throws -> String? {
         try Task.checkCancellation(); try validateContext()
         return canReadCurrentObject ? thumbnailVersion : nil
     }
@@ -636,10 +748,11 @@ private actor RoutingRemote: LocalMediaMatchingReading {
 /// 只响应实际Nuke DataLoading接口；所有字节均本地PNG，任何请求都被计数且不会转发到网络。
 private final nonisolated class RoutingDataLoader: DataLoading, @unchecked Sendable {
     private let image: Data
+    private let gate: RoutingGate?
     private let recorded = Mutex<[URLRequest]>([])
     /// image是合成PNG，init没有请求副作用。
-    init(image: Data) {
-        self.image = image
+    init(image: Data, gate: RoutingGate? = nil) {
+        self.image = image; self.gate = gate
     }
 
     /// 并发安全快照，不在测试中预先计算产品是否应回源。
@@ -651,6 +764,16 @@ private final nonisolated class RoutingDataLoader: DataLoading, @unchecked Senda
     func loadData(with request: URLRequest, didReceiveData: @escaping @Sendable (Data, URLResponse) -> Void, completion: @escaping @Sendable (Error?) -> Void) -> any Cancellable {
         recorded.withLock { $0.append(request) }
         guard let url = request.url else { completion(URLError(.badURL)); return RoutingCancellation() }
+        if let gate {
+            let task = Task { @MainActor [image] in
+                await gate.hold()
+                defer { gate.didReturn() }
+                guard !Task.isCancelled else { completion(CancellationError()); return }
+                didReceiveData(image, URLResponse(url: url, mimeType: "image/png", expectedContentLength: image.count, textEncodingName: nil))
+                completion(nil)
+            }
+            return RoutingHeldDataCancellation(task: task)
+        }
         didReceiveData(image, URLResponse(url: url, mimeType: "image/png", expectedContentLength: image.count, textEncodingName: nil)); completion(nil)
         return RoutingCancellation()
     }
@@ -736,4 +859,120 @@ private final nonisolated class RoutingAudioSession: ViewerAudioSessionControlli
 
     /// 不触碰全局AVAudioSession。
     func deactivate() {}
+}
+
+/// Small display-persistence seam; durable SQLite fact isolation is covered by its own store suite.
+private actor RoutingSourceFactPersistence: LocalPhotoDisplayAssociationPersisting {
+    let scope: MediaAccountScope
+    private var links: [UUID: LocalMediaAssociation] = [:]
+    private var facts: [UUID: LocalPhotoDisplaySourceFact] = [:]
+    var savedFacts: [LocalPhotoDisplaySourceFact] {
+        Array(facts.values)
+    }
+
+    init(scope: MediaAccountScope) {
+        self.scope = scope
+    }
+
+    func load(scope: MediaAccountScope, access: LocalPhotoLibraryAccess) throws -> [LocalMediaAssociation] {
+        scope == self.scope && access == .full ? Array(links.values) : []
+    }
+
+    func merge(_ value: LocalMediaAssociation, scope: MediaAccountScope, access: LocalPhotoLibraryAccess, permit: LocalMediaSavePermit) throws -> Bool {
+        guard scope == self.scope, access == .full else { return false }
+        return try permit.writeIfCurrent { links[value.remoteID] = value; facts.removeValue(forKey: value.remoteID) }
+    }
+
+    func remove(_ id: UUID, scope: MediaAccountScope, permit: LocalMediaSavePermit) throws -> Bool {
+        guard scope == self.scope else { return false }
+        return try permit.writeIfCurrent { links.removeValue(forKey: id); facts.removeValue(forKey: id) }
+    }
+
+    func lookupSourceFacts(assetIDs: [UUID], scope: MediaAccountScope, access: LocalPhotoLibraryAccess) throws -> [LocalPhotoDisplaySourceFact] {
+        guard scope == self.scope else { return [] }
+        return assetIDs.compactMap { links[$0] == nil && facts[$0]?.access == access ? facts[$0] : nil }
+    }
+
+    func saveSourceFact(_ fact: LocalPhotoDisplaySourceFact, scope: MediaAccountScope, permit: LocalMediaSavePermit) throws -> Bool {
+        guard scope == self.scope, links[fact.assetID] == nil else { return false }
+        return try permit.writeIfCurrent { facts[fact.assetID] = fact }
+    }
+
+    func removeSourceFacts(ids: [UUID], scope: MediaAccountScope, permit: LocalMediaSavePermit) throws -> Bool {
+        guard scope == self.scope else { return false }
+        return try permit.writeIfCurrent { for id in ids {
+            facts.removeValue(forKey: id)
+        } }
+    }
+}
+
+/// Host-scoped URLProtocol feeds the real management client; it never accepts another fixture's host.
+private final nonisolated class RoutingEmptyEvidenceServer: Sendable {
+    let ownerID: String
+    private let recorded = Mutex<[String]>([])
+    var requests: [String] {
+        recorded.withLock { $0 }
+    }
+
+    init(ownerID: String) {
+        self.ownerID = ownerID
+    }
+
+    func response(_ request: URLRequest) throws -> Data {
+        guard request.httpMethod == "GET", request.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic-routing",
+              let path = request.url?.path else { throw URLError(.userAuthenticationRequired) }
+        let assetPath = "/prefix/api/assets/" + routingAssetID
+        if path == assetPath {
+            recorded.withLock { $0.append("asset") }
+            return try JSONSerialization.data(withJSONObject: ["id": routingAssetID, "ownerId": ownerID, "type": "IMAGE",
+                                                               "isTrashed": false, "isOffline": false, "isEdited": false,
+                                                               "checksum": Data(repeating: 0xAA, count: 20).base64EncodedString(),
+                                                               "createdAt": "1970-01-01T00:03:20Z", "fileCreatedAt": "1970-01-01T00:03:20Z", "updatedAt": "1970-01-01T00:05:00Z"])
+        }
+        guard path == assetPath + "/metadata" else { throw URLError(.unsupportedURL) }
+        recorded.withLock { $0.append("metadata") }
+        return Data("[]".utf8)
+    }
+}
+
+private final nonisolated class RoutingEvidenceProtocol: URLProtocol, @unchecked Sendable {
+    private static let servers = Mutex<[String: RoutingEmptyEvidenceServer]>([:])
+    static func install(_ server: RoutingEmptyEvidenceServer, host: String) {
+        servers.withLock { $0[host] = server }
+        _ = URLProtocol.registerClass(Self.self)
+    }
+
+    static func remove(host: String) {
+        let empty = servers.withLock { $0.removeValue(forKey: host); return $0.isEmpty }
+        if empty {
+            URLProtocol.unregisterClass(Self.self)
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        servers.withLock { $0[request.url?.host ?? ""] != nil }
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        do {
+            guard let url = request.url, let server = Self.servers.withLock({ $0[url.host ?? ""] }) else { throw URLError(.unsupportedURL) }
+            let data = try server.response(request)
+            guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"]) else { throw URLError(.badServerResponse) }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data); client?.urlProtocolDidFinishLoading(self)
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
+    }
+
+    override func stopLoading() {}
+}
+
+private nonisolated struct RoutingHeldDataCancellation: Cancellable {
+    let task: Task<Void, Never>
+    func cancel() {
+        task.cancel()
+    }
 }

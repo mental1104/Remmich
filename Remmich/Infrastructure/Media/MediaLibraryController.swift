@@ -399,16 +399,17 @@ final class MediaLibraryController {
         for descriptor: MediaRequestDescriptor,
         priority: ImageRequest.Priority = .normal,
         useSavedPhotos: Bool = true,
-        useLocalPhotos: Bool = true
+        useLocalPhotos: Bool = true,
+        isSpeculative: Bool = false
     ) -> ImageRequest? {
         makeImageRequest(for: descriptor, priority: priority, useSavedPhotos: useSavedPhotos,
-                         useLocalPhotos: useLocalPhotos, bypassConfirmedPhotoPolicy: false)
+                         useLocalPhotos: useLocalPhotos, bypassConfirmedPhotoPolicy: false, isSpeculative: isSpeculative)
     }
 
     /// Only the guarded preferred-source reader may create an explicit Immich fallback.
     private func makeImageRequest(for descriptor: MediaRequestDescriptor, priority: ImageRequest.Priority,
                                   useSavedPhotos: Bool, useLocalPhotos: Bool,
-                                  bypassConfirmedPhotoPolicy: Bool) -> ImageRequest?
+                                  bypassConfirmedPhotoPolicy: Bool, isSpeculative: Bool = false) -> ImageRequest?
     {
         let preferPhotos = useLocalPhotos || (!bypassConfirmedPhotoPolicy
             && localMediaMatches.requiresConfirmedPhotoSource && descriptor.derivative != .original)
@@ -455,7 +456,7 @@ final class MediaLibraryController {
                 return request
             }
         #endif
-        if preferPhotos, let local = localPhotoImageRequest(for: descriptor, priority: priority, useSavedPhotos: useSavedPhotos) {
+        if preferPhotos, let local = localPhotoImageRequest(for: descriptor, priority: priority, useSavedPhotos: useSavedPhotos, isSpeculative: isSpeculative) {
             return local
         }
         var trace: TimelineContentTrace?
@@ -544,11 +545,12 @@ final class MediaLibraryController {
 
     /// descriptor限定展示版本/规格；已确认Photos对象使用唯一展示来源，原图需详情入口显式请求。
     private func localPhotoImageRequest(for descriptor: MediaRequestDescriptor, priority: ImageRequest.Priority,
-                                        useSavedPhotos: Bool, viewerOriginal: Bool = false) -> ImageRequest?
+                                        useSavedPhotos: Bool, viewerOriginal: Bool = false, isSpeculative: Bool = false) -> ImageRequest?
     {
         guard [.thumbnail, .preview, .fullSize].contains(descriptor.derivative) || (viewerOriginal && descriptor.derivative == .original), let scope, let pipeline,
               localMediaMatches.enabled || localMediaMatches.requiresConfirmedPhotoSource else { return nil }
         let association = localMediaMatches.association(assetID: descriptor.assetID, revision: descriptor.updatedAt)
+        let knownPhotosIdentity = localMediaMatches.hasLocalPhotoIdentity(assetID: descriptor.assetID, revision: descriptor.updatedAt)
         guard association != nil || localMediaMatches.requiresConfirmedPhotoSource
             || (priority != .low && management.client != nil) else { return nil }
         let accountGeneration = management.generation
@@ -557,18 +559,27 @@ final class MediaLibraryController {
         let fallbackPipeline = photoFallbackPipeline(for: pipeline)
         // 端点代际变化后生成新请求身份，让视图和Nuke重新执行当前上下文，不能合并到已失效的旧读取。
         let localKey = association.map { "\($0.localIdentity.localIdentifier)|\($0.localIdentity.modificationDate?.timeIntervalSinceReferenceDate ?? 0)" } ?? "resolve-visible"
-        // 内存命中前在主Actor核对当前Photos观察；权限/编辑/源变化生成不同身份或禁用读取。
+        // Cell construction only reads an already validated observation cache. A cold request
+        // prepares its Photos observation asynchronously, outside the scrolling render path.
         let thumbnailSource: String? = if descriptor.derivative == .thumbnail, let association {
-            try? localPhotoReader.thumbnailSourceVersion(for: association.localIdentity) {
+            try? localPhotoReader.cachedThumbnailSourceVersion(for: association.localIdentity) {
                 try self.validateLocalMediaContext(scope: scope, accountGeneration: accountGeneration)
             }
         } else {
             nil
         }
-        let id = Self.displayCacheKey(for: descriptor, scope: scope) + "|device-current|\(localKey)|context:\(accountGeneration.uuidString)|source:\(thumbnailSource ?? "unchecked")"
+        let id = Self.displayCacheKey(for: descriptor, scope: scope) + "|device-current|\(localKey)|context:\(accountGeneration.uuidString)|ready:\(localMediaMatches.sourcePolicyReady)|knownPhotos:\(knownPhotosIdentity)|source:\(thumbnailSource ?? "unchecked")"
         var options: ImageRequest.Options = [.skipDataLoadingQueue, .disableDiskCache]
         if thumbnailSource == nil {
             options.insert(.disableMemoryCacheReads)
+        }
+        if descriptor.derivative == .thumbnail, isSpeculative,
+           knownPhotosIdentity
+        {
+            // Nuke's async-image producer holds a loading slot until PhotoKit finishes. Speculative
+            // warming may reuse memory, but must not put long iCloud waits ahead of visible cells.
+            options.insert(.returnCacheDataDontLoad)
+            recordThumbnailRoute("prefetch.photosMemoryOnly", descriptor: descriptor)
         }
         return ImageRequest(id: id, image: { [weak self] in
             guard let self else { throw CancellationError() }
@@ -607,7 +618,9 @@ final class MediaLibraryController {
             return try await readLocalPhotoImage(association, descriptor: descriptor, scope: scope,
                                                  accountGeneration: accountGeneration, fallback: fallback, pipeline: pipeline)
         }
-        if localMediaMatches.requiresConfirmedPhotoSource {
+        if localMediaMatches.requiresConfirmedPhotoSource,
+           !localMediaMatches.permitsImmichFallback(assetID: descriptor.assetID, revision: descriptor.updatedAt)
+        {
             recordThumbnailRoute("result.photoSourcePending", descriptor: descriptor)
             throw LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed
         }
@@ -616,6 +629,11 @@ final class MediaLibraryController {
         let response = try await pipeline.imageTask(with: fallback).response
         recordThumbnailRoute("result.immichWithoutAssociation", descriptor: descriptor)
         try validateLocalMediaContext(scope: scope, accountGeneration: accountGeneration)
+        if localMediaMatches.requiresConfirmedPhotoSource,
+           !localMediaMatches.permitsImmichFallback(assetID: descriptor.assetID, revision: descriptor.updatedAt)
+        {
+            throw LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed
+        }
         recordMediaOrigin(.immichResource, assetID: descriptor.assetID, revision: descriptor.updatedAt)
         return response.container
     }
@@ -626,11 +644,18 @@ final class MediaLibraryController {
                                      scope: MediaAccountScope, accountGeneration: UUID,
                                      fallback: ImageRequest?, pipeline: ImagePipeline) async throws -> ImageContainer
     {
+        let lease = try localMediaMatches.beginDisplayRead(association: association, using: management)
         let validate: @MainActor () throws -> Void = {
             try self.validateLocalMediaContext(scope: scope, accountGeneration: accountGeneration)
+            guard self.localMediaMatches.isDisplayReadCurrent(lease) else { throw CancellationError() }
         }
         try validate()
-        let localObject = try localPhotoReader.currentIdentity(for: association.localIdentity, validateContext: validate)
+        let sourceVersion = descriptor.derivative == .thumbnail
+            ? try await localPhotoReader.prepareThumbnailSourceVersion(for: association.localIdentity, validateContext: validate) : nil
+        try validate()
+        // A prepared source observation already proves object presence. Older injected readers
+        // without that capability keep their existing currentIdentity contract.
+        let localObject = sourceVersion == nil ? try localPhotoReader.currentIdentity(for: association.localIdentity, validateContext: validate) : association.localIdentity
         let limit = descriptor.derivative == .thumbnail ? 1024 : descriptor.derivative == .preview ? 2048 : 4096
         let requested = descriptor.targetPixels.map { MediaPixelSize(width: min(limit, $0.width), height: min(limit, $0.height)) }
             ?? MediaPixelSize(width: limit, height: limit)
@@ -640,9 +665,7 @@ final class MediaLibraryController {
         let cacheDescriptor = descriptor.derivative == .thumbnail
             ? MediaRequestDescriptor(assetID: descriptor.assetID, updatedAt: descriptor.updatedAt, derivative: .thumbnail, targetPixels: pixels) : descriptor
         // 旧request可能在创建后才被实际执行；关联已关闭/失效时直接回退，不能再访问Photos。
-        if localMediaMatches.association(assetID: descriptor.assetID, revision: descriptor.updatedAt) == association {
-            let sourceVersion = descriptor.derivative == .thumbnail
-                ? try localPhotoReader.thumbnailSourceVersion(for: association.localIdentity, validateContext: validate) : nil
+        if localMediaMatches.isDisplayReadCurrent(lease) {
             let cacheRequest = sourceVersion.map { version in
                 ImageRequest(id: "device-thumbnail-v1|" + Self.displayCacheKey(for: cacheDescriptor, scope: scope) + "|" + version,
                              data: { throw URLError(.resourceUnavailable) })
@@ -661,7 +684,8 @@ final class MediaLibraryController {
             }
             if let cached {
                 try validate()
-                if localMediaMatches.association(assetID: descriptor.assetID, revision: descriptor.updatedAt) == association,
+                try await localMediaMatches.verifyDisplayRead(lease)
+                if localMediaMatches.isDisplayReadCurrent(lease),
                    try localPhotoReader.thumbnailSourceVersion(for: association.localIdentity, validateContext: validate) == sourceVersion
                 {
                     recordThumbnailRoute("result.validatedPhotoKitDiskCache", descriptor: descriptor)
@@ -680,7 +704,7 @@ final class MediaLibraryController {
             #else
                 image = try await readMatchedPhotoImage(association.localIdentity, descriptor: descriptor, pixels: pixels, validateContext: validate)
             #endif
-            if let image, localMediaMatches.association(assetID: descriptor.assetID, revision: descriptor.updatedAt) == association {
+            if let image, localMediaMatches.isDisplayReadCurrent(lease) {
                 try validate()
                 let container = ImageContainer(image: image)
                 if let cacheRequest,
@@ -688,9 +712,11 @@ final class MediaLibraryController {
                 {
                     await Self.storeDisplayThumbnail(container, request: cacheRequest, pipeline: pipeline)
                     try validate()
-                    guard localMediaMatches.association(assetID: descriptor.assetID, revision: descriptor.updatedAt) == association,
+                    guard localMediaMatches.isDisplayReadCurrent(lease),
                           try localPhotoReader.thumbnailSourceVersion(for: association.localIdentity, validateContext: validate) == sourceVersion else { throw CancellationError() }
                 }
+                try await localMediaMatches.verifyDisplayRead(lease)
+                try validate()
                 recordThumbnailRoute("result.freshPhotoKit", descriptor: descriptor)
                 recordMediaOrigin(.devicePhotos, assetID: descriptor.assetID, revision: descriptor.updatedAt)
                 return container
@@ -1370,7 +1396,7 @@ final class MediaLibraryController {
 
         let work = Self.preloadAssets(in: plan).compactMap { asset -> (MediaRequestDescriptor, ImageRequest)? in
             let descriptor = Self.thumbnailDescriptor(for: asset, targetPixels: targetPixels)
-            guard let request = imageRequest(for: descriptor, priority: .low) else { return nil }
+            guard let request = imageRequest(for: descriptor, priority: .low, isSpeculative: true) else { return nil }
             return (descriptor, request)
         }
         let pipeline = pipeline

@@ -22,6 +22,16 @@ extension LibraryMutationClient: LocalMediaMatchingReading {}
 
 extension LocalMediaMatchController: PhotoBackupAlbumMatchingReading {}
 
+/// A held display proof is not a cache residency claim. Final delivery still rechecks durable evidence.
+nonisolated struct LocalPhotoDisplayReadLease: Sendable {
+    let association: LocalMediaAssociation
+    fileprivate let scope: MediaAccountScope
+    fileprivate let owner: UUID
+    fileprivate let run: UUID
+    fileprivate let displayEpoch: UUID
+    fileprivate let access: LocalPhotoLibraryAccess
+}
+
 /// 显式前台本机关联扫描；账号代际隔离、批量有界，不将进度/哈希查重写成备份成功。
 @MainActor @Observable final class LocalMediaMatchController {
     private(set) var followsBackup = false
@@ -245,6 +255,44 @@ extension LocalMediaMatchController: PhotoBackupAlbumMatchingReading {}
         return displayAssociations[id]
     }
 
+    /// Captures authority separately from the bounded hot cache; eviction cannot revoke an in-flight image.
+    func beginDisplayRead(association: LocalMediaAssociation, using manager: LibraryManagementController) throws -> LocalPhotoDisplayReadLease {
+        try Task.checkCancellation()
+        guard self.manager === manager, let scope else { throw LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed }
+        let lease = LocalPhotoDisplayReadLease(association: association, scope: scope, owner: manager.generation,
+                                               run: generation, displayEpoch: displayIndexEpoch, access: inventory.authorization)
+        guard isDisplayReadCurrent(lease) else { throw LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed }
+        return lease
+    }
+
+    /// A synchronous context fence only. Weak proof must additionally pass verifyDisplayRead before delivery.
+    func isDisplayReadCurrent(_ lease: LocalPhotoDisplayReadLease) -> Bool {
+        guard !Task.isCancelled, enabled, sourcePolicyReady, scope == lease.scope,
+              let manager, managerGeneration == lease.owner, manager.generation == lease.owner,
+              generation == lease.run, displayIndexEpoch == lease.displayEpoch,
+              inventory.authorization == lease.access, lease.access == .full || lease.access == .limited,
+              !rejectedDisplayAssociationIDs.contains(lease.association.remoteID) else { return false }
+        if lease.association.source != .exactCloudIdentity {
+            return access == lease.access && associations[lease.association.remoteID] == lease.association
+        }
+        return displayAssociationsAccess == lease.access
+    }
+
+    /// Rechecks the actual current row, not an evictable LRU entry. No remote or media request is made.
+    func verifyDisplayRead(_ lease: LocalPhotoDisplayReadLease) async throws {
+        try Task.checkCancellation()
+        guard isDisplayReadCurrent(lease) else { throw LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed }
+        if lease.association.source == .exactCloudIdentity {
+            let rows = try await displayPersistence.lookup(remoteIDs: [lease.association.remoteID], scope: lease.scope, access: lease.access)
+            try Task.checkCancellation()
+            guard isDisplayReadCurrent(lease), rows.count == 1, rows.first == lease.association else {
+                throw LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed
+            }
+        } else {
+            guard isDisplayReadCurrent(lease) else { throw LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed }
+        }
+    }
+
     /// 只暴露不透明证明epoch；新扫描/关闭/权限或账号退役都撤销尚未完成的明确组织操作。
     var albumOrganizationGeneration: UUID {
         generation
@@ -378,9 +426,9 @@ extension LocalMediaMatchController: PhotoBackupAlbumMatchingReading {}
         return startFullLibraryFlow(using: manager, requestPermission: false)
     }
 
-    private func cacheDisplayAssociation(_ value: LocalMediaAssociation) {
+    @discardableResult private func cacheDisplayAssociation(_ value: LocalMediaAssociation) -> Bool {
         forgetImmichUnlinked(value.remoteID)
-        guard !rejectedDisplayAssociationIDs.contains(value.remoteID) else { return }
+        guard !rejectedDisplayAssociationIDs.contains(value.remoteID) else { return false }
         let inserted = knownDisplayRemoteIDs.insert(value.remoteID).inserted
         displayAssociations[value.remoteID] = value
         displayHotOrder.removeAll { $0 == value.remoteID }
@@ -391,6 +439,7 @@ extension LocalMediaMatchController: PhotoBackupAlbumMatchingReading {}
         if inserted, associations[value.remoteID] == nil {
             metadataMatches += 1
         }
+        return inserted
     }
 
     /// Cold restore loads only keys plus at most 512 mapping payloads. The worker awaits this
@@ -1331,16 +1380,18 @@ extension LocalMediaMatchController: PhotoBackupAlbumMatchingReading {}
             let owner = manager.generation, run = generation, permission = inventory.authorization
             let lookupEpoch = displayIndexEpoch, negativeEpoch = fallbackDecisionEpoch
             // Query SQLite even if its commit has not reached the main-actor callback yet.
-            let rows = try await displayPersistence.lookup(remoteIDs: [id], scope: scope, access: permission)
+            let saved = try await storedDisplayAssociation(id, scope: scope, access: permission)
             try validate(manager, owner: owner, scope: scope, run: run, expectedAccess: permission, requireOnline: false)
             guard sourcePolicyReady, displayIndexEpoch == lookupEpoch,
-                  fallbackDecisionEpoch == negativeEpoch, !rejectedDisplayAssociationIDs.contains(id),
-                  rows.count <= 1, rows.allSatisfy({ $0.remoteID == id })
+                  fallbackDecisionEpoch == negativeEpoch, !rejectedDisplayAssociationIDs.contains(id)
             else {
                 throw LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed
             }
-            if let saved = rows.first {
-                cacheDisplayAssociation(saved); displayAssociationsAccess = permission; self.revision += 1
+            if let saved {
+                let newlyKnown = cacheDisplayAssociation(saved); displayAssociationsAccess = permission
+                if newlyKnown {
+                    self.revision += 1
+                }
                 return association(assetID: assetID, revision: revision) ?? saved
             }
             if hasPositivePhotoIdentity(id) {
@@ -1376,6 +1427,28 @@ extension LocalMediaMatchController: PhotoBackupAlbumMatchingReading {}
         guard sharedDisplayLookups.count < 64 else { traceDisplayLookup("queueCapacity"); return nil }
         let lookup = Task { [weak self] in
             try await self?.performDisplayAssociationLookup(assetID: assetID, revision: revision, using: manager)
+        }
+        sharedDisplayLookups[key] = lookup
+        defer { sharedDisplayLookups.removeValue(forKey: key) }
+        let value = try await lookup.value
+        try Task.checkCancellation()
+        return value
+    }
+
+    /// Coalesces the same bounded SQLite read without joining remote-evidence or media work.
+    private func storedDisplayAssociation(_ id: UUID, scope: MediaAccountScope, access: LocalPhotoLibraryAccess) async throws -> LocalMediaAssociation? {
+        let key = "stored|\(generation)|\(displayIndexEpoch)|\(scope.cacheNamespace)|\(access.rawValue)|\(id)"
+        if let pending = sharedDisplayLookups[key] {
+            traceDisplayLookup("joinedStoredInFlight")
+            let value = try await pending.value
+            try Task.checkCancellation()
+            return value
+        }
+        let persistence = displayPersistence
+        let lookup = Task<LocalMediaAssociation?, Error> {
+            let rows = try await persistence.lookup(remoteIDs: [id], scope: scope, access: access)
+            guard rows.count <= 1, rows.allSatisfy({ $0.remoteID == id }) else { throw LocalMediaMetadataError.invalidBatch }
+            return rows.first
         }
         sharedDisplayLookups[key] = lookup
         defer { sharedDisplayLookups.removeValue(forKey: key) }
@@ -1436,7 +1509,10 @@ extension LocalMediaMatchController: PhotoBackupAlbumMatchingReading {}
                 try validateContext()
                 guard positives.count <= 1, positives.allSatisfy({ $0.remoteID == id }) else { throw LocalMediaMetadataError.invalidBatch }
                 if let positive = positives.first {
-                    cacheDisplayAssociation(positive); displayAssociationsAccess = permission; self.revision += 1
+                    let newlyKnown = cacheDisplayAssociation(positive); displayAssociationsAccess = permission
+                    if newlyKnown {
+                        self.revision += 1
+                    }
                     return positive
                 }
                 if evidence.hasPhotosIdentityDeclarations {
@@ -1468,11 +1544,15 @@ extension LocalMediaMatchController: PhotoBackupAlbumMatchingReading {}
                 if requiresConfirmedPhotoSource, !evidence.hasPhotosIdentityDeclarations {
                     guard fallbackDecisionEpoch == negativeEpoch, !hasPositivePhotoIdentity(id),
                           remote.id == id, remote.isTrashed == false, ["IMAGE", "VIDEO"].contains(remote.type),
+                          revision.timeIntervalSince1970.isFinite,
                           let freshRevision = remote.displayRevision ?? remote.updatedAt,
-                          freshRevision == revision, freshRevision.timeIntervalSince1970.isFinite
+                          freshRevision.timeIntervalSince1970.isFinite
                     else {
                         throw LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed
                     }
+                    // The complete authorized GET decoded a valid owner UUID; shared assets need not be owned by this account.
+                    // Identity declarations are independent of timeline pixel timestamps. The durable fact
+                    // binds the caller revision and accepted snapshot, never a claim that Photos/iCloud lacks the asset.
                     let fact = LocalPhotoDisplaySourceFact(assetID: id, displayRevision: revision,
                                                            observedAt: Date(), access: permission)
                     guard try await displayPersistence.saveSourceFact(fact, scope: scope, permit: negativePermit) else {

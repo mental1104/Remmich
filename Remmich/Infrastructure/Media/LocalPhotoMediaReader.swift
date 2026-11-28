@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Photos
+import Synchronization
 import UIKit
 
 #if DEBUG
@@ -18,6 +19,10 @@ import UIKit
     func currentIdentity(for expected: LocalPhotoIdentity, validateContext: @MainActor () throws -> Void) throws -> LocalPhotoIdentity?
     /// 仅核对当前授权/源版本，不读取图片或联网；nil表示不能安全复用展示缓存。
     func thumbnailSourceVersion(for expected: LocalPhotoIdentity, validateContext: @MainActor () throws -> Void) throws -> String?
+    /// Request factories may read only a previously prepared version; this method never fetches PHAsset.
+    func cachedThumbnailSourceVersion(for expected: LocalPhotoIdentity, validateContext: @MainActor () throws -> Void) throws -> String?
+    /// Actual loads prepare a fresh metadata observation off the main executor before consulting display caches.
+    func prepareThumbnailSourceVersion(for expected: LocalPhotoIdentity, validateContext: @MainActor () throws -> Void) async throws -> String?
     /// expected来自已验证关联，targetPixels为当前界面请求像素；validateContext在读取前后验证账户/页面发布权。
     func image(for expected: LocalPhotoIdentity, targetPixels: MediaPixelSize,
                validateContext: @MainActor () throws -> Void) async throws -> UIImage?
@@ -40,6 +45,15 @@ extension LocalPhotoMediaReading {
     func thumbnailSourceVersion(for _: LocalPhotoIdentity, validateContext: @MainActor () throws -> Void) throws -> String? {
         try Task.checkCancellation(); try validateContext()
         return nil
+    }
+
+    func cachedThumbnailSourceVersion(for _: LocalPhotoIdentity, validateContext: @MainActor () throws -> Void) throws -> String? {
+        try Task.checkCancellation(); try validateContext()
+        return nil
+    }
+
+    func prepareThumbnailSourceVersion(for expected: LocalPhotoIdentity, validateContext: @MainActor () throws -> Void) async throws -> String? {
+        try thumbnailSourceVersion(for: expected, validateContext: validateContext)
     }
 
     func thumbnail(for expected: LocalPhotoIdentity, targetPixels: MediaPixelSize,
@@ -80,12 +94,25 @@ nonisolated struct LocalPhotoMediaRequest: Sendable {
 @MainActor protocol LocalPhotoMediaRequesting: Sendable {
     /// localIdentifier是当前设备Photos身份；返回当前公开观察，权限不足或对象消失返回nil。
     func observation(for localIdentifier: String) -> LocalPhotoMediaObservation?
+    func cachedObservation(for localIdentifier: String) -> LocalPhotoMediaObservation?
+    func prepareObservation(for localIdentifier: String) async throws -> LocalPhotoMediaObservation?
     /// expected限定当前源版本，targetPixels为界面像素，options由展示策略允许iCloud；任意线程多次result由上层gate收束，nil表示未启动。
     func requestImage(for expected: LocalPhotoIdentity, targetPixels: MediaPixelSize, options: PHImageRequestOptions,
                       result: @escaping @Sendable (LocalPhotoImageDelivery) -> Void) -> LocalPhotoMediaRequest?
     /// expected仅普通video，options限定current/Photos；result可在任意线程迟到，nil句柄表示未启动系统请求。
     func requestPlayerItem(for expected: LocalPhotoIdentity, options: PHVideoRequestOptions,
                            result: @escaping @Sendable (AVPlayerItem?) -> Void) -> LocalPhotoMediaRequest?
+}
+
+extension LocalPhotoMediaRequesting {
+    func cachedObservation(for _: String) -> LocalPhotoMediaObservation? {
+        nil
+    }
+
+    func prepareObservation(for localIdentifier: String) async throws -> LocalPhotoMediaObservation? {
+        try Task.checkCancellation()
+        return observation(for: localIdentifier)
+    }
 }
 
 /// current本机图片/视频读取编排；复用已有PhotoResourceRead的RequestID安装/取消/一次完成机制，不改变Saved Photos语义。
@@ -126,9 +153,29 @@ nonisolated struct LocalPhotoMediaRequest: Sendable {
 
     func thumbnailSourceVersion(for expected: LocalPhotoIdentity, validateContext: @MainActor () throws -> Void) throws -> String? {
         try checkContext(validateContext)
-        guard let value = currentObservation(expected), let modified = value.identity.modificationDate else { return nil }
+        let value = currentObservation(expected)
         try checkContext(validateContext)
-        return "\(expected.localIdentifier)|\(modified.timeIntervalSinceReferenceDate)|\(value.adjustmentTime?.timeIntervalSinceReferenceDate ?? -1)|\(value.hasAdjustments)|\(value.pixelWidth)x\(value.pixelHeight)|\(value.duration)|\(value.mediaSubtypes)|\(value.access)"
+        return Self.version(value)
+    }
+
+    func cachedThumbnailSourceVersion(for expected: LocalPhotoIdentity, validateContext: @MainActor () throws -> Void) throws -> String? {
+        try checkContext(validateContext)
+        let value = usableObservation(driver.cachedObservation(for: expected.localIdentifier), expected: expected)
+        try checkContext(validateContext)
+        return Self.version(value)
+    }
+
+    func prepareThumbnailSourceVersion(for expected: LocalPhotoIdentity, validateContext: @MainActor () throws -> Void) async throws -> String? {
+        try checkContext(validateContext)
+        guard !expected.localIdentifier.isEmpty, expected.modificationDate != nil else { return nil }
+        let observation = try await driver.prepareObservation(for: expected.localIdentifier)
+        try checkContext(validateContext)
+        return Self.version(usableObservation(observation, expected: expected))
+    }
+
+    private static func version(_ value: LocalPhotoMediaObservation?) -> String? {
+        guard let value, let modified = value.identity.modificationDate else { return nil }
+        return "\(value.identity.localIdentifier)|\(modified.timeIntervalSinceReferenceDate)|\(value.adjustmentTime?.timeIntervalSinceReferenceDate ?? -1)|\(value.hasAdjustments)|\(value.pixelWidth)x\(value.pixelHeight)|\(value.duration)|\(value.mediaSubtypes)|\(value.access)"
     }
 
     private func readImage(for expected: LocalPhotoIdentity, targetPixels: MediaPixelSize, acceptsDegraded: Bool, original: Bool = false,
@@ -211,8 +258,13 @@ nonisolated struct LocalPhotoMediaRequest: Sendable {
 
     /// 已确认的Photos对象以当前编辑版本为准；稳定本机ID及图片/视频大类必须一致。
     private func currentObservation(_ expected: LocalPhotoIdentity) -> LocalPhotoMediaObservation? {
+        guard !expected.localIdentifier.isEmpty, expected.modificationDate != nil else { return nil }
+        return usableObservation(driver.observation(for: expected.localIdentifier), expected: expected)
+    }
+
+    private func usableObservation(_ observed: LocalPhotoMediaObservation?, expected: LocalPhotoIdentity) -> LocalPhotoMediaObservation? {
         guard !expected.localIdentifier.isEmpty, expected.modificationDate != nil,
-              let observed = driver.observation(for: expected.localIdentifier),
+              let observed,
               observed.identity.localIdentifier == expected.localIdentifier,
               (observed.identity.mediaKind == .video) == (expected.mediaKind == .video) else { return nil }
         return observed
@@ -236,8 +288,120 @@ nonisolated struct LocalPhotoMediaRequest: Sendable {
     }
 }
 
+/// Only bounded public metadata values are cached. A PhotoKit callback invalidates the epoch
+/// synchronously on its own queue, so a queued MainActor notification cannot expose an old key.
+@MainActor final class LocalPhotoMediaObservationCache: NSObject, PHPhotoLibraryChangeObserver {
+    private struct Entry { let value: LocalPhotoMediaObservation; var used: UInt64 }
+    private nonisolated let invalidationEpoch = Mutex(UUID())
+    private let capacity: Int
+    private let observeChanges: Bool
+    private var activeEpoch = UUID()
+    private var currentAccess: LocalPhotoMediaObservation.Access?
+    private var entries: [String: Entry] = [:]
+    private var clock: UInt64 = 0
+
+    init(capacity: Int = 512, observeChanges: Bool = true) {
+        self.capacity = max(1, capacity); self.observeChanges = observeChanges
+        super.init()
+        if observeChanges {
+            PHPhotoLibrary.shared().register(self)
+        }
+    }
+
+    deinit {
+        if observeChanges {
+            PHPhotoLibrary.shared().unregisterChangeObserver(self)
+        }
+    }
+
+    nonisolated func photoLibraryDidChange(_: PHChange) {
+        invalidate()
+    }
+
+    nonisolated func invalidate() {
+        invalidationEpoch.withLock { $0 = UUID() }
+    }
+
+    func epoch(access: LocalPhotoMediaObservation.Access?) -> UUID {
+        let stamp = invalidationEpoch.withLock { $0 }
+        if stamp != activeEpoch || access != currentAccess {
+            entries.removeAll(keepingCapacity: true)
+            activeEpoch = stamp; currentAccess = access
+        }
+        return stamp
+    }
+
+    func cached(for id: String, access: LocalPhotoMediaObservation.Access?) -> LocalPhotoMediaObservation? {
+        _ = epoch(access: access)
+        guard access != nil, var entry = entries[id] else { return nil }
+        clock &+= 1; entry.used = clock; entries[id] = entry
+        return entry.value
+    }
+
+    @discardableResult func store(_ value: LocalPhotoMediaObservation?, for id: String,
+                                  access: LocalPhotoMediaObservation.Access?, epoch expectedEpoch: UUID) -> Bool
+    {
+        guard epoch(access: access) == expectedEpoch, let access else { return false }
+        guard let value else { entries.removeValue(forKey: id); return true }
+        guard value.identity.localIdentifier == id, value.access == access else {
+            entries.removeValue(forKey: id); return false
+        }
+        clock &+= 1; entries[id] = .init(value: value, used: clock)
+        if entries.count > capacity, let oldest = entries.min(by: { $0.value.used < $1.value.used })?.key {
+            entries.removeValue(forKey: oldest)
+        }
+        return true
+    }
+}
+
 /// 真实公开PhotoKit请求适配；读取当前授权对象，禁止资源导出、私有KVC或把LivePhoto当普通视频。
 @MainActor struct PhotoKitLocalPhotoMediaDriver: LocalPhotoMediaRequesting {
+    private let observationCache: LocalPhotoMediaObservationCache
+    private let authorization: @MainActor () -> LocalPhotoMediaObservation.Access?
+    private let observationLoader: @Sendable (String) async throws -> LocalPhotoMediaObservation?
+
+    init(observationCache: LocalPhotoMediaObservationCache? = nil,
+         authorization: @escaping @MainActor () -> LocalPhotoMediaObservation.Access? = { PhotoKitLocalPhotoMediaDriver.photosAccess() },
+         observationLoader: @escaping @Sendable (String) async throws -> LocalPhotoMediaObservation? = { try await PhotoKitLocalPhotoMediaDriver.fetchObservation($0) })
+    {
+        self.observationCache = observationCache ?? .init()
+        self.authorization = authorization; self.observationLoader = observationLoader
+    }
+
+    func cachedObservation(for localIdentifier: String) -> LocalPhotoMediaObservation? {
+        observationCache.cached(for: localIdentifier, access: access())
+    }
+
+    func prepareObservation(for localIdentifier: String) async throws -> LocalPhotoMediaObservation? {
+        try Task.checkCancellation()
+        let before = access(), stamp = observationCache.epoch(access: before)
+        guard before != nil, !localIdentifier.isEmpty else { return nil }
+        let value = try await observationLoader(localIdentifier)
+        try Task.checkCancellation()
+        let after = access()
+        guard before == after, observationCache.store(value, for: localIdentifier, access: after, epoch: stamp),
+              observationCache.epoch(access: after) == stamp
+        else {
+            _ = observationCache.epoch(access: after)
+            return nil
+        }
+        return value
+    }
+
+    /// PHAsset remains local to the generic executor. No image or resource bytes are requested.
+    @concurrent private static func fetchObservation(_ localIdentifier: String) async throws -> LocalPhotoMediaObservation? {
+        try Task.checkCancellation()
+        guard let before = photosAccess(),
+              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: LocalPhotoExplicitAssetQuery.options()).firstObject,
+              let identity = photosIdentity(asset), photosAccess() == before else { return nil }
+        let value = LocalPhotoMediaObservation(identity: identity, access: before, adjustmentTime: asset.adjustmentTimestamp,
+                                               hasAdjustments: asset.hasAdjustments, pixelWidth: asset.pixelWidth,
+                                               pixelHeight: asset.pixelHeight, duration: asset.duration, mediaSubtypes: asset.mediaSubtypes.rawValue)
+        try Task.checkCancellation()
+        guard photosAccess() == before else { return nil }
+        return value
+    }
+
     /// localIdentifier限定当前设备；权限不足/对象消失不弹框、不请求文件，返回nil供远端显示回退。
     func observation(for localIdentifier: String) -> LocalPhotoMediaObservation? {
         guard let access = access(), let asset = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: LocalPhotoExplicitAssetQuery.options()).firstObject,
@@ -288,6 +452,10 @@ nonisolated struct LocalPhotoMediaRequest: Sendable {
 
     /// asset是当前公开对象；非图片/视频不构造身份，LivePhoto明确保留独立kind以阻止错误视频入口。
     private func identity(_ asset: PHAsset) -> LocalPhotoIdentity? {
+        Self.photosIdentity(asset)
+    }
+
+    private nonisolated static func photosIdentity(_ asset: PHAsset) -> LocalPhotoIdentity? {
         guard asset.mediaType == .image || asset.mediaType == .video else { return nil }
         let kind: LocalPhotoIdentity.MediaKind = asset.mediaType == .video ? .video : asset.mediaSubtypes.contains(.photoLive) ? .livePhoto : .image
         return .init(localIdentifier: asset.localIdentifier, modificationDate: asset.modificationDate, mediaKind: kind)
@@ -295,6 +463,10 @@ nonisolated struct LocalPhotoMediaRequest: Sendable {
 
     /// 只接受系统已有授权；不在图片/视频加载期间触发权限提示；联网仅由Photos展示请求管理。
     private func access() -> LocalPhotoMediaObservation.Access? {
+        authorization()
+    }
+
+    private nonisolated static func photosAccess() -> LocalPhotoMediaObservation.Access? {
         switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
         case .authorized: .full
         case .limited: .limited

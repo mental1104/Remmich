@@ -622,6 +622,9 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     private var latestScrollSpring: TimelineLatestScrollSpring?
     private var latestScrollDisplayLink: CADisplayLink?
     private var startupPhotoDisplayLink: CADisplayLink?
+    #if DEBUG
+        private let scrollPerformanceDiagnostics = TimelineScrollPerformanceDiagnostics()
+    #endif
     private var startupPhotoDisplayTicks = 0
     private var latestScrollTimestamp: CFTimeInterval?
     private var scrollSampleTimestamp: CFTimeInterval?
@@ -745,6 +748,13 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         scheduleStartupPhotoDisplayCheck()
     }
 
+    #if DEBUG
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            scrollPerformanceDiagnostics.stop()
+        }
+    #endif
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         guard view.bounds.width > 0, view.bounds.height > 0 else { return }
@@ -810,6 +820,11 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
 
     func update(_ value: TimelineSemanticCollectionView) {
         loadViewIfNeeded()
+        #if DEBUG
+            if !value.isActive || !value.scale.isAssets {
+                scrollPerformanceDiagnostics.stop()
+            }
+        #endif
         if gesture != nil || animator != nil {
             deferredInput = value
             if !value.isActive {
@@ -2141,6 +2156,9 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     @objc private func interrupted() {
+        #if DEBUG
+            scrollPerformanceDiagnostics.stop()
+        #endif
         cancelLatestScroll()
         collection?.setContentOffset(collection.contentOffset, animated: false)
         gesture = nil
@@ -2243,6 +2261,12 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     func scrollViewWillBeginDragging(_: UIScrollView) {
         cancelLatestScroll()
         guard input?.isActive == true, gesture == nil, animator == nil else { return }
+        #if DEBUG
+            scrollPerformanceDiagnostics.start(scrollView: collection) { [weak self] in
+                guard let self else { return false }
+                return input?.isActive == true && scale.isAssets && gesture == nil && animator == nil
+            }
+        #endif
         publishScrollGestureBoundary()
         cancelTransitionWarmup()
         olderExpansionRearmOffset = nil
@@ -2303,6 +2327,9 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     func scrollViewDidEndDecelerating(_: UIScrollView) {
+        #if DEBUG
+            scrollPerformanceDiagnostics.stop()
+        #endif
         applyOpeningHistoryAfterScroll()
         publishScrollGestureBoundary()
         viewportTask?.cancel()
@@ -2313,6 +2340,9 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
 
     func scrollViewDidEndDragging(_: UIScrollView, willDecelerate decelerate: Bool) {
         if !decelerate {
+            #if DEBUG
+                scrollPerformanceDiagnostics.stop()
+            #endif
             applyOpeningHistoryAfterScroll()
             publishScrollGestureBoundary()
             viewportTask?.cancel()
@@ -2442,7 +2472,7 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         warmedRequests = warmedRequests.filter { desired.contains($0.key) }
         let additions = orderedDescriptors.compactMap { descriptor -> (MediaRequestDescriptor, ImageRequest)? in
             guard warmedRequests[descriptor] == nil else { return nil }
-            return input.media.imageRequest(for: descriptor, priority: .low).map { (descriptor, $0) }
+            return input.media.imageRequest(for: descriptor, priority: .low, isSpeculative: true).map { (descriptor, $0) }
         }
         for (descriptor, request) in additions {
             warmedRequests[descriptor] = request

@@ -112,17 +112,136 @@ import Testing
         }
     }
 
-    @Test func deferredSourceFactStubsNeverGrantOrPersistNegativeCapability() async throws {
-        try await withReconciliationStore { store, scope, directory in
-            let id = UUID(), permit = LocalMediaSavePermit()
-            let fact = LocalPhotoDisplaySourceFact(assetID: id, displayRevision: Date(timeIntervalSinceReferenceDate: 100), observedAt: Date(timeIntervalSinceReferenceDate: 200), access: .full)
+    @Test func sourceFactsRequireACompleteSnapshotAndSurviveColdAccessBoundLookup() async throws {
+        try await withReconciliationStore { store, scope, _ in
+            let fact = displaySourceFact(UUID()), permit = LocalMediaSavePermit()
             #expect(try await store.saveSourceFact(fact, scope: scope, permit: permit) == false)
-            let deferredFacts = try await store.lookupSourceFacts(assetIDs: [id], scope: scope, access: .full)
-            #expect(deferredFacts.isEmpty)
-            #expect(try await store.removeSourceFacts(ids: [id], scope: scope, permit: permit))
-            let revoked = LocalMediaSavePermit(); revoked.invalidate()
-            #expect(try await store.removeSourceFacts(ids: [id], scope: scope, permit: revoked) == false)
-            #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(scope.cacheNamespace).appendingPathExtension("sqlite").path))
+            let unfinished = try await store.beginMetadataReplay(scope: scope, permit: permit)
+            #expect(try await store.saveSourceFact(fact, scope: scope, permit: permit) == false)
+            let beforeCompletion = try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: scope, access: .full)
+            #expect(beforeCompletion.isEmpty)
+            _ = try await store.completeMetadataSnapshot(snapshotID: unfinished, receipt: displayReceipt(0), scope: scope, permit: permit)
+            #expect(try await store.saveSourceFact(fact, scope: scope, permit: permit))
+            await store.close()
+            let cold = try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: scope, access: .full)
+            #expect(cold == [fact])
+            let limited = try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: scope, access: .limited)
+            let denied = try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: scope, access: .denied)
+            let other = try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: displayTestScope(user: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"), access: .full)
+            #expect(limited.isEmpty && denied.isEmpty && other.isEmpty)
+            let links = try await store.links(remoteIDs: [fact.assetID], scope: scope, access: .full)
+            #expect(links.isEmpty)
+        }
+    }
+
+    @Test(arguments: [false, true]) func sourceFactsNeverOverrideCurrentPositiveDisplayOrAlias(_ keepAlias: Bool) async throws {
+        try await withReconciliationStore { store, scope, directory in
+            let fact = displaySourceFact(UUID()), permit = LocalMediaSavePermit()
+            _ = try await acceptDisplaySnapshot(store, scope, [])
+            #expect(try await store.saveSourceFact(fact, scope: scope, permit: permit))
+            #expect(try await store.mergeLink(displayLink(fact.assetID, "positive-source"), scope: scope, access: .full, permit: permit))
+            let afterPositive = try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: scope, access: .full)
+            #expect(afterPositive.isEmpty)
+            await store.close()
+            let database = directory.appendingPathComponent(scope.cacheNamespace).appendingPathExtension("sqlite")
+            // Each positive table independently blocks a negative fact, even if the other projection is absent.
+            try aliasFixtureSQL(database, keepAlias ? "DELETE FROM display_links" : "DELETE FROM alias_links")
+            #expect(try await store.saveSourceFact(fact, scope: scope, permit: permit) == false)
+            #expect(try await store.removeLink(fact.assetID, scope: scope, permit: permit))
+            let afterRemoval = try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: scope, access: .full)
+            #expect(afterRemoval.isEmpty)
+            #expect(try await store.saveSourceFact(fact, scope: scope, permit: permit))
+        }
+    }
+
+    @Test(arguments: ["mobile-app", "remmich-icloud-match", "remmich-backup-icloud-malformed"])
+    func acceptedIdentityDeclarationsRevokeSourceFactsEvenWhenTheirValuesAreUnusable(_ key: String) async throws {
+        try await withReconciliationStore { store, scope, _ in
+            let fact = displaySourceFact(UUID()), permit = LocalMediaSavePermit()
+            _ = try await acceptDisplaySnapshot(store, scope, [])
+            #expect(try await store.saveSourceFact(fact, scope: scope, permit: permit))
+            let replay = try await store.beginMetadataReplay(scope: scope, permit: permit)
+            let event = LocalPhotoDisplayIdentityEvent.upsert(assetID: fact.assetID, key: key, value: Data(#"{"invalid":true}"#.utf8), ack: "AssetMetadataV1|unusable")
+            #expect(try await store.stageMetadata([event], snapshotID: replay, scope: scope, permit: permit))
+            let duringReplay = try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: scope, access: .full)
+            #expect(duringReplay == [fact])
+            _ = try await store.completeMetadataSnapshot(snapshotID: replay, receipt: displayReceipt(1), scope: scope, permit: permit)
+            let afterAcceptance = try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: scope, access: .full)
+            #expect(afterAcceptance.isEmpty)
+            #expect(try await store.saveSourceFact(fact, scope: scope, permit: permit) == false)
+        }
+    }
+
+    @Test func sourceFactsDoNotCrossEvenUnchangedAcceptedSnapshotsOrSnapshotClear() async throws {
+        try await withReconciliationStore { store, scope, directory in
+            let fact = displaySourceFact(UUID()), permit = LocalMediaSavePermit()
+            _ = try await acceptDisplaySnapshot(store, scope, [])
+            #expect(try await store.saveSourceFact(fact, scope: scope, permit: permit))
+            _ = try await acceptDisplaySnapshot(store, scope, [])
+            let afterReplay = try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: scope, access: .full)
+            #expect(afterReplay.isEmpty)
+            #expect(try await store.saveSourceFact(fact, scope: scope, permit: permit))
+            await store.close()
+            let database = directory.appendingPathComponent(scope.cacheNamespace).appendingPathExtension("sqlite")
+            try aliasFixtureSQL(database, "PRAGMA foreign_keys=ON; DELETE FROM snapshots")
+            let afterClear = try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: scope, access: .full)
+            #expect(afterClear.isEmpty)
+            _ = try await acceptDisplaySnapshot(store, scope, [])
+            let afterNewSnapshot = try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: scope, access: .full)
+            #expect(afterNewSnapshot.isEmpty)
+        }
+    }
+
+    @Test func sourceFactsRespectRevokedPermitsAndExplicitRemoval() async throws {
+        try await withReconciliationStore { store, scope, _ in
+            let fact = displaySourceFact(UUID()), permit = LocalMediaSavePermit(), revoked = LocalMediaSavePermit()
+            _ = try await acceptDisplaySnapshot(store, scope, [])
+            revoked.invalidate()
+            #expect(try await store.saveSourceFact(fact, scope: scope, permit: revoked) == false)
+            #expect(try await store.saveSourceFact(fact, scope: scope, permit: permit))
+            #expect(try await store.removeSourceFacts(ids: [fact.assetID], scope: scope, permit: revoked) == false)
+            let retained = try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: scope, access: .full)
+            #expect(retained == [fact])
+            #expect(try await store.removeSourceFacts(ids: [fact.assetID], scope: scope, permit: permit))
+            await store.close()
+            let removed = try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: scope, access: .full)
+            #expect(removed.isEmpty)
+        }
+    }
+
+    @Test(arguments: ["revision", "observed", "unknown", "denied"])
+    func malformedSourceFactsNeverBecomeFallbackCapabilities(_ fault: String) async throws {
+        try await withReconciliationStore { store, scope, _ in
+            _ = try await acceptDisplaySnapshot(store, scope, [])
+            let fact = LocalPhotoDisplaySourceFact(assetID: UUID(),
+                                                   displayRevision: Date(timeIntervalSinceReferenceDate: fault == "revision" ? .infinity : 100),
+                                                   observedAt: Date(timeIntervalSinceReferenceDate: fault == "observed" ? .nan : 200),
+                                                   access: fault == "unknown" ? .unknown : fault == "denied" ? .denied : .full)
+            await #expect(throws: LocalPhotoDisplayReconciliationError.invalidBatch) {
+                _ = try await store.saveSourceFact(fact, scope: scope, permit: LocalMediaSavePermit())
+            }
+            let saved = try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: scope, access: .full)
+            #expect(saved.isEmpty)
+        }
+    }
+
+    @Test func malformedPersistedSourceFactAndOversizedQueriesFailClosed() async throws {
+        try await withReconciliationStore { store, scope, directory in
+            let fact = displaySourceFact(UUID())
+            _ = try await acceptDisplaySnapshot(store, scope, [])
+            #expect(try await store.saveSourceFact(fact, scope: scope, permit: LocalMediaSavePermit()))
+            await store.close()
+            let database = directory.appendingPathComponent(scope.cacheNamespace).appendingPathExtension("sqlite")
+            try aliasFixtureSQL(database, "UPDATE source_facts SET payload=X'7B7D'")
+            await #expect(throws: (any Error).self) {
+                _ = try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: scope, access: .full)
+            }
+            await #expect(throws: LocalPhotoDisplayReconciliationError.invalidBatch) {
+                _ = try await store.lookupSourceFacts(assetIDs: (0 ..< 65).map { _ in UUID() }, scope: scope, access: .full)
+            }
+            await #expect(throws: LocalPhotoDisplayReconciliationError.invalidBatch) {
+                _ = try await store.removeSourceFacts(ids: [fact.assetID, fact.assetID], scope: scope, permit: LocalMediaSavePermit())
+            }
         }
     }
 
@@ -438,4 +557,9 @@ private nonisolated func aliasFixtureVersion(_ file: URL) throws -> Int {
     defer { sqlite3_finalize(statement) }
     guard sqlite3_step(statement) == SQLITE_ROW else { throw LocalPhotoDisplayReconciliationError.invalidDatabase }
     return Int(sqlite3_column_int(statement, 0))
+}
+
+private nonisolated func displaySourceFact(_ id: UUID, access: LocalPhotoLibraryAccess = .full) -> LocalPhotoDisplaySourceFact {
+    .init(assetID: id, displayRevision: Date(timeIntervalSinceReferenceDate: 100),
+          observedAt: Date(timeIntervalSinceReferenceDate: 200), access: access)
 }

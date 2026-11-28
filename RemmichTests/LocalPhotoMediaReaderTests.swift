@@ -9,6 +9,16 @@ import UIKit
 /// 真实本机媒体adapter编排：只有系统请求点为合成驱动，真实gate/取消/超时/账号与版本校验均执行。
 @Suite("Local current photo and video reads")
 @MainActor struct LocalPhotoMediaReaderTests {
+    @Test func uncachedFactoryPortDoesNotInvokeLegacySynchronousObservation() async throws {
+        let identity = localReadIdentity()
+        let driver = LocalReadDriver(observations: [localReadObservation(identity)])
+        let reader = PhotoKitLocalPhotoMediaReader(driver: driver)
+        #expect(try reader.cachedThumbnailSourceVersion(for: identity, validateContext: {}) == nil)
+        #expect(driver.observationReads == 0 && driver.imageRequests == 0)
+        #expect(try await reader.prepareThumbnailSourceVersion(for: identity, validateContext: {}) != nil)
+        #expect(driver.observationReads == 1 && driver.imageRequests == 0)
+    }
+
     /// 图片、视频poster和LivePhoto still都用明确current、允许Photos从iCloud读取的目标像素请求；多回调只接受第一个完整结果。
     @Test(arguments: ["image", "video", "live"])
     func currentImagesUsePhotosCloudOptionsAndIgnoreDegraded(_ kind: String) async throws {
