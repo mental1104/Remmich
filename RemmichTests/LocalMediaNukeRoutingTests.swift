@@ -23,7 +23,9 @@ import UIKit
         #expect(fixture.matches.permitsImmichFallback(assetID: fixture.assetID, revision: routingRevision))
         #expect(fixture.evidenceServer?.requests == ["asset", "metadata"])
         try routingAssertRemote(fixture.loader.requests, fixture: fixture, derivative: .thumbnail)
-        #expect(fixture.media.mediaReadOrigin(assetID: fixture.assetID, revision: routingRevision) == .immichResource)
+        // This viewer-facing API is intentionally limited to associated Photos assets.
+        // The actual thumbnail source is verified above through the authenticated DataLoader.
+        #expect(fixture.media.mediaReadOrigin(assetID: fixture.assetID, revision: routingRevision) == nil)
     }
 
     @Test(.timeLimit(.minutes(1)))
