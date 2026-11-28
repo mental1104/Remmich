@@ -18,6 +18,9 @@ struct AssetViewerDismissalTarget {
 
 /// 原生照片/视频查看器；静态远程照片可显式直读或有限观察编辑版本，其他媒体仍走既有显示生命周期。
 struct AssetViewerView: View {
+    #if DEBUG
+        private let openingDiagnosticsToken = ViewerOpeningDiagnostics.currentToken
+    #endif
     private static let memoryLogger = Logger(
         subsystem: "io.github.ender-wang.Remmich",
         category: "MemoryPlayback"
@@ -631,15 +634,19 @@ struct AssetViewerView: View {
                     chromeVisible = true
                 }
             }
-            .task(id: AssetDetailLoadRequest(
+            // A distinct nil opening key cancels reads and becomes the real key
+            // when opening settles, including reduced-motion/no-source openings.
+            .task(id: openingIsActive ? nil : AssetDetailLoadRequest(
                 assetID: session.selectedAssetID,
                 includesNeighbors: showsInfo
             )) {
+                guard !openingIsActive else { return }
                 await loadSelectedAssetDetail()
             }
-            .task(id: AssetDetailCacheWindowRequest(
+            .task(id: openingIsActive ? nil : AssetDetailCacheWindowRequest(
                 assetIDs: pagerWindowAssets.map(\.id)
             )) {
+                guard !openingIsActive else { return }
                 await preloadCachedAssetDetails(pagerWindowAssets.map(\.id))
             }
     }
@@ -696,6 +703,9 @@ struct AssetViewerView: View {
     private var viewerLifecycle: some View {
         viewerObservation
             .onAppear {
+                #if DEBUG
+                    ViewerOpeningDiagnostics.mark(.viewerAppeared, token: openingDiagnosticsToken)
+                #endif
                 media.beginViewerSession(id: mediaViewerID)
                 logMemoryPlayback("appear")
                 visibilityChanged(true)
@@ -953,7 +963,10 @@ struct AssetViewerView: View {
             )
             .frame(width: pageSize.width, height: pageSize.height)
 
-            if isLandscape {
+            // A clipped zero-size panel still lays out its full inner content.
+            // Mount only while Info has a nonzero presentation target; saved heights
+            // and the surrounding media geometry remain available when closed.
+            if isLandscape, infoProgress > 0 {
                 ZStack(alignment: .leading) {
                     AssetViewerInfoView(
                         state: detailState(for: asset.id),
@@ -996,7 +1009,7 @@ struct AssetViewerView: View {
                 .accessibilityHidden(
                     infoProgress < 0.5 || asset.id != session.selectedAssetID
                 )
-            } else {
+            } else if infoProgress > 0 {
                 ZStack(alignment: .top) {
                     AssetViewerInfoView(
                         state: detailState(for: asset.id),
@@ -1395,6 +1408,7 @@ struct AssetViewerView: View {
                     AssetViewerFilmstrip(
                         assets: session.assets,
                         selectedAssetID: session.selectedAssetID,
+                        selectedIndex: session.selectedIndex,
                         media: media,
                         select: { assetID in
                             selectPagerAsset(assetID)
@@ -2271,12 +2285,18 @@ struct AssetViewerView: View {
         openingReturnTarget = nil
         let generation = openingGeneration
         guard sourceTarget != nil || dismissalTarget(route.selectedAsset.id) != nil else {
+            #if DEBUG
+                ViewerOpeningDiagnostics.mark(.animationStarted, token: openingDiagnosticsToken)
+            #endif
             openingProgress = 1
             openingIsActive = false
             resumeMemoryAutoRotation()
             return
         }
         guard !reduceMotion else {
+            #if DEBUG
+                ViewerOpeningDiagnostics.mark(.animationStarted, token: openingDiagnosticsToken)
+            #endif
             openingProgress = 1
             openingIsActive = false
             return
@@ -2284,6 +2304,9 @@ struct AssetViewerView: View {
         openingTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(16))
             guard !Task.isCancelled, openingGeneration == generation, !isDismissing else { return }
+            #if DEBUG
+                ViewerOpeningDiagnostics.mark(.animationStarted, token: openingDiagnosticsToken)
+            #endif
             if isMemoryViewer {
                 withAnimation(.easeOut(duration: 0.28)) {
                     openingProgress = 1
@@ -4162,112 +4185,6 @@ private struct AssetViewerFitPage: View {
         .accessibilityLabel(L10n.string(asset.mediaKind == .video ? "Video" : "Photo"))
         .accessibilityIdentifier("asset-viewer-page-\(asset.id)")
     }
-}
-
-struct AssetViewerFilmstrip: View {
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.colorScheme) private var colorScheme
-
-    @State private var hasPositionedSelection = false
-
-    let assets: [TimelineAssetSummary]
-    let selectedAssetID: String
-    let media: MediaLibraryController
-    let select: (String) -> Void
-
-    var body: some View {
-        GeometryReader { geometry in
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal) {
-                    LazyHStack(spacing: 4) {
-                        ForEach(assets) { asset in
-                            Button {
-                                select(asset.id)
-                            } label: {
-                                ImmichThumbnail(
-                                    descriptor: .init(
-                                        assetID: asset.id,
-                                        updatedAt: asset.thumbnailRevision,
-                                        derivative: .thumbnail,
-                                        targetPixels: .init(
-                                            width: Int(44 * displayScale),
-                                            height: Int(44 * displayScale)
-                                        )
-                                    ),
-                                    media: media,
-                                    contentMode: .fill
-                                )
-                                .frame(width: 40, height: 44)
-                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .stroke(
-                                            asset.id == selectedAssetID ? selectionStroke : .clear,
-                                            lineWidth: 2
-                                        )
-                                }
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(TimelineCaptureDateFormatting.string(
-                                from: asset.captureLocalDate,
-                                dateStyle: .medium,
-                                timeStyle: .short
-                            ))
-                            .accessibilityAddTraits(asset.id == selectedAssetID ? .isSelected : [])
-                            .accessibilityIdentifier("asset-viewer-filmstrip-\(asset.id)")
-                            .id(asset.id)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .frame(minWidth: geometry.size.width, alignment: .center)
-                }
-                .scrollIndicators(.hidden)
-                .task(id: positionRequest(viewportWidth: geometry.size.width)) {
-                    // A fitting row is positioned as a whole. scrollTo would
-                    // apply another offset for the selected thumbnail.
-                    guard contentWidth > geometry.size.width else { return }
-                    await Task.yield()
-                    guard !Task.isCancelled,
-                          assets.contains(where: { $0.id == selectedAssetID })
-                    else { return }
-
-                    if hasPositionedSelection {
-                        withAnimation(.snappy(duration: 0.2)) {
-                            proxy.scrollTo(selectedAssetID, anchor: .center)
-                        }
-                    } else {
-                        proxy.scrollTo(selectedAssetID, anchor: .center)
-                        hasPositionedSelection = true
-                    }
-                }
-            }
-        }
-        .frame(height: 52)
-    }
-
-    private var contentWidth: CGFloat {
-        CGFloat(assets.count) * 40 + CGFloat(max(0, assets.count - 1)) * 4 + 32
-    }
-
-    private func positionRequest(viewportWidth: CGFloat) -> FilmstripPositionRequest {
-        FilmstripPositionRequest(
-            selectedAssetID: selectedAssetID,
-            selectedIndex: assets.firstIndex { $0.id == selectedAssetID },
-            assetCount: assets.count,
-            viewportWidth: viewportWidth
-        )
-    }
-
-    private var selectionStroke: Color {
-        colorScheme == .dark ? .white : .black
-    }
-}
-
-private struct FilmstripPositionRequest: Hashable {
-    let selectedAssetID: String
-    let selectedIndex: Int?
-    let assetCount: Int
-    let viewportWidth: CGFloat
 }
 
 private struct AssetViewerStatusBarVisibilityModifier: ViewModifier {

@@ -311,6 +311,9 @@ final class TimelineSemanticCollectionCell: UICollectionViewCell {
     private var headerNaturalY: CGFloat?
     private(set) var isPinnedHeader = false
     private(set) var hasContent = false
+    #if DEBUG
+        private(set) var hostedRootUpdateCount = 0
+    #endif
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -340,6 +343,10 @@ final class TimelineSemanticCollectionCell: UICollectionViewCell {
     func setHostedContent(_ content: some View, parent: UIViewController,
                           coverVisibility: TimelineSemanticCoverVisibility? = nil)
     {
+        #if DEBUG
+            hostedRootUpdateCount += 1
+            ViewerOpeningDiagnostics.hostedGridRootChanged()
+        #endif
         // The observer belongs to this hosted root, not the reusable UIKit cell.
         // Replacing content must not publish to the outgoing SwiftUI tree while
         // updateUIViewController is synchronously installing a new projection.
@@ -968,24 +975,35 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
                         refreshContents: needsCatalog || needsScenes, alignTop: wasAtTop && !latest && !needsScale && !completesOpeningWindow)
             }
         }
-        if hiddenThumbnailID != value.hiddenThumbnailID || hiddenLivePhotoID != value.hiddenLivePhotoID
+        let hiddenChanged = hiddenThumbnailID != value.hiddenThumbnailID || hiddenLivePhotoID != value.hiddenLivePhotoID
             || previous?.additionalHiddenThumbnailIDs != value.additionalHiddenThumbnailIDs
             || previous?.additionalHiddenBadgeIDs != value.additionalHiddenBadgeIDs
-        {
-            hiddenThumbnailID = value.hiddenThumbnailID
-            hiddenLivePhotoID = value.hiddenLivePhotoID
+        var changedHiddenIDs = (previous?.additionalHiddenThumbnailIDs ?? []).symmetricDifference(value.additionalHiddenThumbnailIDs)
+        changedHiddenIDs.formUnion((previous?.additionalHiddenBadgeIDs ?? []).symmetricDifference(value.additionalHiddenBadgeIDs))
+        if hiddenThumbnailID != value.hiddenThumbnailID {
+            changedHiddenIDs.formUnion([hiddenThumbnailID, value.hiddenThumbnailID].compactMap(\.self))
+        }
+        if hiddenLivePhotoID != value.hiddenLivePhotoID {
+            changedHiddenIDs.formUnion([hiddenLivePhotoID, value.hiddenLivePhotoID].compactMap(\.self))
+        }
+        hiddenThumbnailID = value.hiddenThumbnailID
+        hiddenLivePhotoID = value.hiddenLivePhotoID
+        let activityChanged = previous?.isActive != value.isActive
+        // Asset roots do not consume isActive. Their UIKit interaction/accessibility was already
+        // updated above; only source/badge visibility changes need to replace a hosted root.
+        // Grouped covers still receive activity so an obscured slideshow stops immediately.
+        if !changedHiddenIDs.isEmpty || (!scale.isAssets && (hiddenChanged || activityChanged)) {
             for path in collection.indexPathsForVisibleItems {
+                if scale.isAssets {
+                    guard let cell = collection.cellForItem(at: path) as? TimelineSemanticCollectionCell,
+                          let id = cell.nodeID, changedHiddenIDs.contains(id) else { continue }
+                }
                 configure(path)
             }
         }
-        if previous?.isActive != value.isActive {
-            for path in collection.indexPathsForVisibleItems {
-                configure(path)
-            }
-            if value.isActive {
-                publishViewport()
-                scheduleStartupPhotoDisplayCheck()
-            }
+        if activityChanged, value.isActive {
+            publishViewport()
+            scheduleStartupPhotoDisplayCheck()
         }
         if topInsetChanged, !bottomInsetChanged {
             publishViewport()

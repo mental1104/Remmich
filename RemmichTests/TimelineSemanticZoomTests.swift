@@ -831,6 +831,75 @@ struct TimelineSemanticZoomTests {
         #expect(runtime.openingSource(for: selected) == nil)
     }
 
+    #if DEBUG
+        @Test(arguments: [TimelineSemanticScale.square, .natural], [false, true])
+        @MainActor func viewerVisibilityRefreshesOnlyItsTargetHostedRoot(scale: TimelineSemanticScale, additional: Bool) throws {
+            let catalog = TimelineSemanticCatalog(assets: (0 ..< 60).map { asset("\($0)", "2027-01-01T12:00:00Z") })
+            let media = MediaLibraryController(), runtime = TimelineSemanticRuntime()
+            let controller = TimelineSemanticCollectionController()
+            defer { controller.stop() }
+            func input(active: Bool, hidden: String? = nil) -> TimelineSemanticCollectionView {
+                let hiddenIDs = Set([hidden].compactMap(\.self))
+                return .init(catalog: catalog, revision: 1, scale: scale, media: media, namespace: nil,
+                             bottomClearance: 96, topClearance: 90, runtime: runtime, latestRequest: 0, isActive: active,
+                             hiddenThumbnailID: additional ? nil : hidden, hiddenLivePhotoID: additional ? nil : hidden,
+                             additionalHiddenThumbnailIDs: additional ? hiddenIDs : [], additionalHiddenBadgeIDs: additional ? hiddenIDs : [],
+                             selectAsset: { _, _ in }, selectGroup: { _, _ in }, scaleChanged: { _ in },
+                             scrolled: { _, _, _ in }, visibleAssetsChanged: { _, _, _ in }, refresh: {})
+            }
+            controller.update(input(active: true))
+            controller.view.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+            controller.view.setNeedsLayout(); controller.view.layoutIfNeeded()
+            let collection = try #require(controller.view.subviews.compactMap { $0 as? UICollectionView }.first)
+            let photos = collection.visibleCells.compactMap { $0 as? TimelineSemanticCollectionCell }.filter { $0.coverAssetID != nil }
+            try #require(photos.count > 1)
+            let targetID = try #require(photos.first?.nodeID)
+            let before = photos.map { ($0, $0.hostedRootUpdateCount) }
+            controller.update(input(active: false, hidden: targetID))
+            #expect(!collection.isUserInteractionEnabled && collection.accessibilityElementsHidden)
+            for (cell, count) in before {
+                #expect(cell.hostedRootUpdateCount == count + (cell.nodeID == targetID ? 1 : 0))
+            }
+            controller.update(input(active: true))
+            #expect(collection.isUserInteractionEnabled && !collection.accessibilityElementsHidden)
+            for (cell, count) in before {
+                #expect(cell.hostedRootUpdateCount == count + (cell.nodeID == targetID ? 2 : 0))
+            }
+            controller.update(input(active: false))
+            for (cell, count) in before {
+                #expect(cell.hostedRootUpdateCount == count + (cell.nodeID == targetID ? 2 : 0))
+            }
+        }
+
+        @Test @MainActor func inactiveGroupedCoversStillReceiveOneVisibilityRefresh() throws {
+            let catalog = TimelineSemanticCatalog(assets: (0 ..< 60).map {
+                asset("\($0)", String(format: "2027-01-%02dT12:00:00Z", $0 / 10 + 1))
+            })
+            let media = MediaLibraryController(), runtime = TimelineSemanticRuntime()
+            let controller = TimelineSemanticCollectionController()
+            defer { controller.stop() }
+            func input(active: Bool) -> TimelineSemanticCollectionView {
+                .init(catalog: catalog, revision: 1, scale: .day, media: media, namespace: nil,
+                      bottomClearance: 96, topClearance: 90, runtime: runtime, latestRequest: 0, isActive: active,
+                      hiddenThumbnailID: nil, hiddenLivePhotoID: nil, selectAsset: { _, _ in }, selectGroup: { _, _ in },
+                      scaleChanged: { _ in }, scrolled: { _, _, _ in }, visibleAssetsChanged: { _, _, _ in }, refresh: {})
+            }
+            controller.update(input(active: true))
+            controller.view.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+            controller.view.setNeedsLayout(); controller.view.layoutIfNeeded()
+            let collection = try #require(controller.view.subviews.compactMap { $0 as? UICollectionView }.first)
+            let covers = collection.visibleCells.compactMap { $0 as? TimelineSemanticCollectionCell }.filter { $0.coverVisibility != nil }
+            try #require(!covers.isEmpty)
+            let before = covers.map { ($0, $0.hostedRootUpdateCount) }
+            #expect(covers.allSatisfy { $0.coverVisibility?.isVisible == true })
+            controller.update(input(active: false))
+            for (cell, count) in before {
+                #expect(cell.hostedRootUpdateCount == count + 1)
+                #expect(cell.coverVisibility?.isVisible == false)
+            }
+        }
+    #endif
+
     @Test @MainActor func timelineInsetsAlignContentAndScrollIndicatorAtBothEdges() throws {
         let catalog = TimelineSemanticCatalog(assets: (0 ..< 60).map { asset(String(format: "%03d", $0), "2027-01-01T12:00:00Z") })
         let controller = TimelineSemanticCollectionController()

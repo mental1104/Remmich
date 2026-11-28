@@ -1918,6 +1918,9 @@ struct PhotosView: View {
         } else {
             guard viewerRoute == nil, viewerPresentations?.activeID == nil else { return }
         }
+        #if DEBUG
+            ViewerOpeningDiagnostics.begin(neighborhoodCount: route.initialAssets.count)
+        #endif
         retireDismissedPreview()
         switch route.origin {
         case let .scoped(scope, _):
@@ -1935,6 +1938,9 @@ struct PhotosView: View {
             viewerSourceTarget = sourceOverride.target
             viewerSourceImage = sourceOverride.image
         }
+        #if DEBUG
+            ViewerOpeningDiagnostics.mark(.sourceReady)
+        #endif
         if case .memory = route.origin {
             hiddenLivePhotoBadgeAssetID = nil
         } else {
@@ -1968,6 +1974,9 @@ struct PhotosView: View {
                 }
             }
         }
+        #if DEBUG
+            ViewerOpeningDiagnostics.mark(.presentationEnqueued)
+        #endif
     }
 
     private func closeViewer() {
