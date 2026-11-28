@@ -27,7 +27,7 @@ import Testing
                 let persisted = try await fixture.coldJob()
                 let published = try #require(publications.values.last)
                 #expect(persisted.stage == step.stage)
-                #expect(published.job == persisted)
+                #expect(try stageProgressPayload(published.job) == stageProgressPayload(persisted))
                 #expect((published.job.rawReceipt != nil) == step.rawReceipt)
                 #expect((published.job.jpegReceipt != nil) == step.jpegReceipt)
                 #expect(published.result.completed == 0 && published.result.duplicates == 0
@@ -39,7 +39,7 @@ import Testing
             #expect(result.completed == 1 && result.duplicates == 0 && result.failed == 0 && !result.stopped)
             #expect(final.job.stage == .completed && final.result.completed == 1)
             let persisted = try await fixture.coldJob()
-            #expect(final.job == persisted)
+            #expect(try stageProgressPayload(final.job) == stageProgressPayload(persisted))
             #expect(await fixture.client.uploadCount == (kind == .livePhoto || kind == .rawJPEG ? 2 : 1))
         } catch {
             operation.cancel(); await fixture.gate.stop(); _ = await operation.result
@@ -313,4 +313,10 @@ private actor StageProgressRejectingStore: PhotoBackupWorkStoring {
     func pausePhotoBackupWork(scope: MediaAccountScope) async throws {
         try await base.pausePhotoBackupWork(scope: scope)
     }
+}
+
+private func stageProgressPayload(_ job: PhotoBackupJob) throws -> Data {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    return try encoder.encode(job)
 }

@@ -139,6 +139,110 @@ final class LivePhotoRoutingAcceptanceUITests: XCTestCase {
         try closeKnownSheet(titles: ["Photo Sync", "照片同步"], in: app)
     }
 
+    /// Insert inside LivePhotoRoutingAcceptanceUITests. The suite's existing opt-in applies.
+    /// Opening an empty queue may perform the authorized metadata-only preparation. This case
+    /// never presses scan, prepare, start, retry, original, pause or system permission controls.
+    @MainActor func testLivePrepareAndInspectBackupQueue() throws {
+        let app = try activateLiveApp()
+        let queue = app.descendants(matching: .any).matching(identifier: "photo-backup-queue").firstMatch
+        let entry = app.descendants(matching: .any).matching(identifier: "backup-queue-entry").firstMatch
+        let summary = app.descendants(matching: .any).matching(identifier: "photo-backup-queue-summary").firstMatch
+        let start = app.buttons.matching(identifier: "backup-queue-start").firstMatch
+        let preparing = app.buttons.matching(identifier: "backup-queue-cancel-preparation").firstMatch
+        let pause = app.buttons.matching(identifier: "backup-queue-pause").firstMatch
+        let rows = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "photo-backup-queue-item-"))
+
+        func record(_ event: String) {
+            var lines = ["event=\(event)", "timestampEpochSeconds=\(Date().timeIntervalSince1970)",
+                         "queuePresent=\(queue.exists)", "summaryPresent=\(summary.exists)",
+                         "taskElementsInCurrentHierarchy=\(rows.count)", "preparing=\(preparing.exists)",
+                         "originalRunningControlPresent=\(pause.exists)",
+                         "startEnabled=\(start.exists && start.isEnabled)"]
+            if summary.exists {
+                // This source-defined summary contains only status and aggregate counts. Never
+                // read row labels/identifiers, media names, account text or a full AX hierarchy.
+                let allowed = CharacterSet(charactersIn: "0123456789, \u{00a0}\u{202f}")
+                let values = summary.staticTexts.allElementsBoundByIndex.compactMap { element -> Int? in
+                    let label = element.label
+                    guard !label.isEmpty, label.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+                    return Int(label.filter { $0 >= "0" && $0 <= "9" })
+                }
+                lines.append("aggregateWholeNumberFields=\(values)")
+            }
+            let previewSlots = app.descendants(matching: .any).matching(NSPredicate(format: "label IN %@", ["Local Photos preview", "本机 Photos 缩略图"]))
+            let unavailable = app.descendants(matching: .any).matching(NSPredicate(format: "label IN %@", ["Preview unavailable", "缩略图暂不可用"]))
+            lines.append("localPreviewLabelElements=\(previewSlots.count)")
+            lines.append("unavailablePreviewLabelElements=\(unavailable.count)")
+            // The existing preview label is also used while loading; host-side deliveredThumbnails
+            // is the completion evidence. Do not call these labels successful decoded previews.
+            lines.append("previewCompletionUIState=unknown-loading-and-loaded-share-label")
+            attachAnonymous(lines, name: event)
+        }
+
+        if !queue.exists {
+            let status = app.descendants(matching: .any).matching(identifier: "backup-original-status").firstMatch
+            if !entry.exists && !status.exists {
+                try openPhotoSync(in: app)
+            }
+            let originalPause = app.buttons.matching(identifier: "backup-pause-originals").firstMatch
+            guard !originalPause.exists else {
+                throw XCTSkip("An original backup was already running; this queue-only case leaves it untouched.")
+            }
+            for _ in 0 ..< 4 {
+                if entry.exists, entry.isHittable {
+                    break
+                }
+                let form = app.collectionViews.firstMatch.exists ? app.collectionViews.firstMatch : app.tables.firstMatch
+                guard form.exists, form.isHittable else { break }
+                form.swipeUp()
+                try stopForSystemOrAppAlert(in: app)
+            }
+            guard entry.exists, entry.isHittable, entry.isEnabled else {
+                record("live-backup-queue-entry-unavailable")
+                throw XCTSkip("The source-defined Backup Queue entry is unavailable; no preparation/upload control was pressed.")
+            }
+            entry.tap()
+        }
+        try stopForSystemOrAppAlert(in: app)
+        guard queue.waitForExistence(timeout: 10) else {
+            record("live-backup-queue-destination-unavailable")
+            throw XCTSkip("The real Backup Queue destination did not appear.")
+        }
+        record("live-backup-queue-opened")
+        guard !pause.exists else {
+            throw XCTSkip("Backup work was already active on this destination; this queue-only case leaves it untouched.")
+        }
+        // Poll the known start control without pressing it. Short waits let any privacy or
+        // system alert stop the case promptly instead of waiting for a person behind a timeout.
+        var prepared = false
+        for _ in 0 ..< 90 {
+            try stopForSystemOrAppAlert(in: app)
+            if start.exists, start.isEnabled, !preparing.exists, summary.exists, rows.firstMatch.exists {
+                prepared = true
+                break
+            }
+            let target: XCUIElement = !rows.firstMatch.exists ? rows.firstMatch : !summary.exists ? summary : preparing.exists ? preparing : start
+            let predicate = preparing.exists && target === preparing
+                ? NSPredicate(format: "exists == false") : NSPredicate(format: "exists == true AND enabled == true")
+            let ready = XCTNSPredicateExpectation(predicate: predicate, object: target)
+            _ = XCTWaiter.wait(for: [ready], timeout: 2)
+        }
+        record("live-backup-queue-inspected")
+        guard prepared else {
+            throw XCTSkip("Metadata-only queue preparation did not expose saved tasks and an enabled start control in the bounded wait; no original was started by this case.")
+        }
+        XCTAssertFalse(pause.exists, "Queue preparation unexpectedly exposed original-backup running controls.")
+        XCTAssertFalse(preparing.exists, "The prepared queue should no longer be in its preparation phase.")
+        XCTAssertTrue(summary.exists && rows.firstMatch.exists)
+        let unexpectedOriginal = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true"), object: pause)
+        unexpectedOriginal.isInverted = true
+        XCTAssertEqual(XCTWaiter.wait(for: [unexpectedOriginal], timeout: 2), .completed)
+        try stopForSystemOrAppAlert(in: app)
+        record("live-backup-queue-still-prepared")
+        // Leave the queue visible for host-side anonymous PhotoKit preview counters. No image,
+        // hierarchy, per-row identifier or original data is attached or requested by this test.
+    }
+
     /// Samples only the current photo viewport and two adjacent screens. It does not seek a year,
     /// change zoom, open a photo, trigger a refresh, or loop through the library.
     @MainActor func testLiveGridCapture() throws {
