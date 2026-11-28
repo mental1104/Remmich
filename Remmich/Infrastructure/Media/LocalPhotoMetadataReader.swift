@@ -1,6 +1,7 @@
 import CoreLocation
 import Foundation
 import Photos
+import Synchronization
 
 /// 设备媒体关联的只读元数据边界；不请求展示图像/视频或原片，不判断备份完成。
 @MainActor protocol LocalPhotoMetadataReading: Sendable {
@@ -11,14 +12,21 @@ import Photos
 /// 公开PhotoKit元数据与Cloud ID映射适配；只返回有限当前授权集合，映射期间发生变化则拒绝旧快照。
 @MainActor struct PhotoKitLocalPhotoMetadataReader: LocalPhotoMetadataReading {
     typealias AssetLoader = @MainActor ([String]) throws -> [LocalPhotoSnapshot]
+    typealias AsynchronousAssetLoader = @Sendable ([String]) async throws -> [LocalPhotoSnapshot]
     typealias CloudLoader = @Sendable ([String]) async throws -> [String: LocalPhotoCloudIdentity]
-    static let batchLimit = 64
-    private let assetLoader: AssetLoader
+    nonisolated static let batchLimit = 64
+    private let assetLoader: AsynchronousAssetLoader
     private let cloudLoader: CloudLoader
 
     /// assets/cloudIDs仅替换各自系统读取来源，nil使用公开PhotoKit；批量、重复/越界身份、取消和代际校验仍真实执行。
-    init(assets: AssetLoader? = nil, cloudIDs: CloudLoader? = nil) {
-        assetLoader = assets ?? Self.readAssets
+    init(assets: AssetLoader? = nil, cloudIDs: CloudLoader? = nil, asynchronousAssets: AsynchronousAssetLoader? = nil) {
+        if let asynchronousAssets {
+            assetLoader = asynchronousAssets
+        } else if let assets {
+            assetLoader = { try await assets($0) }
+        } else {
+            assetLoader = Self.readAssets
+        }
         cloudLoader = cloudIDs ?? LocalPhotoCloudLookup.read
     }
 
@@ -29,13 +37,13 @@ import Photos
               Set(localIdentifiers).count == localIdentifiers.count else { throw LocalMediaMetadataError.invalidBatch }
         guard !localIdentifiers.isEmpty else { return [] }
         let requested = Set(localIdentifiers)
-        let before = try indexed(assetLoader(localIdentifiers), requested: requested)
+        let before = try await indexed(assetLoader(localIdentifiers), requested: requested)
         try checkContext(validateContext)
         guard !before.isEmpty else { return [] }
         let identities = try await cloudLoader(localIdentifiers.filter { before[$0] != nil })
         try checkContext(validateContext)
         guard Set(identities.keys).isSubset(of: requested) else { throw LocalMediaMetadataError.invalidBatch }
-        let after = try indexed(assetLoader(localIdentifiers), requested: requested)
+        let after = try await indexed(assetLoader(localIdentifiers), requested: requested)
         try checkContext(validateContext)
         guard before == after else { throw LocalMediaMetadataError.sourceChanged }
         return localIdentifiers.compactMap { id in
@@ -62,7 +70,8 @@ import Photos
     }
 
     /// ids来自验证后的本地身份，返回公开元数据快照；不弹权限、不使用KVC/isCurrent/locallyAvailable或任何媒体数据请求。
-    private static func readAssets(_ ids: [String]) throws -> [LocalPhotoSnapshot] {
+    @concurrent private static func readAssets(_ ids: [String]) async throws -> [LocalPhotoSnapshot] {
+        try Task.checkCancellation()
         let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard authorization == .authorized || authorization == .limited else { throw LocalMediaMetadataError.permission }
         let assets = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: LocalPhotoExplicitAssetQuery.options())
@@ -88,7 +97,7 @@ import Photos
     }
 
     /// resource为公开资源描述对象；保留类型/文件名/UTI/尺寸，不读取任何文件内容，也不选择某个资源作为current原片。
-    private static func resourceDescriptor(_ resource: PHAssetResource) -> LocalPhotoResourceDescriptor {
+    private nonisolated static func resourceDescriptor(_ resource: PHAssetResource) -> LocalPhotoResourceDescriptor {
         let role: LocalPhotoResourceDescriptor.Role = switch resource.type {
         case .photo: .originalPhoto
         case .video: .originalVideo
@@ -103,7 +112,7 @@ import Photos
     }
 
     /// lhs/rhs均来自同一公开资源列表；稳定排序仅避免PhotoKit枚举顺序差异，完全重复资源仍保留以观察形态。
-    private static func resourcePrecedes(_ lhs: LocalPhotoResourceDescriptor, _ rhs: LocalPhotoResourceDescriptor) -> Bool {
+    private nonisolated static func resourcePrecedes(_ lhs: LocalPhotoResourceDescriptor, _ rhs: LocalPhotoResourceDescriptor) -> Bool {
         if lhs.type != rhs.type {
             return lhs.type < rhs.type
         }
@@ -131,7 +140,7 @@ import Photos
     }
 
     #if DEBUG
-        private nonisolated struct Coverage: Codable {
+        private nonisolated struct Coverage: Codable, Sendable {
             let session: UUID
             var burstBatchReads = 0
             var requestedInBurstBatches = 0
@@ -140,24 +149,30 @@ import Photos
             var additionalObjects = 0
         }
 
-        private static var coverage = Coverage(session: UUID())
-        private static var lastSave = ContinuousClock.now
+        private nonisolated static let coverageState = Mutex((value: Coverage(session: UUID()), lastSave: ContinuousClock.now))
+        private nonisolated static let coverageWriter = DispatchQueue(label: "Remmich.PhotosMetadataCoverage", qos: .utility)
 
         /// Anonymous read-attempt counts only. No IDs, filenames, dates or media contents are saved.
-        static func recordBurstCoverage(ids: [String], assets: PHFetchResult<PHAsset>) {
+        nonisolated static func recordBurstCoverage(ids: [String], assets: PHFetchResult<PHAsset>) {
             guard (0 ..< assets.count).contains(where: { assets.object(at: $0).burstIdentifier != nil }) else { return }
             let defaultCount = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).count
-            coverage.burstBatchReads += 1
-            coverage.requestedInBurstBatches += ids.count
-            coverage.returnedWithExplicitOptions += assets.count
-            coverage.returnedWithDefaultOptions += defaultCount
-            coverage.additionalObjects += max(0, assets.count - defaultCount)
-            guard coverage.burstBatchReads == 1 || lastSave.duration(to: .now) >= .seconds(1) else { return }
-            lastSave = .now
-            guard let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
-                  let data = try? JSONEncoder().encode(coverage) else { return }
-            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try? data.write(to: directory.appendingPathComponent("photokit-explicit-fetch-coverage.json"), options: .atomic)
+            let snapshot = coverageState.withLock { state -> Coverage? in
+                state.value.burstBatchReads += 1
+                state.value.requestedInBurstBatches += ids.count
+                state.value.returnedWithExplicitOptions += assets.count
+                state.value.returnedWithDefaultOptions += defaultCount
+                state.value.additionalObjects += max(0, assets.count - defaultCount)
+                guard state.value.burstBatchReads == 1 || state.lastSave.duration(to: .now) >= .seconds(1) else { return nil }
+                state.lastSave = .now
+                return state.value
+            }
+            guard let snapshot else { return }
+            coverageWriter.async {
+                guard let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+                      let data = try? JSONEncoder().encode(snapshot) else { return }
+                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try? data.write(to: directory.appendingPathComponent("photokit-explicit-fetch-coverage.json"), options: .atomic)
+            }
         }
     #endif
 }

@@ -73,6 +73,22 @@ import UIKit
         #expect(fixture.loader.requests.isEmpty)
     }
 
+    @Test func validatedWarmThumbnailDoesNotFetchFreshPhotosMetadataAgain() async throws {
+        let fixture = try await routingFixture()
+        defer { fixture.close() }
+        fixture.reader.thumbnailVersion = "stable-prepared-photos-version"
+        let pipeline = try #require(fixture.media.pipeline)
+        let first = try #require(fixture.media.imageRequest(for: fixture.descriptor(.thumbnail)))
+        _ = try await pipeline.imageTask(with: first).response
+        let freshReads = fixture.reader.freshSourceVersionReads
+        #expect(fixture.reader.imageReads == 1)
+        let second = try #require(fixture.media.imageRequest(for: fixture.descriptor(.thumbnail)))
+        let cached = try await pipeline.imageTask(with: second).response
+        #expect(cached.image.size == CGSize(width: 3, height: 2))
+        #expect(fixture.reader.imageReads == 1 && fixture.reader.freshSourceVersionReads == freshReads)
+        #expect(fixture.loader.requests.isEmpty)
+    }
+
     @Test func speculativeKnownPhotosRequestsCannotOccupyVisibleCloudLoadingSlots() async throws {
         let fixture = try await routingFixture()
         defer { fixture.close() }

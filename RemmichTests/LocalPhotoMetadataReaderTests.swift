@@ -144,6 +144,75 @@ import Testing
         }
     }
 
+    /// 初始权限/账号已撤销或Task已取消时，异步系统来源也不得被调用。
+    @Test(arguments: ["permission", "account", "cancel"])
+    func asynchronousAssetsRespectTheInitialContextFence(_ mode: String) async throws {
+        let snapshot = localMediaSnapshot(), assets = LocalPhotoAsyncAssetScript(pages: [[localMediaSnapshot()]])
+        let cloud = LocalPhotoCloudScript(values: [:]), context = LocalPhotoAsyncReadContext()
+        if mode != "cancel" {
+            context.failure = mode == "permission" ? .permission : .sourceChanged
+        }
+        let reader = PhotoKitLocalPhotoMetadataReader(cloudIDs: { try await cloud.read($0) }, asynchronousAssets: { try await assets.read($0) })
+        let operation = Task { try await reader.snapshots(for: [snapshot.identity.localIdentifier], validateContext: context.validate) }
+        if mode == "cancel" {
+            operation.cancel()
+        }
+        if mode == "cancel" {
+            await #expect(throws: CancellationError.self) { try await operation.value }
+        } else {
+            await #expect(throws: mode == "permission" ? LocalMediaMetadataError.permission : .sourceChanged) { try await operation.value }
+        }
+        let assetRequests = await assets.requests, cloudRequests = await cloud.requests
+        #expect(assetRequests.isEmpty && cloudRequests.isEmpty)
+    }
+
+    /// 首次/复核元数据await均可跨过撤权、换号或取消；系统迟到返回不能越过其后的真实reader fence。
+    @Test(arguments: ["permission", "account", "cancel"], [1, 2])
+    func asynchronousAssetsRejectRevokedLateResults(_ mode: String, _ heldRead: Int) async throws {
+        let snapshot = localMediaSnapshot()
+        let assets = LocalPhotoAsyncAssetScript(pages: [[snapshot], [snapshot]], heldRead: heldRead)
+        let cloud = LocalPhotoCloudScript(values: [snapshot.identity.localIdentifier: .resolved("synthetic:async-cloud:complete")])
+        let context = LocalPhotoAsyncReadContext()
+        let reader = PhotoKitLocalPhotoMetadataReader(cloudIDs: { try await cloud.read($0) }, asynchronousAssets: { try await assets.read($0) })
+        let operation = Task { try await reader.snapshots(for: [snapshot.identity.localIdentifier], validateContext: context.validate) }
+        let observer = Task { _ = await operation.result; await assets.finished() }
+        do {
+            try #require(await assets.waitUntilHeld())
+            if mode == "cancel" {
+                operation.cancel()
+            } else {
+                context.failure = mode == "permission" ? .permission : .sourceChanged
+            }
+            await assets.release()
+            if mode == "cancel" {
+                await #expect(throws: CancellationError.self) { try await operation.value }
+            } else {
+                await #expect(throws: mode == "permission" ? LocalMediaMetadataError.permission : .sourceChanged) { try await operation.value }
+            }
+            await observer.value
+            let assetRequests = await assets.requests, cloudRequests = await cloud.requests
+            #expect(assetRequests.count == heldRead && cloudRequests.count == heldRead - 1)
+        } catch {
+            operation.cancel(); await assets.release(); _ = await operation.result; await observer.value
+            throw error
+        }
+    }
+
+    /// 异步来源每轮均为fresh快照；同一Cloud ID不能让变化或消失的Photos源通过前后比较。
+    @Test(arguments: ["modification", "removed"])
+    func asynchronousAssetsStillRequireIdenticalFreshObservations(_ mode: String) async throws {
+        let snapshot = localMediaSnapshot()
+        let after: [LocalPhotoSnapshot] = mode == "removed" ? [] : [localMediaSnapshot(modificationDate: Date(timeIntervalSince1970: 16))]
+        let assets = LocalPhotoAsyncAssetScript(pages: [[snapshot], after])
+        let cloud = LocalPhotoCloudScript(values: [snapshot.identity.localIdentifier: .resolved("synthetic:async-cloud:complete")])
+        let reader = PhotoKitLocalPhotoMetadataReader(cloudIDs: { try await cloud.read($0) }, asynchronousAssets: { try await assets.read($0) })
+        await #expect(throws: LocalMediaMetadataError.sourceChanged) {
+            try await reader.snapshots(for: [snapshot.identity.localIdentifier], validateContext: {})
+        }
+        let assetRequests = await assets.requests, cloudRequests = await cloud.requests
+        #expect(assetRequests.count == 2 && cloudRequests.count == 1)
+    }
+
     /// cloud返回的ID也必须属于请求；禁止元数据响应偷偷带入另一个本地资源。
     @Test func rejectsForeignCloudMappingIdentity() async {
         let snapshot = localMediaSnapshot()
@@ -227,5 +296,59 @@ private actor LocalPhotoCloudScript {
     /// 撤销后抛错让真实reader中止，不能用旧请求发布新页面的关联。
     func validate() throws {
         guard active else { throw LocalMediaMetadataError.sourceChanged }
+    }
+}
+
+/// A noncooperative asynchronous metadata source: cancellation is intentionally left to the real reader fence.
+private actor LocalPhotoAsyncAssetScript {
+    private var pages: [[LocalPhotoSnapshot]]
+    private let heldRead: Int?
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var waiters: [CheckedContinuation<Bool, Never>] = []
+    private var ended = false
+    private(set) var requests: [[String]] = []
+    init(pages: [[LocalPhotoSnapshot]], heldRead: Int? = nil) {
+        self.pages = pages; self.heldRead = heldRead
+    }
+
+    func read(_ ids: [String]) async throws -> [LocalPhotoSnapshot] {
+        requests.append(ids)
+        guard !pages.isEmpty else { throw LocalMediaMetadataError.invalidBatch }
+        let page = pages.removeFirst()
+        if requests.count == heldRead {
+            await withCheckedContinuation { value in
+                continuation = value
+                let pending = waiters; waiters = []; pending.forEach { $0.resume(returning: true) }
+            }
+        }
+        return page
+    }
+
+    func waitUntilHeld() async -> Bool {
+        if continuation != nil {
+            return true
+        }
+        if ended {
+            return false
+        }
+        return await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        continuation?.resume(); continuation = nil
+    }
+
+    func finished() {
+        ended = true
+        let pending = waiters; waiters = []; pending.forEach { $0.resume(returning: false) }
+    }
+}
+
+@MainActor private final class LocalPhotoAsyncReadContext {
+    var failure: LocalMediaMetadataError?
+    func validate() throws {
+        if let failure {
+            throw failure
+        }
     }
 }

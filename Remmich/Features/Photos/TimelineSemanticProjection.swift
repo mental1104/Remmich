@@ -245,6 +245,7 @@ nonisolated struct TimelineSemanticProjection: Sendable {
                 naturalAspectProgress: progress, isPhone: isPhone, squareInset: 2, isDarkMode: dark
             )
             let side = TimelineGridMetrics.itemWidth(rowWidth: size.width, columns: columns, spacing: assetSpacing, horizontalInset: inset)
+            let rowHeight = scale == .square ? side : baseSide
             var lower = range.lowerBound
             while lower < range.upperBound {
                 let dayIndex = catalog.index(containing: lower, scale: .day)!
@@ -260,10 +261,10 @@ nonisolated struct TimelineSemanticProjection: Sendable {
                               let reverse = slots[rowStart + column] else { continue }
                         let index = upper - 1 - reverse
                         items.append(Item(id: catalog.assets[index].id, nodeIndex: index, assetRange: index ..< index + 1,
-                                          frame: CGRect(x: inset + CGFloat(column) * (side + assetSpacing), y: y, width: side, height: baseSide),
+                                          frame: CGRect(x: inset + CGFloat(column) * (side + assetSpacing), y: y, width: side, height: rowHeight),
                                           isHeader: false, isFeatured: false))
                     }
-                    y += baseSide + assetSpacing
+                    y += rowHeight + assetSpacing
                 }
                 lower = upper
             }

@@ -653,8 +653,15 @@ final class MediaLibraryController {
             guard self.localMediaMatches.isDisplayReadCurrent(lease) else { throw CancellationError() }
         }
         try validate()
-        let sourceVersion = descriptor.derivative == .thumbnail
-            ? try await localPhotoReader.prepareThumbnailSourceVersion(for: association.localIdentity, validateContext: validate) : nil
+        let sourceVersion: String? = if descriptor.derivative == .thumbnail {
+            if let prepared = try localPhotoReader.cachedThumbnailSourceVersion(for: association.localIdentity, validateContext: validate) {
+                prepared
+            } else {
+                try await localPhotoReader.prepareThumbnailSourceVersion(for: association.localIdentity, validateContext: validate)
+            }
+        } else {
+            nil
+        }
         try validate()
         // A prepared source observation already proves object presence. Older injected readers
         // without that capability keep their existing currentIdentity contract.
@@ -689,7 +696,7 @@ final class MediaLibraryController {
                 try validate()
                 try await localMediaMatches.verifyDisplayRead(lease)
                 if localMediaMatches.isDisplayReadCurrent(lease),
-                   try await localPhotoReader.prepareThumbnailSourceVersion(for: association.localIdentity, validateContext: validate) == sourceVersion
+                   try localPhotoReader.cachedThumbnailSourceVersion(for: association.localIdentity, validateContext: validate) == sourceVersion
                 {
                     recordThumbnailRoute("result.validatedPhotoKitDiskCache", descriptor: descriptor)
                     recordMediaOrigin(.devicePhotos, assetID: descriptor.assetID, revision: descriptor.updatedAt)

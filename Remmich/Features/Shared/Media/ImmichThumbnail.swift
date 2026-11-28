@@ -4,6 +4,8 @@ import SwiftUI
 import UIKit
 
 struct ImmichThumbnail: View {
+    nonisolated enum LoadingPresentation: Equatable, Sendable { case placeholder, clear }
+
     let descriptor: MediaRequestDescriptor
     let media: MediaLibraryController
     var contentMode: ContentMode = .fill
@@ -15,6 +17,7 @@ struct ImmichThumbnail: View {
     var placeholderImage: UIImage?
     var logoPlaceholderCaption: RemmichCoverPlaceholder.Caption?
     var animatesImageLoading = true
+    var loadingPresentation: LoadingPresentation = .placeholder
     var didLoad: (ImageResponse) -> Void = { _ in }
     var didFail: () -> Void = {}
 
@@ -26,20 +29,27 @@ struct ImmichThumbnail: View {
         let isCacheOnly = request?.options.contains(.returnCacheDataDontLoad) == true
         LazyImage(
             request: request,
-            transaction: .init(animation: animatesImageLoading ? .easeOut(duration: 0.18) : nil)
+            transaction: .init(animation: animatesPresentation ? .easeOut(duration: 0.18) : nil)
         ) { state in
             let pendingSource = Self.isPendingSource(state.error)
+            let showsError = state.error != nil && (loadingPresentation == .placeholder || !pendingSource || pendingSourceRetries >= 3)
+            let finalImage: Image? = {
+                guard case let .success(response) = state.result, !response.container.isPreview else { return nil }
+                return Image(uiImage: response.image)
+            }()
+            let image = loadingPresentation == .clear ? finalImage : state.image
             ZStack {
-                if showsBackground {
+                Color.clear
+                if showsBackground, loadingPresentation == .placeholder || finalImage != nil || showsError {
                     Rectangle()
                         .fill(.quaternary)
                         .opacity(backgroundOpacity)
                 }
-                if let image = state.image {
+                if let image {
                     rendered(image)
-                } else if let placeholderImage {
+                } else if loadingPresentation == .placeholder, let placeholderImage {
                     rendered(Image(uiImage: placeholderImage))
-                } else if state.error != nil, !isCacheOnly {
+                } else if showsError, !isCacheOnly {
                     Button {
                         pendingSourceRetries = 0
                         retryID += 1
@@ -49,18 +59,18 @@ struct ImmichThumbnail: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Retry image")
-                } else if state.error != nil, isCacheOnly {
+                } else if showsError, isCacheOnly {
                     Image(systemName: "icloud.slash")
                         .foregroundStyle(.secondary)
                         .accessibilityLabel("Thumbnail unavailable offline")
-                } else if let logoPlaceholderCaption {
+                } else if loadingPresentation == .placeholder, let logoPlaceholderCaption {
                     RemmichCoverLoadingView(caption: logoPlaceholderCaption)
                         .transition(.opacity)
-                } else if isCacheOnly {
+                } else if loadingPresentation == .placeholder, isCacheOnly {
                     Image(systemName: "icloud.slash")
                         .foregroundStyle(.secondary)
                         .accessibilityLabel("Thumbnail unavailable offline")
-                } else if state.isLoading {
+                } else if loadingPresentation == .placeholder, state.isLoading {
                     ProgressView(value: Double(state.progress.fraction))
                         .progressViewStyle(.circular)
                 }
@@ -106,6 +116,10 @@ struct ImmichThumbnail: View {
         return (error as? ImagePipeline.Error)?.dataLoadingError is LocalPhotoDisplayEvidencePending
     }
 
+    private var animatesPresentation: Bool {
+        animatesImageLoading && loadingPresentation == .placeholder
+    }
+
     private func rendered(_ image: Image) -> some View {
         GeometryReader { geometry in
             image
@@ -125,6 +139,6 @@ struct ImmichThumbnail: View {
                 )
                 .clipped()
         }
-        .transition(animatesImageLoading ? .opacity : .identity)
+        .transition(animatesPresentation ? .opacity : .identity)
     }
 }

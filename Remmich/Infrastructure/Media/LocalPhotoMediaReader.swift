@@ -571,7 +571,7 @@ nonisolated struct LocalPhotoPreparedMediaObservation: Sendable {
                                result: @escaping @Sendable (LocalPhotoImageDelivery) -> Void) -> LocalPhotoMediaRequest?
     {
         guard options.version == .current, let asset = observationCache.preparedAsset(for: expected, access: access()) else { return nil }
-        return requestImage(asset: asset, targetPixels: targetPixels, options: options, result: result)
+        return requestImage(asset: asset, targetPixels: targetPixels, options: options, contentMode: .aspectFill, result: result)
     }
 
     /// localIdentifier限定当前设备；权限不足/对象消失不弹框、不请求文件，返回nil供远端显示回退。
@@ -592,6 +592,7 @@ nonisolated struct LocalPhotoPreparedMediaObservation: Sendable {
     }
 
     private func requestImage(asset: PHAsset, targetPixels: MediaPixelSize, options: PHImageRequestOptions,
+                              contentMode: PHImageContentMode = .aspectFit,
                               result: @escaping @Sendable (LocalPhotoImageDelivery) -> Void) -> LocalPhotoMediaRequest
     {
         let manager = PHImageManager.default()
@@ -600,7 +601,7 @@ nonisolated struct LocalPhotoPreparedMediaObservation: Sendable {
             LocalPhotoRequestDiagnostics.imageRequestStarted?(options.version == .original)
         #endif
         let id = manager.requestImage(for: asset, targetSize: size,
-                                      contentMode: .aspectFit, options: options)
+                                      contentMode: contentMode, options: options)
         { @Sendable image, info in
             let failed = (info?[PHImageCancelledKey] as? Bool == true) || info?[PHImageErrorKey] != nil
             result(.init(image: failed ? nil : image, degraded: info?[PHImageResultIsDegradedKey] as? Bool == true, failed: failed))

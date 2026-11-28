@@ -629,6 +629,7 @@ struct TimelineAssetThumbnail: View {
                 ),
                 priority: priority,
                 placeholderImage: placeholderImage,
+                loadingPresentation: .clear,
                 didLoad: {
                     media.retainTimelineThumbnail(
                         $0.container,
