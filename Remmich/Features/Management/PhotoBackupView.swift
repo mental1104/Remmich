@@ -168,70 +168,70 @@ struct PhotoBackupView: View {
                     Text("View Photos thumbnails and each upload stage. Preparing the queue pauses automatic backup; originals are read only after you start backup.")
                 }
             }
-            .navigationTitle("Library Sync")
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { showsConfiguration = true } label: { Image(systemName: "gearshape") }
-                        .accessibilityLabel("Backup Settings")
-                        .disabled(backup.running)
-                }
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { backup.cancelPageWork(); dismiss() } }
+        }
+        .navigationTitle("Library Sync")
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button { showsConfiguration = true } label: { Image(systemName: "gearshape") }
+                    .accessibilityLabel("Backup Settings")
+                    .disabled(backup.running)
             }
-            .sheet(isPresented: $showsConfiguration) { configurationView }
-            .confirmationDialog(originalBackupConfirmationTitle, isPresented: $confirmsResume, titleVisibility: .visible) {
-                Button(originalBackupConfirmationActionTitle) {
-                    guard !loadingQueue, confirmationOwner == controller.generation else { return }
-                    if resumesUnattempted {
-                        backup.resumeUnattempted(using: controller)
-                    } else if backup.usesNativeLibrarySource, retryID == nil {
-                        Task { await backup.startNativeForegroundBackup(using: controller) }
-                    } else {
-                        backup.resume(using: controller, jobID: retryID)
-                    }
-                }
-                .accessibilityIdentifier("backup-confirm-originals")
-            } message: {
+            ToolbarItem(placement: .confirmationAction) { Button("Done") { backup.cancelPageWork(); dismiss() } }
+        }
+        .sheet(isPresented: $showsConfiguration) { configurationView }
+        .confirmationDialog(originalBackupConfirmationTitle, isPresented: $confirmsResume, titleVisibility: .visible) {
+            Button(originalBackupConfirmationActionTitle) {
+                guard !loadingQueue, confirmationOwner == controller.generation else { return }
                 if resumesUnattempted {
-                    Text("Recheck Photos access and the saved library scan before continuing up to \(backup.unattemptedSummary.eligibleJobIDs.count) unattempted items. The saved iCloud option is used. Failed, uncertain, cancelled, and completed items are retained.")
+                    backup.resumeUnattempted(using: controller)
                 } else if backup.usesNativeLibrarySource, retryID == nil {
-                    Text("Enable one-way backup from Photos and iCloud to Immich while Remmich is in the foreground. New items are checked for duplicates before upload using your saved iCloud download option. Pausing disables automatic resuming; saved progress and receipts are kept. This does not enable background backup.")
+                    Task { await backup.startNativeForegroundBackup(using: controller) }
                 } else {
-                    Text("Use the latest library scan and saved iCloud option. Existing receipts are rechecked; uncertain results are not retried automatically.")
+                    backup.resume(using: controller, jobID: retryID)
                 }
             }
-            .task(id: controller.generation) {
-                // 离线恢复过程中切换到在线通道会撤销旧读；等旧读退役后读取新代际，不能把累计进度留在0。
-                do {
-                    while loadingQueue {
-                        try await Task.sleep(for: .milliseconds(25))
-                    }
-                    try Task.checkCancellation()
-                    await reloadBackupQueue()
-                } catch { /* 新代际或页面退役会取消等待，不重排队列。 */ }
+            .accessibilityIdentifier("backup-confirm-originals")
+        } message: {
+            if resumesUnattempted {
+                Text("Recheck Photos access and the saved library scan before continuing up to \(backup.unattemptedSummary.eligibleJobIDs.count) unattempted items. The saved iCloud option is used. Failed, uncertain, cancelled, and completed items are retained.")
+            } else if backup.usesNativeLibrarySource, retryID == nil {
+                Text("Enable one-way backup from Photos and iCloud to Immich while Remmich is in the foreground. New items are checked for duplicates before upload using your saved iCloud download option. Pausing disables automatic resuming; saved progress and receipts are kept. This does not enable background backup.")
+            } else {
+                Text("Use the latest library scan and saved iCloud option. Existing receipts are rechecked; uncertain results are not retried automatically.")
             }
-            .onChange(of: controller.generation) { _, _ in
-                queueReadTask?.cancel(); queuePreparationTask?.cancel(); backup.cancelPageWork()
-                // Media负责自动实例的账号退役；旧页面迟到的dismiss不能取消已接管新账号的自动任务。
-                if !albumAutomation.running {
-                    albumSync.cancel()
+        }
+        .task(id: controller.generation) {
+            // 离线恢复过程中切换到在线通道会撤销旧读；等旧读退役后读取新代际，不能把累计进度留在0。
+            do {
+                while loadingQueue {
+                    try await Task.sleep(for: .milliseconds(25))
                 }
-                dismiss()
+                try Task.checkCancellation()
+                await reloadBackupQueue()
+            } catch { /* 新代际或页面退役会取消等待，不重排队列。 */ }
+        }
+        .onChange(of: controller.generation) { _, _ in
+            queueReadTask?.cancel(); queuePreparationTask?.cancel(); backup.cancelPageWork()
+            // Media负责自动实例的账号退役；旧页面迟到的dismiss不能取消已接管新账号的自动任务。
+            if !albumAutomation.running {
+                albumSync.cancel()
             }
-            .onChange(of: scenePhase) {
-                _, phase in if phase != .active {
-                    albumSync.cancel()
-                    if phase != .background {
-                        return
-                    }
-                    queueReadTask?.cancel(); queuePreparationTask?.cancel()
-                    backup.automaticConditionsChanged(using: controller, scope: controller.backupScope, active: false)
-                    backup.cancel()
+            dismiss()
+        }
+        .onChange(of: scenePhase) {
+            _, phase in if phase != .active {
+                albumSync.cancel()
+                if phase != .background {
+                    return
                 }
+                queueReadTask?.cancel(); queuePreparationTask?.cancel()
+                backup.automaticConditionsChanged(using: controller, scope: controller.backupScope, active: false)
+                backup.cancel()
             }
-            .onDisappear {
-                queueReadTask?.cancel(); queuePreparationTask?.cancel(); backup.cancelPageWork(); if !albumAutomation.running {
-                    albumSync.cancel()
-                }
+        }
+        .onDisappear {
+            queueReadTask?.cancel(); queuePreparationTask?.cancel(); backup.cancelPageWork(); if !albumAutomation.running {
+                albumSync.cancel()
             }
         }
         .interactiveDismissDisabled(backup.running && !backup.automaticRunning)

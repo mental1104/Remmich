@@ -192,7 +192,7 @@ final class PhotoBackupQueueThumbnailLoader {
         guard waiters.count < 64 else { throw PhotoBackupQueueThumbnailError.unavailable }
         let id = UUID()
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
                 guard !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
                 waiters.append(.init(id: id, continuation: continuation))
             }
