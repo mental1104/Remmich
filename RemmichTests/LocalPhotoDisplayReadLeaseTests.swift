@@ -216,7 +216,8 @@ private nonisolated let displayLeaseChecksum = Data(repeating: 1, count: 20).bas
         }
         manager.configure(session: nil, endpoint: nil)
         DisplayLeaseProtocol.remove(host: endpoint.host!)
-        try? FileManager.default.removeItem(at: root)
+        // Controller/facade actors and just-finished tasks may still own SQLite connections.
+        // Keep this synthetic random temporary directory for test-host/OS cleanup; never unlink an open database.
     }
 }
 

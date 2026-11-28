@@ -310,16 +310,12 @@ import UIKit
             fixture.inventory.authorization = .denied
         }
         #expect(fixture.matches.association(assetID: fixture.assetID, revision: routingRevision) == nil)
-        if mode == "disabled" {
-            await routingExpectUnavailable(request, pipeline: pipeline)
-            #expect(fixture.reader.imageReads == 1 && fixture.loader.requests.isEmpty)
-        }
-        // UI重建的请求使用当前选择；旧wrapper不能返回已关闭的Photos图，授权撤销也不能复活旧像素。
-        let current: ImageRequest = if mode == "disabled" {
-            try #require(fixture.media.imageRequest(for: fixture.descriptor()))
-        } else {
-            request
-        }
+        await routingExpectPhotoSourcePending(request, pipeline: pipeline)
+        #expect(fixture.reader.imageReads == 1 && fixture.loader.requests.isEmpty)
+        // Permission revocation cannot authorize an old wrapper to load either source.
+        guard mode == "disabled" else { return }
+        // An explicitly disabled preference takes effect only in a newly constructed request.
+        let current = try #require(fixture.media.imageRequest(for: fixture.descriptor()))
         let second = try await pipeline.imageTask(with: current).response
         #expect(second.image.size == CGSize(width: 11, height: 7))
         #expect(fixture.reader.imageReads == 1 && fixture.loader.requests.count == 1)
@@ -333,7 +329,7 @@ import UIKit
         let request = try #require(fixture.media.imageRequest(for: fixture.descriptor()))
         let operation = try #require(fixture.matches.setEnabled(false, using: fixture.media.management)); await operation.value
         let pipeline = try #require(fixture.media.pipeline)
-        await routingExpectUnavailable(request, pipeline: pipeline)
+        await routingExpectPhotoSourcePending(request, pipeline: pipeline)
         #expect(fixture.reader.imageReads == 0 && fixture.loader.requests.isEmpty)
         let current = try #require(fixture.media.imageRequest(for: fixture.descriptor()))
         let value = try await pipeline.imageTask(with: current).response
@@ -452,19 +448,14 @@ private nonisolated let routingAssetID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
         .init(assetID: assetID, updatedAt: routingRevision, derivative: derivative, targetPixels: .init(width: 5000, height: 3000))
     }
 
-    /// 关闭实际账号/会话，移除本例恢复目录；绝不使用普通用户的export store或全局URLProtocol注册。
+    /// Retire the private sessions; keep open SQLite files until the test host releases its actors.
     func close() {
         reader.gate.release(); remoteGate?.release(); media.clearAll(); profileSession.invalidateAndCancel()
         if evidenceServer != nil {
             RoutingEvidenceProtocol.remove(host: session.apiURL.host!)
         }
-        let store = exportStore, directory = root, namespace = MediaAccountScope(session: session).cacheNamespace
-        Task {
-            // Retire this private SQLite connection before unlinking its files; pending old loads
-            // are then rejected rather than recreating the directory after teardown.
-            try? await store.removeAccount(namespace: namespace)
-            try? FileManager.default.removeItem(at: directory)
-        }
+        // Other private stores may still own SQLite handles. Unlinking root here violates
+        // SQLite's vnode lifetime; the random test-only directory is left to system tmp cleanup.
     }
 }
 
@@ -516,7 +507,12 @@ private nonisolated let routingAssetID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
     let profileConfiguration = URLSessionConfiguration.ephemeral
     profileConfiguration.protocolClasses = [RoutingProfileProtocol.self]
     let profileSession = URLSession(configuration: profileConfiguration)
-    let media = MediaLibraryController(imageDataLoader: loader, exports: exports, localMediaMatches: matches, localPhotoReader: reader, profileImageSession: profileSession)
+    let management = LibraryManagementController(configurationFactory: {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RoutingEvidenceProtocol.self]
+        return configuration
+    })
+    let media = MediaLibraryController(imageDataLoader: loader, exports: exports, localMediaMatches: matches, localPhotoReader: reader, profileImageSession: profileSession, management: management)
     media.configure(session: session, activeEndpoint: endpoint)
     let restore = try #require(matches.restoreAndRefresh(using: media.management, scope: scope)); await restore.value
     #expect(matches.association(assetID: routingAssetID, revision: routingRevision) == (hasAssociation ? association : nil))
@@ -553,6 +549,19 @@ private nonisolated func routingSession(owner: String, endpoint: URL) -> Account
         }
         let urlError = underlying as NSError
         #expect(urlError.domain == NSURLErrorDomain && urlError.code == URLError.resourceUnavailable.rawValue)
+    }
+}
+
+/// A retired lease rejects the old request before pixels, including cached pixels, can publish.
+@MainActor private func routingExpectPhotoSourcePending(_ request: ImageRequest, pipeline: ImagePipeline) async {
+    do {
+        _ = try await pipeline.imageTask(with: request).response
+        Issue.record("A retired Photos lease must not publish pixels or load Immich.")
+    } catch {
+        guard let failure = error as? ImagePipeline.Error else {
+            Issue.record("Expected Nuke dataLoadingFailed wrapping photoSourceNotConfirmed."); return
+        }
+        #expect((failure.dataLoadingError as? LocalPhotoDisplayEvidencePending) == .photoSourceNotConfirmed)
     }
 }
 
@@ -939,14 +948,10 @@ private final nonisolated class RoutingEvidenceProtocol: URLProtocol, @unchecked
     private static let servers = Mutex<[String: RoutingEmptyEvidenceServer]>([:])
     static func install(_ server: RoutingEmptyEvidenceServer, host: String) {
         servers.withLock { $0[host] = server }
-        _ = URLProtocol.registerClass(Self.self)
     }
 
     static func remove(host: String) {
-        let empty = servers.withLock { $0.removeValue(forKey: host); return $0.isEmpty }
-        if empty {
-            URLProtocol.unregisterClass(Self.self)
-        }
+        servers.withLock { $0.removeValue(forKey: host) }
     }
 
     override class func canInit(with request: URLRequest) -> Bool {

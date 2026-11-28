@@ -1361,3 +1361,9 @@
 
 - 用户完成开发者验证后，在2023网格实测：相比前一采样新增200次真实PhotoKit、104次经Photos校验的展示缓存命中。关闭Wi-Fi及蜂窝后重新启动，PID与诊断会话均变化；2023网格记录142次真实PhotoKit、144次本机展示缓存命中。缩略图PhotoKit请求network=false，不借原图来源判断。恢复Wi-Fi后同会话累计276次真实PhotoKit、374次展示缓存命中。
 - 统计覆盖本机优先读取通路，未关联而绕过该通路的请求不在其中；仍有云朵划线，不能宣称整库可离线。继续检查缺失关联与恢复联机状态。之前安装后88,804条备份记录逐项一致，24,180条浏览关联保留。
+## 2026-11-28: Keep the photo grid off synchronous PhotoKit lookups
+
+- Thumbnail request construction now reads only prepared in-memory source metadata. Actual Photos observation/validation moves to bounded asynchronous batches; the grid never requests originals. Known Photos/iCloud items remain PhotoKit-only, including when pixels are temporarily unavailable.
+- Display-read authority is independent of the bounded association LRU. SQLite proof, account, permission and change epochs still gate publication; eviction alone no longer discards a valid image. Speculative warming of known Photos items is memory-only so slow iCloud work cannot occupy visible loading slots.
+- Durable, accepted-snapshot-bound display facts restore the Immich route for assets without a declared Photos identity; positive associations override them immediately. Pending source restoration has a bounded cell retry. No backup history or original-data receipt is rewritten.
+- Validation and physical iPad installation/scroll results are recorded separately in docs/fork-compatibility.md; full CI remains unverified/non-green.

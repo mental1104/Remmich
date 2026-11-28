@@ -177,7 +177,7 @@ final class MediaLibraryController {
     let timelineResidency = TimelineThumbnailResidency()
 
     private var session: AccountSession?
-    let management = LibraryManagementController()
+    let management: LibraryManagementController
     let photoBackups = PhotoBackupController.production()
     /// 页面和自动驱动持有同一组织Controller，避免关闭页面后丢失前台自动化或另造成员队列。
     @ObservationIgnored lazy var photoBackupAlbumSync = PhotoBackupAlbumSyncController(matching: localMediaMatches)
@@ -223,9 +223,11 @@ final class MediaLibraryController {
     init(imageDataLoader: (any DataLoading)? = nil, exports: MediaExportController? = nil,
          localMediaMatches: LocalMediaMatchController? = nil,
          localPhotoReader: any LocalPhotoMediaReading = PhotoKitLocalPhotoMediaReader(), profileImageSession: URLSession = .shared,
-         localLivePhotoReader: any LocalLivePhotoMediaReading = PhotoKitLocalLivePhotoMediaReader(), remote: (any LocalMediaMatchingReading)? = nil)
+         localLivePhotoReader: any LocalLivePhotoMediaReading = PhotoKitLocalLivePhotoMediaReader(), remote: (any LocalMediaMatchingReading)? = nil,
+         management: LibraryManagementController = LibraryManagementController())
     {
         self.imageDataLoader = imageDataLoader
+        self.management = management
         self.exports = exports ?? MediaExportController()
         self.localMediaMatches = localMediaMatches ?? LocalMediaMatchController.production()
         self.localPhotoReader = localPhotoReader
@@ -245,6 +247,7 @@ final class MediaLibraryController {
 
     /// Saved Photos仍由独立库和scope提供媒体；专用远端配对helper在此模式直接miss，不复用原片导出。
     init(savedPhotosLibrary: SavedPhotosLibrary, scope: MediaAccountScope) {
+        management = LibraryManagementController()
         self.savedPhotosLibrary = savedPhotosLibrary
         self.scope = scope
         localMediaMatches = LocalMediaMatchController.production()
@@ -655,7 +658,7 @@ final class MediaLibraryController {
         try validate()
         // A prepared source observation already proves object presence. Older injected readers
         // without that capability keep their existing currentIdentity contract.
-        let localObject = sourceVersion == nil ? try localPhotoReader.currentIdentity(for: association.localIdentity, validateContext: validate) : association.localIdentity
+        let localObject = sourceVersion == nil ? try await localPhotoReader.currentIdentityAsync(for: association.localIdentity, validateContext: validate) : association.localIdentity
         let limit = descriptor.derivative == .thumbnail ? 1024 : descriptor.derivative == .preview ? 2048 : 4096
         let requested = descriptor.targetPixels.map { MediaPixelSize(width: min(limit, $0.width), height: min(limit, $0.height)) }
             ?? MediaPixelSize(width: limit, height: limit)
@@ -686,7 +689,7 @@ final class MediaLibraryController {
                 try validate()
                 try await localMediaMatches.verifyDisplayRead(lease)
                 if localMediaMatches.isDisplayReadCurrent(lease),
-                   try localPhotoReader.thumbnailSourceVersion(for: association.localIdentity, validateContext: validate) == sourceVersion
+                   try await localPhotoReader.prepareThumbnailSourceVersion(for: association.localIdentity, validateContext: validate) == sourceVersion
                 {
                     recordThumbnailRoute("result.validatedPhotoKitDiskCache", descriptor: descriptor)
                     recordMediaOrigin(.devicePhotos, assetID: descriptor.assetID, revision: descriptor.updatedAt)
@@ -708,12 +711,12 @@ final class MediaLibraryController {
                 try validate()
                 let container = ImageContainer(image: image)
                 if let cacheRequest,
-                   try localPhotoReader.thumbnailSourceVersion(for: association.localIdentity, validateContext: validate) == sourceVersion
+                   try await localPhotoReader.prepareThumbnailSourceVersion(for: association.localIdentity, validateContext: validate) == sourceVersion
                 {
                     await Self.storeDisplayThumbnail(container, request: cacheRequest, pipeline: pipeline)
                     try validate()
                     guard localMediaMatches.isDisplayReadCurrent(lease),
-                          try localPhotoReader.thumbnailSourceVersion(for: association.localIdentity, validateContext: validate) == sourceVersion else { throw CancellationError() }
+                          try await localPhotoReader.prepareThumbnailSourceVersion(for: association.localIdentity, validateContext: validate) == sourceVersion else { throw CancellationError() }
                 }
                 try await localMediaMatches.verifyDisplayRead(lease)
                 try validate()
