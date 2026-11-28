@@ -1771,3 +1771,18 @@
 "Checking or Uploading Original" = "Checking or Uploading Original";
 "Originals are downloaded from Photos or iCloud only after backup starts. Checksums are checked on Immich before upload; duplicates keep the existing server item." = "Originals are downloaded from Photos or iCloud only after backup starts. Checksums are checked on Immich before upload; duplicates keep the existing server item.";
 "iCloud Original Downloads" = "iCloud Original Downloads";
+
+/* Direct native backup controls and honest preparation progress */
+"More Options" = "More Options";
+"Scanning Photos Library" = "Scanning Photos Library";
+"Checking Server Matches" = "Checking Server Matches";
+"Preparing Backup" = "Preparing Backup";
+"Start backup to check the current Photos library and prepare tasks. Opening this page does not read or upload originals." = "Start backup to check the current Photos library and prepare tasks. Opening this page does not read or upload originals.";
+"View Photos thumbnails and each upload stage. Opening the queue does not rescan the library or start originals. Start backup checks current Photos sources and server duplicates with your iCloud option." = "View Photos thumbnails and each upload stage. Opening the queue does not rescan the library or start originals. Start backup checks current Photos sources and server duplicates with your iCloud option.";
+"The iCloud option also applies to new items backed up in the foreground. Start backup saves this option and checks the latest Photos sources automatically." = "The iCloud option also applies to new items backed up in the foreground. Start backup saves this option and checks the latest Photos sources automatically.";
+"Keep Remmich in the foreground to start backup. Saved progress is retained." = "Keep Remmich in the foreground to start backup. Saved progress is retained.";
+"Another operation is finishing. Start backup again when it finishes. Saved progress is retained." = "Another operation is finishing. Start backup again when it finishes. Saved progress is retained.";
+"Backup is already running. Saved progress is retained." = "Backup is already running. Saved progress is retained.";
+"Connect to Immich before starting backup. Saved progress is retained." = "Connect to Immich before starting backup. Saved progress is retained.";
+"Prepare the full Photos library queue before starting backup. Saved progress is retained." = "Prepare the full Photos library queue before starting backup. Saved progress is retained.";
+"The backup account or settings changed. Reload the queue and start again. Saved progress is retained." = "The backup account or settings changed. Reload the queue and start again. Saved progress is retained.";

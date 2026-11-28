@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Opening this page only observes saved jobs and requests small visible Photos previews.
-/// Original-backup consent and pause/retry actions remain owned by the parent backup page.
+/// Opening this page observes saved jobs and requests small visible Photos previews.
+/// The iCloud draft is edited here; starting originals and recovery remain explicit parent actions.
 struct PhotoBackupQueueView: View {
     let controller: LibraryManagementController
     let backup: PhotoBackupController
@@ -25,7 +25,7 @@ struct PhotoBackupQueueView: View {
                     ContentUnavailableView {
                         Label("No Backup Tasks", systemImage: "checkmark.icloud")
                     } description: {
-                        Text("Scan the Photos library to prepare backup tasks. Opening this page does not upload originals.")
+                        Text("Start backup to check the current Photos library and prepare tasks. Opening this page does not read or upload originals.")
                     }
                     .listRowBackground(Color.clear)
                 } else {
@@ -54,24 +54,14 @@ private struct PhotoBackupQueueSummary: View {
     let backup: PhotoBackupController
 
     var body: some View {
+        @Bindable var settings = backup
         VStack(alignment: .leading, spacing: 10) {
             Text(backup.status).font(.headline)
             Text(backup.continuityStatus).font(.footnote).foregroundStyle(.secondary)
-            if let stage = backup.queue.currentStage {
-                LabeledContent("Current Stage") { Text(photoBackupQueueStageTitle(stage)) }
-            } else if backup.preflighting {
-                LabeledContent("Current Stage") { Text("Waiting for Duplicate Check") }
-            }
-            LabeledContent("iCloud Original Downloads") {
-                Text(L10n.string(backup.allowCloud ? "Enabled" : "Not Enabled"))
-            }
-            if backup.running {
-                if let fraction = backup.progressFraction {
-                    ProgressView(value: fraction, total: 1)
-                } else {
-                    ProgressView()
-                }
-            }
+            Toggle("iCloud Original Downloads", isOn: $settings.allowCloud)
+                .disabled(backup.running || backup.configuringAutomatic)
+                .accessibilityIdentifier("backup-queue-allow-icloud-originals")
+            PhotoBackupQueueProgress(backup: backup)
             HStack(alignment: .top) {
                 count("Total", backup.queue.total)
                 Spacer(minLength: 8)
@@ -90,6 +80,41 @@ private struct PhotoBackupQueueSummary: View {
         VStack(alignment: .leading, spacing: 3) {
             Text(value, format: .number).font(.headline).monospacedDigit()
             Text(L10n.string(title)).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// Counts represent the current metadata phase or completed logical tasks, never uploaded bytes.
+struct PhotoBackupQueueProgress: View {
+    let backup: PhotoBackupController
+
+    var body: some View {
+        if backup.preparingNativeSources {
+            LabeledContent("Current Stage") { Text("Scanning Photos Library") }
+            if backup.nativeScanTotal > 0 {
+                ProgressView(value: Double(min(backup.nativeScanDone, backup.nativeScanTotal)), total: Double(backup.nativeScanTotal))
+                Text("\(backup.nativeScanDone.formatted()) / \(backup.nativeScanTotal.formatted())")
+                    .font(.caption).monospacedDigit()
+                    .accessibilityIdentifier("backup-native-scan-progress")
+            } else {
+                ProgressView("Scanning Photos Library")
+            }
+        } else if backup.preflighting {
+            LabeledContent("Current Stage") { Text("Checking Server Matches") }
+            if backup.phaseTotal > 0 {
+                ProgressView(value: Double(min(backup.phaseDone, backup.phaseTotal)), total: Double(backup.phaseTotal))
+                Text("\(backup.phaseDone.formatted()) / \(backup.phaseTotal.formatted())")
+                    .font(.caption).monospacedDigit()
+            } else {
+                ProgressView("Checking Server Matches")
+            }
+        } else if let stage = backup.queue.currentStage {
+            LabeledContent("Current Stage") { Text(photoBackupQueueStageTitle(stage)) }
+            if backup.running, let fraction = backup.progressFraction {
+                ProgressView(value: fraction, total: 1)
+            }
+        } else if backup.running || backup.configuringAutomatic {
+            ProgressView("Preparing Backup")
         }
     }
 }

@@ -22,6 +22,9 @@ import Photos
     nonisolated enum AlbumReadError: Error, Equatable, Sendable { case permission, invalidCatalog }
 
     typealias LibraryScanner = @MainActor (_ validate: @escaping @MainActor @Sendable () throws -> Void) async throws -> [PhotoBackupScannedAsset]
+    typealias NativeScanProgress = @MainActor @Sendable (_ done: Int, _ total: Int) async throws -> Void
+    typealias ProgressiveLibraryScanner = @MainActor (_ validate: @escaping @MainActor @Sendable () throws -> Void,
+                                                      _ progress: @escaping NativeScanProgress) async throws -> [PhotoBackupScannedAsset]
     let scanSource: PhotoBackupScanSource
     var usesNativeLibrarySource: Bool {
         scanSource == .nativeLibrary
@@ -66,7 +69,14 @@ import Photos
     private(set) var preflighting = false
     private(set) var phaseDone = 0
     private(set) var phaseTotal = 0
+    private(set) var preparingNativeSources = false
+    private(set) var nativeScanDone = 0
+    private(set) var nativeScanTotal = 0
     var progressFraction: Double? {
+        if preparingNativeSources {
+            guard nativeScanTotal > 0 else { return nil }
+            return min(1, max(0, Double(nativeScanDone) / Double(nativeScanTotal)))
+        }
         let count = preflighting ? phaseDone : processed
         let limit = preflighting ? phaseTotal : total
         guard limit > 0 else { return nil }
@@ -109,6 +119,8 @@ import Photos
     @ObservationIgnored weak var localMatches: LocalMediaMatchController?
     @ObservationIgnored private let albumLoader: @MainActor () async throws -> AlbumCatalog
     @ObservationIgnored private let libraryScanner: LibraryScanner
+    @ObservationIgnored private let usesProductionLibraryScanner: Bool
+    @ObservationIgnored private let progressiveLibraryScanner: ProgressiveLibraryScanner
     @ObservationIgnored private let candidateEvidence: PhotoBackupContinuityChecker.DisplayAliasProvider?
     @ObservationIgnored private let diagnosticsURL: URL?
     @ObservationIgnored private var lastDiagnosticWrite = Date.distantPast
@@ -120,6 +132,10 @@ import Photos
     @ObservationIgnored private let albumScanner: @MainActor (Set<String>) async throws -> [PhotoBackupAlbumSnapshot]
     @ObservationIgnored private var configurationScope: MediaAccountScope?
     @ObservationIgnored private var applyingConfiguration = false
+    @ObservationIgnored private var nativeCloudDraftPending = false
+    @ObservationIgnored private var startReason = "none"
+    @ObservationIgnored private var startGates: [String: Bool] = [:]
+    @ObservationIgnored private var explicitForeground: Bool?
     @ObservationIgnored private var automaticTask: Task<Void, Never>?
     @ObservationIgnored private weak var automaticManager: LibraryManagementController?
     @ObservationIgnored private var automaticManagerGeneration: UUID?
@@ -154,11 +170,16 @@ import Photos
          observeAutomaticPhotos: Bool = true,
          preflight: (any PhotoBackupPreflighting)? = nil,
          scanSource: PhotoBackupScanSource = .selectedAlbums, libraryScanner: LibraryScanner? = nil,
+         progressiveLibraryScanner: ProgressiveLibraryScanner? = nil,
          candidateEvidence: PhotoBackupContinuityChecker.DisplayAliasProvider? = nil, diagnosticsURL: URL? = nil)
     {
         self.store = store
         self.scanSource = scanSource
         self.libraryScanner = libraryScanner ?? { validate in try await Self.libraryAssets(validateContext: validate) }
+        usesProductionLibraryScanner = libraryScanner == nil
+        self.progressiveLibraryScanner = progressiveLibraryScanner ?? { validate, progress in
+            try await Self.libraryAssets(validateContext: validate, progress: progress)
+        }
         self.candidateEvidence = candidateEvidence
         self.diagnosticsURL = diagnosticsURL
         self.exporter = exporter
@@ -378,14 +399,18 @@ import Photos
         statusMessage = "Scanning the authorized Photos library. No originals or uploads."
         writeDiagnostics(phase: "scanning", force: true)
         task = Task {
+            let screenLease = PhotoLibraryIdleTimerLease(timer: ApplicationPhotoReconciliationIdleTimer.shared)
+            screenLease.acquire()
+            defer { screenLease.release() }
             defer {
+                preparingNativeSources = false
                 running = false; task = nil; writeDiagnostics(phase: "scanFinished", force: true)
                 if nativeForegroundBackupEnabled, automaticTask == nil, !Task.isCancelled {
                     requestAutomaticWork()
                 }
             }
             do {
-                let assets = try await libraryScanner(validateContext)
+                let assets = try await readNativeLibrary(validateContext)
                 let scan = try await Self.planLibraryScan(assets)
                 try validateContext()
                 let deferred = try await deferredNativeSources(scan, manager: manager, owner: owner, scope: scope, validateContext: validateContext)
@@ -463,7 +488,9 @@ import Photos
     }
 
     /// Global PHAsset fetch, not a smart album. Hidden and every burst member follow native authorized inventory.
-    @concurrent static func libraryAssets(validateContext: @escaping @MainActor @Sendable () throws -> Void) async throws -> [PhotoBackupScannedAsset] {
+    @concurrent static func libraryAssets(validateContext: @escaping @MainActor @Sendable () throws -> Void,
+                                          progress: NativeScanProgress? = nil) async throws -> [PhotoBackupScannedAsset]
+    {
         try Task.checkCancellation(); try await validateContext()
         let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard authorization == .authorized || authorization == .limited else { throw AlbumReadError.permission }
@@ -471,12 +498,16 @@ import Photos
         options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
         options.includeHiddenAssets = true; options.includeAllBurstAssets = true
         let assets = PHAsset.fetchAssets(with: options)
+        try await progress?(0, assets.count)
         var values: [PhotoBackupScannedAsset] = []
         values.reserveCapacity(assets.count)
         for index in 0 ..< assets.count {
             if index.isMultiple(of: 64) {
                 try Task.checkCancellation(); try await validateContext()
                 guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == authorization else { throw AlbumReadError.permission }
+                if index > 0 {
+                    try await progress?(index, assets.count)
+                }
                 await Task.yield()
             }
             autoreleasepool {
@@ -488,7 +519,31 @@ import Photos
         }
         try Task.checkCancellation(); try await validateContext()
         guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == authorization else { throw AlbumReadError.permission }
+        if !assets.isEmpty {
+            try await progress?(assets.count, assets.count)
+        }
         return values
+    }
+
+    /// Keep legacy one-argument scanner fixtures intact. The production path
+    /// reports the known PhotoKit fetch count before any resource descriptions.
+    private func readNativeLibrary(_ validate: @escaping @MainActor @Sendable () throws -> Void) async throws -> [PhotoBackupScannedAsset] {
+        preparingNativeSources = true; nativeScanDone = 0; nativeScanTotal = 0
+        preflighting = false; phaseDone = 0; phaseTotal = 0
+        writeDiagnostics(phase: "scanningNativeSources", force: true)
+        let publish: NativeScanProgress = { [self] done, total in
+            try Task.checkCancellation(); try validate()
+            guard done >= nativeScanDone, total >= 0, done <= total,
+                  nativeScanTotal == 0 || nativeScanTotal == total else { throw AlbumReadError.invalidCatalog }
+            nativeScanDone = done; nativeScanTotal = total
+            writeDiagnostics(phase: "scanningNativeSources", force: done == 0 || done == total)
+        }
+        if usesProductionLibraryScanner {
+            return try await progressiveLibraryScanner(validate, publish)
+        }
+        let assets = try await libraryScanner(validate)
+        try await publish(assets.count, assets.count)
+        return assets
     }
 
     @concurrent static func planLibraryScan(_ assets: [PhotoBackupScannedAsset]) async throws -> PhotoBackupLibraryScan {
@@ -559,16 +614,46 @@ import Photos
     /// The main native backup confirmation enables ongoing one-way foreground backup, then
     /// explicitly verifies the current candidate batch. Later Photos events use only safe new work.
     @discardableResult
-    func startNativeForegroundBackup(using manager: LibraryManagementController) async -> Task<Void, Never>? {
-        let owner = manager.generation, scope = manager.backupScope
-        guard automaticActive, automaticManager === manager, automaticManagerGeneration == owner, automaticScope == scope, await updateNativeBackupConsent(true, using: manager, schedule: false) else { return nil }
+    func startNativeForegroundBackup(using manager: LibraryManagementController, foregroundIsActive: Bool? = nil) async -> Task<Void, Never>? {
+        explicitForeground = foregroundIsActive
+        recordStart("requested", using: manager)
+        guard foregroundIsActive != false else { rejectStart("inactive", using: manager); return nil }
+        guard usesNativeLibrarySource else { rejectStart("nativeSourceRequired", using: manager); return nil }
+        guard let scope = manager.backupScope else { rejectStart("connectionRequired", using: manager); return nil }
+        guard configurationScope == scope else { rejectStart("configurationScope", using: manager); return nil }
+        if running {
+            statusMessage = "Backup is already running. Saved progress is retained."
+            recordStart("alreadyRunning", using: manager)
+            return task
+        }
+        guard !configuringAutomatic else { rejectStart("configuring", using: manager); return nil }
+        guard !manager.busy else { rejectStart("busy", using: manager); return nil }
+        if foregroundIsActive == true {
+            // The visible manual action supplies current scene activity. Reconcile
+            // a stale lifecycle owner before saving consent, without inventing it
+            // for legacy callers that omit this explicit foreground observation.
+            automaticConditionsChanged(using: manager, scope: scope, active: true)
+        }
+        let owner = manager.generation
+        guard automaticActive else { rejectStart("inactive", using: manager); return nil }
+        guard automaticManager === manager else { rejectStart("lifecycleManager", using: manager); return nil }
+        guard automaticManagerGeneration == owner else { rejectStart("lifecycleGeneration", using: manager); return nil }
+        guard automaticScope == scope else { rejectStart("lifecycleScope", using: manager); return nil }
+        guard await updateNativeBackupConsent(true, using: manager, schedule: false) else { return nil }
         // The confirmation's settings save may suspend across a real scene/account transition.
         // Retain saved consent, but leave original work for a later active lifecycle in that case.
         guard automaticActive, automaticManager === manager, automaticManagerGeneration == owner,
-              manager.generation == owner, manager.backupScope == scope, automaticScope == scope else { return nil }
+              manager.generation == owner, manager.backupScope == scope, automaticScope == scope
+        else {
+            rejectStart(automaticActive ? "postConsentContext" : "inactive", using: manager)
+            return nil
+        }
         let operation = runSavedQueue(using: manager, mode: .verification(nil))
         if operation == nil {
             requestAutomaticWork()
+        }
+        if operation != nil {
+            recordStart("started", using: manager)
         }
         return operation
     }
@@ -579,13 +664,29 @@ import Photos
 
     private func updateNativeBackupConsent(_ enabled: Bool, using manager: LibraryManagementController, schedule: Bool) async -> Bool {
         let consentScope = enabled ? manager.backupScope : manager.savedAccountScope
-        guard usesNativeLibrarySource, !configuringAutomatic, let scope = consentScope, configurationScope == scope,
-              !enabled || (!running && !manager.busy && !requiresSelectionScan) else { return false }
+        guard usesNativeLibrarySource else { rejectStart("nativeSourceRequired", using: manager); return false }
+        guard !configuringAutomatic else { rejectStart("configuring", using: manager); return false }
+        guard let scope = consentScope else { rejectStart("connectionRequired", using: manager); return false }
+        guard configurationScope == scope else { rejectStart("configurationScope", using: manager); return false }
+        if enabled {
+            guard !running else { rejectStart("alreadyRunning", using: manager); return false }
+            guard !manager.busy else { rejectStart("busy", using: manager); return false }
+            guard !requiresSelectionScan || nativeCloudDraftPending else { rejectStart("scanRequired", using: manager); return false }
+        }
+        let authorization = authorizationStatus(), cloud = allowCloud
+        let savesCloudDraft = enabled && nativeCloudDraftPending
+        if enabled, authorization != .authorized && authorization != .limited {
+            rejectStart("photosPermission", using: manager); return false
+        }
         let owner = manager.generation, previous = automaticTask, manual = task
         let validateConsent: @MainActor @Sendable () throws -> Void = {
             try Task.checkCancellation()
             guard manager.generation == owner,
                   (enabled ? manager.backupScope : manager.savedAccountScope) == scope else { throw LibraryWriteError.changedAccount }
+            if enabled {
+                guard self.configurationScope == scope, self.authorizationStatus() == authorization else { throw LibraryWriteError.changedAccount }
+                guard self.allowCloud == cloud else { throw PhotoBackupStateError.invalidTransition }
+            }
         }
         configuringAutomatic = true
         automaticEpoch = UUID(); automaticRequested = false; automaticNetworkRecoveryRequested = false
@@ -607,13 +708,21 @@ import Photos
                 try validateConsent()
                 var journal = try await store.loadPhotoBackups(scope: scope)
                 try validateConsent()
+                if savesCloudDraft {
+                    try journal.setNativeLibraryCloudAccess(cloud)
+                }
                 try journal.setNativeForegroundBackupEnabled(enabled)
-                try await store.updatePhotoBackupAutomationSettings(scope: scope, nativeForeground: enabled)
+                try await store.updatePhotoBackupAutomationSettings(scope: scope, nativeForeground: enabled,
+                                                                    nativeAllowCloud: savesCloudDraft ? cloud : nil)
                 try validateConsent()
                 return journal
             }
             try validateConsent()
             apply(saved, scope: scope, restoreConfiguration: false)
+            if savesCloudDraft {
+                nativeCloudDraftPending = false
+                requiresSelectionScan = false
+            }
             if enabled {
                 automaticSuppressedScopes.remove(scope.cacheNamespace)
                 statusMessage = "Native library backup is enabled. New Photos items will be checked and backed up while the app is in the foreground."
@@ -621,17 +730,51 @@ import Photos
                 statusMessage = "Native library backup is paused. Saved progress is retained and new Photos items will wait until you enable backup again."
             }
             writeDiagnostics(phase: enabled ? "nativeBackupEnabled" : "nativeBackupPaused", force: true)
+            recordStart(enabled ? "consentSaved" : "consentPaused", using: manager)
             configuringAutomatic = false
             if enabled, schedule {
                 requestAutomaticWork()
             }
             return true
         } catch {
-            guard manager.generation == owner else { return false }
+            guard manager.generation == owner else { rejectStart("consentContextChanged", using: manager); return false }
             nativeForegroundBackupEnabled = false
+            automaticSuppressedScopes.insert(scope.cacheNamespace)
             statusMessage = "The library backup setting could not be saved. No new automatic backup will start. Reload and confirm the setting again."
+            recordStart("consentSaveFailed", using: manager)
             return false
         }
+    }
+
+    /// Reasons and gates are deliberately anonymous; a refused manual action must
+    /// replace the previous scan message instead of silently leaving it onscreen.
+    private func rejectStart(_ reason: String, using manager: LibraryManagementController) {
+        switch reason {
+        case "inactive": statusMessage = "Keep Remmich in the foreground to start backup. Saved progress is retained."
+        case "busy", "configuring": statusMessage = "Another operation is finishing. Start backup again when it finishes. Saved progress is retained."
+        case "alreadyRunning": statusMessage = "Backup is already running. Saved progress is retained."
+        case "connectionRequired": statusMessage = "Connect to Immich before starting backup. Saved progress is retained."
+        case "photosPermission": statusMessage = "Photos permission is required to start a native-library backup."
+        case "nativeSourceRequired", "scanRequired": statusMessage = "Prepare the full Photos library queue before starting backup. Saved progress is retained."
+        default: statusMessage = "The backup account or settings changed. Reload the queue and start again. Saved progress is retained."
+        }
+        recordStart(reason, using: manager, rejected: true)
+    }
+
+    private func recordStart(_ reason: String, using manager: LibraryManagementController, rejected: Bool = false) {
+        startReason = reason
+        let current = manager.backupScope
+        startGates = ["active": automaticActive, "hasExplicitForeground": explicitForeground != nil,
+                      "explicitForegroundActive": explicitForeground == true, "hasAutomaticManager": automaticManager != nil,
+                      "managerMatches": automaticManager === manager, "generationMatches": automaticManagerGeneration == manager.generation,
+                      "scopeMatches": current != nil && automaticScope == current,
+                      "configurationScopeMatches": current != nil && configurationScope == current,
+                      "hasOnlineScope": current != nil, "hasClient": manager.client != nil,
+                      "scanRequired": requiresSelectionScan, "cloudDraft": nativeCloudDraftPending,
+                      "running": running, "configuring": configuringAutomatic, "busy": manager.busy,
+                      "suppressed": current.map { automaticSuppressedScopes.contains($0.cacheNamespace) } ?? false,
+                      "photosAuthorized": authorizationStatus() == .authorized || authorizationStatus() == .limited]
+        writeDiagnostics(phase: rejected ? "backupStartRejected" : "backupStartRequest", force: true)
     }
 
     /// 仅供现有系统processing授权调用；后台同意/已存规则/已有权限和原唯一Coordinator均须满足。
@@ -696,17 +839,23 @@ import Photos
     /// mode只决定已有日志的计划，不替换Worker或上传契约；manager仍绑定真实当前账号与端点。
     /// 返回实际Task，门禁拒绝返回nil；新恢复模式使用保存规则并只检查已有Photos授权。
     private func runSavedQueue(using manager: LibraryManagementController, mode: ResumeMode) -> Task<Void, Never>? {
-        guard !running, !configuringAutomatic, !requiresSelectionScan, !manager.busy, let scope = manager.backupScope,
-              configurationScope == scope, let client = manager.client else { return nil }
+        guard !running else { rejectStart("alreadyRunning", using: manager); return nil }
+        guard !configuringAutomatic else { rejectStart("configuring", using: manager); return nil }
+        guard !requiresSelectionScan else { rejectStart("scanRequired", using: manager); return nil }
+        guard !manager.busy else { rejectStart("busy", using: manager); return nil }
+        guard let scope = manager.backupScope, let client = manager.client else { rejectStart("connectionRequired", using: manager); return nil }
+        guard configurationScope == scope else { rejectStart("configurationScope", using: manager); return nil }
         let authorization = authorizationStatus()
         if usesNativeLibrarySource, !(authorization == .authorized || authorization == .limited) {
-            statusMessage = "Photos permission is required to start a native-library backup."; return nil
+            rejectStart("photosPermission", using: manager); return nil
         }
         if mode.onlyUnattempted {
-            guard usesNativeLibrarySource || !selected.isEmpty else { statusMessage = "请先明确选择相簿并扫描保存，再继续未尝试项目。"; return nil }
-            guard mode.isBackground || mode.isNativeAutomatic || !unattemptedSummary.eligibleJobIDs.isEmpty else { statusMessage = "没有可直接继续的未尝试项目；失败、未知或取消项需单独检查。"; return nil }
-            guard !mode.isBackground || (backgroundAutomaticEnabled && !backgroundSuppressedScopes.contains(scope.cacheNamespace)) else { return nil }
-            guard authorization == .authorized || authorization == .limited else { statusMessage = "请先确认照片授权，再继续未尝试项目；未启动上传。"; return nil }
+            guard usesNativeLibrarySource || !selected.isEmpty else { rejectStart("scanRequired", using: manager); return nil }
+            guard mode.isBackground || mode.isNativeAutomatic || !unattemptedSummary.eligibleJobIDs.isEmpty else {
+                statusMessage = "没有可直接继续的未尝试项目；失败、未知或取消项需单独检查。"; recordStart("noUnattemptedWork", using: manager, rejected: true); return nil
+            }
+            guard !mode.isBackground || (backgroundAutomaticEnabled && !backgroundSuppressedScopes.contains(scope.cacheNamespace)) else { rejectStart("backgroundConsent", using: manager); return nil }
+            guard authorization == .authorized || authorization == .limited else { rejectStart("photosPermission", using: manager); return nil }
         }
         let owner = manager.generation
         running = true
@@ -715,7 +864,11 @@ import Photos
         continuityMessage = "正在读取并核对已保存的任务。"
         writeDiagnostics(phase: "preparingBackup", force: true)
         task = Task {
+            let screenLease = PhotoLibraryIdleTimerLease(timer: ApplicationPhotoReconciliationIdleTimer.shared)
+            screenLease.acquire()
+            defer { screenLease.release() }
             defer {
+                preparingNativeSources = false
                 running = false; task = nil
                 writeDiagnostics(phase: "backupStopped", force: true)
                 if mode.isBackground {
@@ -745,7 +898,7 @@ import Photos
                             try Task.checkCancellation(); try Self.validate(manager, owner: owner, scope: scope)
                             guard self.authorizationStatus() == authorization, !self.requiresSelectionScan else { throw AlbumReadError.permission }
                         }
-                        let assets = try await self.libraryScanner(validateNative)
+                        let assets = try await self.readNativeLibrary(validateNative)
                         let scan = try await Self.planLibraryScan(assets)
                         try validateNative()
                         let deferred = try await self.deferredNativeSources(scan, manager: manager, owner: owner, scope: scope, validateContext: validateNative)
@@ -792,6 +945,7 @@ import Photos
                     try Self.validate(manager, owner: owner, scope: scope)
                     self.queue.restore(journal.jobs, scope: scope)
                     self.total = journal.jobs.count { $0.stage == .queued }
+                    self.preparingNativeSources = false
                     let cloud = journal.allowCloud
                     self.writeDiagnostics(phase: "preflighting", force: true)
                     // management占用整个执行周期，防止多个窗口同时通过同一写通道执行队列。
@@ -899,6 +1053,9 @@ import Photos
             requiresOrganizationSave = true; return
         }
         requiresSelectionScan = true
+        if usesNativeLibrarySource {
+            nativeCloudDraftPending = true
+        }
         automaticRequested = false
         automaticNetworkRecoveryRequested = false
         automaticTask?.cancel()
@@ -916,6 +1073,7 @@ import Photos
             excluded = Set(journal.excludedAlbumIDs ?? [])
             allowCloud = journal.allowCloud
             requiresSelectionScan = usesNativeLibrarySource && journal.scanSource != .nativeLibrary
+            nativeCloudDraftPending = false
             requiresOrganizationSave = false
             applyingConfiguration = false
         }
@@ -1015,7 +1173,11 @@ import Photos
                                          "total": total, "processed": processed, "completed": completed,
                                          "duplicates": duplicates, "skipped": skipped, "review": review, "failed": failed,
                                          "preflighting": preflighting, "phaseDone": phaseDone, "phaseTotal": phaseTotal]
-            if let data = try? JSONSerialization.data(withJSONObject: values, options: [.sortedKeys]) {
+            var diagnosticValues = values
+            diagnosticValues["preparingNativeSources"] = preparingNativeSources
+            diagnosticValues["scanDone"] = nativeScanDone; diagnosticValues["scanTotal"] = nativeScanTotal
+            diagnosticValues["startReason"] = startReason; diagnosticValues["startGates"] = startGates
+            if let data = try? JSONSerialization.data(withJSONObject: diagnosticValues, options: [.sortedKeys]) {
                 try? data.write(to: diagnosticsURL, options: .atomic)
             }
         #endif

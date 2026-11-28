@@ -1,7 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 当前账号的持久前台备份入口；扫描与上传分开确认，离开前台只暂停，不删除手机或服务器资源。
+/// 当前账号的持久前台备份入口；原生备份由明确开始动作触发，不删除手机或服务器资源。
 struct PhotoBackupView: View {
     let controller: LibraryManagementController
     let localMatches: LocalMediaMatchController?
@@ -53,11 +53,7 @@ struct PhotoBackupView: View {
                         .accessibilityIdentifier("backup-native-foreground-status")
                     }
                     if backup.running {
-                        if let fraction = backup.progressFraction {
-                            ProgressView(value: fraction, total: 1)
-                        } else {
-                            ProgressView()
-                        }
+                        PhotoBackupQueueProgress(backup: backup)
                     } else {
                         // 冷摘要只表示上次保存的累计结果；运行中的实时数值由上方进度文案发布。
                         LabeledContent("Matched on Server") { Text(backup.unattemptedSummary.matched, format: .number) }
@@ -83,14 +79,16 @@ struct PhotoBackupView: View {
                         if loadingQueue {
                             ProgressView("Loading Backup Queue")
                         }
-                        Button("Scan Library") { backup.scan(using: controller) }
-                            .accessibilityIdentifier("backup-scan-library")
-                            .disabled(loadingQueue || backup.configuringAutomatic || controller.client == nil || controller.busy)
-                        Button(originalBackupActionTitle) {
-                            resumesUnattempted = false; retryID = nil; confirmationOwner = controller.generation; confirmsResume = true
+                        Button(originalBackupActionTitle, action: startOriginalBackup)
+                            .accessibilityIdentifier("backup-start-originals")
+                            .disabled(primaryBackupActionDisabled)
+                        Menu {
+                            Button("Scan Library") { backup.scan(using: controller) }
+                                .accessibilityIdentifier("backup-scan-library")
+                        } label: {
+                            Label("More Options", systemImage: "ellipsis.circle")
                         }
-                        .accessibilityIdentifier("backup-start-originals")
-                        .disabled(loadingQueue || backup.configuringAutomatic || backup.requiresSelectionScan || (!backup.usesNativeLibrarySource && !backup.jobs.contains { [.queued, .paused, .failed].contains($0.stage) }) || controller.client == nil || controller.busy)
+                        .disabled(loadingQueue || preparingQueue || backup.configuringAutomatic || controller.client == nil || controller.busy)
                         DisclosureGroup("Recovery Options") {
                             Button("Continue Unattempted Items") {
                                 resumesUnattempted = true; retryID = nil; confirmationOwner = controller.generation; confirmsResume = true
@@ -138,25 +136,21 @@ struct PhotoBackupView: View {
                                     }
                                     .accessibilityIdentifier("backup-queue-pause")
                                 } else {
-                                    Button("Prepare Backup Queue") {
-                                        Task { await prepareVisibleQueue() }
-                                    }
-                                    .disabled(preparingQueue || backup.configuringAutomatic || controller.client == nil || controller.busy)
-                                    .accessibilityIdentifier("backup-queue-prepare")
+                                    Button(originalBackupActionTitle, action: startOriginalBackup)
+                                        .disabled(primaryBackupActionDisabled)
+                                        .accessibilityIdentifier("backup-queue-start")
                                     Spacer()
-                                    Button(originalBackupActionTitle) {
-                                        resumesUnattempted = false; retryID = nil; confirmationOwner = controller.generation; confirmsResume = true
+                                    Menu {
+                                        Button("Prepare Backup Queue") {
+                                            Task { await prepareVisibleQueue() }
+                                        }
+                                        .accessibilityIdentifier("backup-queue-prepare")
+                                    } label: {
+                                        Label("More Options", systemImage: "ellipsis.circle")
                                     }
-                                    .disabled(preparingQueue || backup.configuringAutomatic || backup.requiresSelectionScan || backup.queue.pending == 0 || controller.client == nil || controller.busy)
-                                    .accessibilityIdentifier("backup-queue-start")
+                                    .disabled(loadingQueue || preparingQueue || backup.configuringAutomatic || controller.client == nil || controller.busy)
+                                    .accessibilityIdentifier("backup-queue-options")
                                 }
-                            }
-                        }
-                        .task {
-                            // Entering an empty queue prepares metadata and candidates only.
-                            // Original work remains behind the existing manual confirmation.
-                            if backup.queue.total == 0, !backup.running {
-                                await prepareVisibleQueue()
                             }
                         }
                     } label: {
@@ -165,7 +159,7 @@ struct PhotoBackupView: View {
                     .accessibilityIdentifier("backup-queue-entry")
                     .disabled(loadingQueue || backup.configuringAutomatic)
                 } footer: {
-                    Text("View Photos thumbnails and each upload stage. Preparing the queue pauses automatic backup; originals are read only after you start backup.")
+                    Text("View Photos thumbnails and each upload stage. Opening the queue does not rescan the library or start originals. Start backup checks current Photos sources and server duplicates with your iCloud option.")
                 }
             }
         }
@@ -185,7 +179,7 @@ struct PhotoBackupView: View {
                 if resumesUnattempted {
                     backup.resumeUnattempted(using: controller)
                 } else if backup.usesNativeLibrarySource, retryID == nil {
-                    Task { await backup.startNativeForegroundBackup(using: controller) }
+                    Task { await backup.startNativeForegroundBackup(using: controller, foregroundIsActive: scenePhase == .active) }
                 } else {
                     backup.resume(using: controller, jobID: retryID)
                 }
@@ -235,6 +229,23 @@ struct PhotoBackupView: View {
             }
         }
         .interactiveDismissDisabled(backup.running && !backup.automaticRunning)
+    }
+
+    /// Native backup's explicit click is its consent. Recovery of one item or unknown legacy
+    /// history keeps the existing separate confirmation flow.
+    @MainActor private func startOriginalBackup() {
+        resumesUnattempted = false; retryID = nil
+        if backup.usesNativeLibrarySource {
+            confirmsResume = false
+            Task { await backup.startNativeForegroundBackup(using: controller, foregroundIsActive: scenePhase == .active) }
+        } else {
+            confirmationOwner = controller.generation; confirmsResume = true
+        }
+    }
+
+    private var primaryBackupActionDisabled: Bool {
+        loadingQueue || preparingQueue || backup.running || backup.configuringAutomatic || controller.client == nil || controller.busy
+            || (!backup.usesNativeLibrarySource && (backup.requiresSelectionScan || !backup.jobs.contains { [.queued, .paused, .failed].contains($0.stage) }))
     }
 
     @MainActor private func prepareVisibleQueue() async {
@@ -387,7 +398,7 @@ struct PhotoBackupView: View {
         if backup.running {
             return L10n.string("Syncing")
         }
-        if backup.requiresSelectionScan {
+        if backup.requiresSelectionScan, !backup.usesNativeLibrarySource {
             return L10n.string("Scan Library First")
         }
         if backup.unattemptedSummary.failed > 0 {
@@ -413,7 +424,7 @@ struct PhotoBackupView: View {
                     Text(verbatim: "iCloud")
                 } footer: {
                     if backup.usesNativeLibrarySource {
-                        Text("The saved iCloud option also applies to new items backed up in the foreground. Changing it requires another library scan; matching does not download originals.")
+                        Text("The iCloud option also applies to new items backed up in the foreground. Start backup saves this option and checks the latest Photos sources automatically.")
                     } else {
                         Text("This option applies only when you manually start original backup. Changing it requires another library scan; matching does not download originals.")
                     }

@@ -140,9 +140,10 @@ actor SQLiteLibraryIndexStore: LibraryIndexStoring, AlbumCatalogStoring, Partner
         }
     }
 
-    /// 自动化开关只更新当前账号的已验证日志头；不读取、删除或重写整份任务队列。
+    /// 自动化及原生iCloud选项只更新当前账号的已验证日志头；不读取、删除或重写整份任务队列。
     func updatePhotoBackupAutomationSettings(scope: MediaAccountScope, foreground: Bool? = nil,
-                                             background: Bool? = nil, networkRecovery: Bool? = nil, nativeForeground: Bool? = nil) throws
+                                             background: Bool? = nil, networkRecovery: Bool? = nil, nativeForeground: Bool? = nil,
+                                             nativeAllowCloud: Bool? = nil) throws
     {
         try Task.checkCancellation()
         let db = try photoBackupDatabase(scope: scope)
@@ -159,6 +160,11 @@ actor SQLiteLibraryIndexStore: LibraryIndexStoring, AlbumCatalogStoring, Partner
             if let nativeForeground {
                 var native = PhotoBackupJournal(header: header, jobs: [])
                 try native.setNativeForegroundBackupEnabled(nativeForeground)
+                header = native.header
+            }
+            if let nativeAllowCloud {
+                var native = PhotoBackupJournal(header: header, jobs: [])
+                try native.setNativeLibraryCloudAccess(nativeAllowCloud)
                 header = native.header
             }
             try header.validate(namespace: scope.cacheNamespace)

@@ -1771,3 +1771,18 @@
 "Checking or Uploading Original" = "查重并上传原图";
 "Originals are downloaded from Photos or iCloud only after backup starts. Checksums are checked on Immich before upload; duplicates keep the existing server item." = "开始备份后才从 Photos 或 iCloud 准备原片；上传前按 checksum 查重，重复项复用服务器已有文件。";
 "iCloud Original Downloads" = "iCloud 原片下载";
+
+/* Direct native backup controls and honest preparation progress */
+"More Options" = "更多操作";
+"Scanning Photos Library" = "正在检查本机资料库";
+"Checking Server Matches" = "正在核查服务器匹配";
+"Preparing Backup" = "正在准备备份";
+"Start backup to check the current Photos library and prepare tasks. Opening this page does not read or upload originals." = "点开始备份后检查当前照片资料库并准备任务。打开此页面不会读取或上传原片。";
+"View Photos thumbnails and each upload stage. Opening the queue does not rescan the library or start originals. Start backup checks current Photos sources and server duplicates with your iCloud option." = "查看缩略图和逐项备份状态。打开队列不会重新扫描或读取原片；开始备份时会按当前 iCloud 选项核查照片和服务器重复项。";
+"The iCloud option also applies to new items backed up in the foreground. Start backup saves this option and checks the latest Photos sources automatically." = "此选项也适用于前台新增照片。点开始备份即可保存选项并检查最新照片来源。";
+"Keep Remmich in the foreground to start backup. Saved progress is retained." = "请保持 Remmich 在前台再开始备份，已有进度会保留。";
+"Another operation is finishing. Start backup again when it finishes. Saved progress is retained." = "另一项操作正在结束，请稍后开始备份，已有进度会保留。";
+"Backup is already running. Saved progress is retained." = "备份已在运行，已有进度会保留。";
+"Connect to Immich before starting backup. Saved progress is retained." = "连接 Immich 后即可开始备份，已有进度会保留。";
+"Prepare the full Photos library queue before starting backup. Saved progress is retained." = "请先准备完整照片资料库队列再开始，已有进度会保留。";
+"The backup account or settings changed. Reload the queue and start again. Saved progress is retained." = "备份账号或设置已变化，请重新打开队列后开始，已有进度会保留。";

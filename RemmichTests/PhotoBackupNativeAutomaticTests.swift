@@ -8,6 +8,136 @@ import Testing
 /// Real Controller/Coordinator/SQLite/Worker/client; synthetic Photos, files and private HTTP only.
 @Suite("Native foreground original backup")
 @MainActor struct PhotoBackupNativeAutomaticTests {
+    @Test(.timeLimit(.minutes(1)))
+    func explicitVisibleStartReconcilesAnInactiveLifecycleWithoutAnotherConfirmation() async throws {
+        try await withNativeAutomatic { f in
+            f.port.assets.append(nativeAutomaticAsset("explicit-visible-start", at: 2))
+            // Fixture is deliberately attached to an inactive lifecycle, like a returning sheet.
+            let requested = await f.controller.startNativeForegroundBackup(using: f.manager, foregroundIsActive: true)
+            let task = try #require(requested)
+            await f.track(task)?.value
+            let cold = try await f.journal()
+            #expect(cold.nativeForegroundBackupEnabled == true)
+            #expect(cold.jobs.first { $0.source.localID == "explicit-visible-start" }?.stage == .completed)
+            #expect(f.port.scans == 1 && f.exporter.observations.count == 1)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func anExplicitlyInactiveStartCannotBorrowAnOlderActiveLifecycle() async throws {
+        try await withNativeAutomatic { f in
+            let diagnostics = f.root.appending(path: "manual-rejection.json")
+            let cold = f.makeController(diagnosticsURL: diagnostics)
+            await cold.load(using: f.manager)
+            await f.track(cold.automaticConditionsChanged(using: f.manager, scope: f.scope, active: true))?.value
+            let before = cold.status
+            #expect(await cold.startNativeForegroundBackup(using: f.manager, foregroundIsActive: false) == nil)
+            let saved = try await f.journal()
+            #expect(saved.nativeForegroundBackupEnabled != true && cold.status != before)
+            #expect(f.port.scans == 0 && f.exporter.observations.isEmpty && f.server.counts == [0, 0, 0, 0])
+            let values = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: diagnostics)) as? [String: Any])
+            #expect(values["phase"] as? String == "backupStartRejected" && values["startReason"] as? String == "inactive")
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func manualStartSavesOnlyTheCloudDraftThenScansOnce(_ oldCloud: Bool) async throws {
+        try await withNativeAutomatic(cloud: oldCloud) { f in
+            let beforeJournal = try await f.journal()
+            let original = try #require(beforeJournal.jobs.first)
+            let before = try nativeAutomaticPayload(original)
+            f.port.assets.append(nativeAutomaticAsset("cloud-draft-direct-start", at: 2))
+            f.controller.allowCloud = !oldCloud
+            try #require(f.controller.requiresSelectionScan)
+            let requested = await f.controller.startNativeForegroundBackup(using: f.manager, foregroundIsActive: true)
+            let task = try #require(requested)
+            await f.track(task)?.value
+            let saved = try await f.journal()
+            #expect(saved.allowCloud == !oldCloud && saved.nativeForegroundBackupEnabled == true)
+            #expect(!f.controller.requiresSelectionScan && !f.controller.preparingNativeSources)
+            #expect(f.port.scans == 1 && f.exporter.observations.map(\.allowCloud) == [!oldCloud])
+            let retained = try #require(saved.jobs.first { $0.id == original.id })
+            #expect(try nativeAutomaticPayload(retained) == before)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func cloudHeaderUpdatesPreserveEveryJobAndConsent(_ cloud: Bool) async throws {
+        try await withNativeAutomatic(cloud: cloud) { f in
+            var journal = try await f.journal()
+            let failed = nativeAutomaticAsset("keep-failed", at: 2).source
+            let paused = nativeAutomaticAsset("keep-paused", at: 3).source
+            try journal.enqueue([failed, paused])
+            let failedID = try #require(journal.jobs.first { $0.source == failed }?.id)
+            let pausedID = try #require(journal.jobs.first { $0.source == paused }?.id)
+            try journal.update(failedID) { $0.fail(.network) }
+            try journal.update(pausedID) { $0.pause() }
+            try await f.store.savePhotoBackups(journal, scope: f.scope)
+            let before = try journal.jobs.map(nativeAutomaticPayload)
+            try await f.store.updatePhotoBackupAutomationSettings(scope: f.scope, nativeAllowCloud: !cloud)
+            let saved = try await f.journal()
+            #expect(saved.allowCloud == !cloud && saved.nativeForegroundBackupEnabled == journal.nativeForegroundBackupEnabled)
+            #expect(try saved.jobs.map(nativeAutomaticPayload) == before)
+            #expect(saved.foregroundAutomaticEnabled == journal.foregroundAutomaticEnabled
+                && saved.backgroundAutomaticEnabled == journal.backgroundAutomaticEnabled)
+            var rejected = false
+            do { try await f.store.updatePhotoBackupAutomationSettings(scope: MediaAccountScope(session: f.otherAccount), nativeAllowCloud: true) }
+            catch { rejected = true }
+            let stillCurrent = try await f.journal()
+            #expect(rejected && stillCurrent.allowCloud == !cloud)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aLegacyHeaderCannotAcceptTheNativeCloudShortcut() async throws {
+        try await withNativeAutomatic(legacy: true) { f in
+            let before = try await f.journal()
+            var rejected = false
+            do { try await f.store.updatePhotoBackupAutomationSettings(scope: f.scope, nativeAllowCloud: true) }
+            catch { rejected = true }
+            let saved = try await f.journal()
+            #expect(rejected && saved.scanSource == .selectedAlbums && saved.allowCloud == before.allowCloud)
+            #expect(saved.foregroundAutomaticEnabled == before.foregroundAutomaticEnabled)
+            #expect(try saved.jobs.map(nativeAutomaticPayload) == before.jobs.map(nativeAutomaticPayload))
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func productionProgressPortPublishesCountsAndRejectsAnInvalidInventory(_ invalid: Bool) async throws {
+        try await withNativeAutomatic { f in
+            let before = try await f.journal()
+            let witness = NativeManualScanWitness()
+            let values = (0 ..< 128).map { nativeAutomaticAsset("progress-\($0)", at: Double($0 + 2)) }
+            let controller = PhotoBackupController(store: f.store, exporter: f.exporter,
+                                                   authorizationStatus: { f.port.authorization }, observeAutomaticPhotos: false,
+                                                   scanSource: .nativeLibrary, progressiveLibraryScanner: { validate, progress in
+                                                       for done in [0, 64, invalid ? 129 : 128] {
+                                                           try validate(); try await progress(done, 128)
+                                                           if let owner = witness.controller {
+                                                               witness.observedDone.append(owner.nativeScanDone)
+                                                               #expect(owner.preparingNativeSources && owner.nativeScanTotal == 128)
+                                                               #expect(owner.progressFraction == Double(done) / 128)
+                                                           }
+                                                       }
+                                                       return values
+                                                   })
+            witness.controller = controller
+            await controller.load(using: f.manager)
+            let requested = controller.scanLibrary(using: f.manager)
+            let task = try #require(requested)
+            await task.value
+            let after = try await f.journal()
+            #expect(witness.observedDone == (invalid ? [0, 64] : [0, 64, 128]))
+            #expect(!controller.running && !controller.preparingNativeSources)
+            #expect(f.exporter.observations.isEmpty && f.server.counts == [0, 0, 0, 0])
+            if invalid {
+                #expect(try after.jobs.map(nativeAutomaticPayload) == before.jobs.map(nativeAutomaticPayload))
+            } else {
+                #expect(after.jobs.count == before.jobs.count + values.count)
+            }
+        }
+    }
+
     @Test(.timeLimit(.minutes(1)), arguments: [false, true])
     func preparingQueuePersistsPauseAndDefersMatchedVersionsWithoutReadingOriginals(_ cloud: Bool) async throws {
         try await withNativeAutomatic(enabled: true, cloud: cloud) { f in
@@ -451,15 +581,15 @@ private nonisolated func nativeAutomaticDisplayEvidence(_ source: PhotoBackupSou
         await controller.automaticConditionsChanged(using: manager, scope: scope, active: false)?.value
     }
 
-    private static func controller(store: SQLiteLibraryIndexStore, port: NativeAutomaticPhotos, exporter: NativeAutomaticExporter) -> PhotoBackupController {
+    private static func controller(store: SQLiteLibraryIndexStore, port: NativeAutomaticPhotos, exporter: NativeAutomaticExporter, diagnosticsURL: URL? = nil) -> PhotoBackupController {
         .init(store: store, exporter: exporter, albumLoader: {
             port.albumReads += 1; Issue.record("Native backup must not request album permission or selection"); throw LibraryWriteError.unavailable
         }, authorizationStatus: { port.authorization }, observeAutomaticPhotos: false, preflight: NativeAutomaticPreflight(),
-        scanSource: .nativeLibrary, libraryScanner: { validate in try await port.scan(validate) }, candidateEvidence: { ids, _ in port.evidence(ids) })
+        scanSource: .nativeLibrary, libraryScanner: { validate in try await port.scan(validate) }, candidateEvidence: { ids, _ in port.evidence(ids) }, diagnosticsURL: diagnosticsURL)
     }
 
-    func makeController() -> PhotoBackupController {
-        let value = Self.controller(store: SQLiteLibraryIndexStore(databaseURL: database), port: port, exporter: exporter)
+    func makeController(diagnosticsURL: URL? = nil) -> PhotoBackupController {
+        let value = Self.controller(store: SQLiteLibraryIndexStore(databaseURL: database), port: port, exporter: exporter, diagnosticsURL: diagnosticsURL)
         controllers.append(value); return value
     }
 
@@ -712,4 +842,9 @@ private final nonisolated class NativeAutomaticProtocol: URLProtocol, @unchecked
     override func stopLoading() {
         stopped.withLock { $0 = true }
     }
+}
+
+@MainActor private final class NativeManualScanWitness {
+    weak var controller: PhotoBackupController?
+    var observedDone: [Int] = []
 }

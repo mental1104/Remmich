@@ -227,6 +227,9 @@ final class LivePhotoRoutingAcceptanceUITests: XCTestCase {
             let ready = XCTNSPredicateExpectation(predicate: predicate, object: target)
             _ = XCTWaiter.wait(for: [ready], timeout: 2)
         }
+        let cloudOption = app.switches.matching(identifier: "backup-queue-allow-icloud-originals").firstMatch
+        XCTAssertTrue(cloudOption.exists, "The Photos queue must expose its iCloud option directly without entering settings.")
+        // Observe only. The user controls original backup; never toggle or press Start here.
         record("live-backup-queue-inspected")
         guard prepared else {
             throw XCTSkip("Metadata-only queue preparation did not expose saved tasks and an enabled start control in the bounded wait; no original was started by this case.")

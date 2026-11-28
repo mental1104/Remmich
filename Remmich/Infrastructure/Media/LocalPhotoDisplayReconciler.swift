@@ -31,32 +31,15 @@ nonisolated enum LocalPhotoDisplayReconcilerState: String, Sendable {
     var isIdleTimerDisabled: Bool { get set }
 }
 
-@MainActor private final class ApplicationPhotoReconciliationIdleTimer: LocalPhotoReconciliationIdleTiming {
+@MainActor final class ApplicationPhotoReconciliationIdleTimer: LocalPhotoReconciliationIdleTiming {
+    static let shared = ApplicationPhotoReconciliationIdleTimer()
     var isIdleTimerDisabled: Bool {
         get { UIApplication.shared.isIdleTimerDisabled }
         set { UIApplication.shared.isIdleTimerDisabled = newValue }
     }
 }
 
-@MainActor private final class IdleTimerLease {
-    private let timer: any LocalPhotoReconciliationIdleTiming
-    private var original: Bool?
-    init(timer: any LocalPhotoReconciliationIdleTiming) {
-        self.timer = timer
-    }
-
-    func acquire() {
-        guard original == nil else { return }
-        original = timer.isIdleTimerDisabled
-        timer.isIdleTimerDisabled = true
-    }
-
-    func release() {
-        guard let original else { return }
-        self.original = nil
-        timer.isIdleTimerDisabled = original
-    }
-}
+private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
 
 /// One owner, one native Photos batch at a time. Cancellation keeps the owner until it actually retires.
 @MainActor @Observable final class LocalPhotoDisplayReconciler {
@@ -108,7 +91,7 @@ nonisolated enum LocalPhotoDisplayReconcilerState: String, Sendable {
          reverseCloudIDs: @escaping ReverseCloudIDs = { try await LocalPhotoCloudResolver.localIDs(for: $0) },
          store: any LocalPhotoDisplayReconciliationStoring = LocalPhotoDisplayReconciliationStore(),
          diagnosticsURL: URL? = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("remmich-photo-reconciliation-diagnostics.json"),
-         idleTimer: any LocalPhotoReconciliationIdleTiming = ApplicationPhotoReconciliationIdleTimer(),
+         idleTimer: any LocalPhotoReconciliationIdleTiming = ApplicationPhotoReconciliationIdleTimer.shared,
          retryDelay: @escaping RetryDelay = { attempt in try await Task.sleep(for: .seconds(min(30, 1 << min(max(attempt, 0), 5)))) })
     {
         self.inventory = inventory

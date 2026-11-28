@@ -364,6 +364,15 @@ nonisolated struct PhotoBackupJournal: Codable, Sendable {
         try validate(namespace: namespace)
     }
 
+    /// An explicit native-library iCloud choice changes only the saved header.
+    /// It never turns an album plan into a full-library plan or requeues history.
+    mutating func setNativeLibraryCloudAccess(_ allowed: Bool) throws {
+        try validate(namespace: namespace)
+        guard [4, 5].contains(version), scanSource == .nativeLibrary else { throw PhotoBackupStateError.invalidTransition }
+        allowCloud = allowed
+        try validate(namespace: namespace)
+    }
+
     /// enabled是用户对当前已保存选择的明确自动化同意；不修改相簿/iCloud草稿，也不恢复任何任务。
     mutating func setForegroundAutomaticEnabled(_ enabled: Bool) throws {
         try validate(namespace: namespace)
