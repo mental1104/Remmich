@@ -123,9 +123,15 @@ struct ViewerPhotoLoadingTests {
         let loader = try PhotoDataLoader(preview: #require(image(width: 24, height: 18).pngData()),
                                          original: #require(image(width: 64, height: 48).pngData()),
                                          failsPreview: failsPreview, gate: gate)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Remmich-viewer-loading-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let exportStore = SQLiteLibraryIndexStore(databaseURL: root.appendingPathComponent("index/catalog.sqlite"))
+        let transfers = LibraryTransferQueue(rootURL: root.appendingPathComponent("transfers"), nativeTasksProvider: { [] },
+                                             sessionIdentifier: "io.github.espeonblue.viewer-loading-\(UUID().uuidString)")
+        let exports = MediaExportController(store: exportStore, transfers: transfers)
         // This fixture covers the remote viewer with synthetic bytes; Photos routing has
         // its own strict, isolated suite and must not consult the device's real library here.
-        let media = MediaLibraryController(imageDataLoader: loader, localMediaMatches: LocalMediaMatchController(observeChanges: false))
+        let media = MediaLibraryController(imageDataLoader: loader, exports: exports, localMediaMatches: LocalMediaMatchController(observeChanges: false))
         let session = AccountSession(apiURL: URL(string: "https://viewer.invalid/api")!, accessToken: "test",
                                      userID: UUID().uuidString, userEmail: "test@example.com", name: "Test",
                                      isAdmin: false, serverVersion: AccountSession.fixture.serverVersion)
@@ -161,6 +167,8 @@ private struct PhotoFixture {
         window.rootViewController = nil
         media.clearAll()
         loader.releasePending()
+        // Export teardown can still retain its SQLite actor; leave the isolated temporary
+        // directory for test-host/system cleanup instead of unlinking an open database.
     }
 }
 
