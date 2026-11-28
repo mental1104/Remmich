@@ -10,7 +10,6 @@ import Testing
     @Test(arguments: [PhotoBackupSource.Kind.photo, .video, .livePhoto, .rawJPEG])
     func publishesDurableStagesWhileExternalWorkIsStillWaiting(_ kind: PhotoBackupSource.Kind) async throws {
         let fixture = try await StageProgressFixture(kind: kind)
-        defer { fixture.removeFiles() }
         let publications = StageProgressPublications()
         let worker = PhotoBackupWorker(store: fixture.store, exporter: fixture.exporter)
         let operation = Task {
@@ -41,15 +40,16 @@ import Testing
             let persisted = try await fixture.coldJob()
             #expect(try stageProgressPayload(final.job) == stageProgressPayload(persisted))
             #expect(await fixture.client.uploadCount == (kind == .livePhoto || kind == .rawJPEG ? 2 : 1))
+            try await fixture.close()
         } catch {
             operation.cancel(); await fixture.gate.stop(); _ = await operation.result
+            try? await fixture.close()
             throw error
         }
     }
 
     @Test func aRejectedCheckpointCannotPublishTheNextStageOrStartItsUpload() async throws {
         let fixture = try await StageProgressFixture(kind: .photo)
-        defer { fixture.removeFiles() }
         let publications = StageProgressPublications()
         let worker = PhotoBackupWorker(store: StageProgressRejectingStore(base: fixture.store), exporter: fixture.exporter)
         let operation = Task {
@@ -65,21 +65,23 @@ import Testing
             let result = await operation.result
             guard case .failure = result else {
                 Issue.record("A failed persistent checkpoint must escape the worker")
+                try await fixture.close()
                 return
             }
             #expect(publications.values.map(\.job.stage) == [.exporting])
             #expect(await fixture.client.uploadCount == 0)
             let persisted = try await fixture.coldJob()
             #expect(persisted.stage == .paused && persisted.primaryAssetID == nil)
+            try await fixture.close()
         } catch {
             operation.cancel(); await fixture.gate.stop(); _ = await operation.result
+            try? await fixture.close()
             throw error
         }
     }
 
     @Test func aProgressCallbackCannotRetireTheContextAndStillStartAnUpload() async throws {
         let fixture = try await StageProgressFixture(kind: .photo)
-        defer { fixture.removeFiles() }
         let publications = StageProgressPublications(), context = StageProgressContext()
         let worker = PhotoBackupWorker(store: fixture.store, exporter: fixture.exporter)
         let operation = Task {
@@ -109,8 +111,10 @@ import Testing
             #expect(publications.values.map(\.job.stage) == [.exporting, .uploadingPrimary])
             let persisted = try await fixture.coldJob()
             #expect(persisted.stage == .uploadingPrimary && persisted.primaryAssetID == nil)
+            try await fixture.close()
         } catch {
             operation.cancel(); await fixture.gate.stop(); _ = await operation.result
+            try? await fixture.close()
             throw error
         }
     }
@@ -215,8 +219,17 @@ private actor StageProgressGate {
             nil
         }
         var journal = PhotoBackupJournal(namespace: scope.cacheNamespace)
-        try journal.enqueue([.init(localID: "synthetic-source", modifiedAt: kind == .rawJPEG ? Date(timeIntervalSince1970: 100) : nil,
-                                   kind: kind, rawJPEG: pair)])
+        let source = PhotoBackupSource(localID: "synthetic-source", modifiedAt: kind == .rawJPEG ? Date(timeIntervalSince1970: 100) : nil,
+                                       kind: kind, rawJPEG: pair)
+        if kind == .rawJPEG {
+            // Format 3 requires the saved album selection as well as the RAW/JPEG
+            // header. Use the same real scan transition as the complete worker tests.
+            let selection = try PhotoBackupAlbumSelection(included: ["synthetic-album"], excluded: [])
+            let scan = try selection.scan([.init(id: "synthetic-album", assets: [.init(source: source, capturedAt: nil)])])
+            try journal.applyAlbumScan(scan, allowCloud: false)
+        } else {
+            try journal.enqueue([source])
+        }
         try await store.savePhotoBackups(journal, scope: scope)
         gate = StageProgressGate()
         exporter = .init(directory: root.appending(path: "export", directoryHint: .isDirectory), gate: gate)
@@ -230,8 +243,13 @@ private actor StageProgressGate {
         return try #require(journal.jobs.first)
     }
 
-    func removeFiles() {
-        try? FileManager.default.removeItem(at: root)
+    /// Only this fixture's namespace is removed, after the worker has fully retired.
+    /// The store closes its connection before removing the account's SQLite files.
+    func close() async throws {
+        try await store.removeAccount(namespace: scope.cacheNamespace)
+        if FileManager.default.fileExists(atPath: root.path) {
+            try FileManager.default.removeItem(at: root)
+        }
     }
 }
 
