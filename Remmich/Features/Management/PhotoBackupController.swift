@@ -519,9 +519,7 @@ import Photos
         }
         try Task.checkCancellation(); try await validateContext()
         guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == authorization else { throw AlbumReadError.permission }
-        if !assets.isEmpty {
-            try await progress?(assets.count, assets.count)
-        }
+        try await progress?(assets.count, assets.count)
         return values
     }
 
