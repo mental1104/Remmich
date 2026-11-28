@@ -239,13 +239,12 @@ nonisolated struct TimelineSemanticProjection: Sendable {
                 minimumLandscapeColumnWidth: isPhone ? 88 : 120,
                 spacing: assetSpacing
             )
-            let baseSide = (size.width - CGFloat(columns - 1) * assetSpacing) / CGFloat(columns)
             let progress: CGFloat = scale == .natural ? 1 : 0
             let inset = TimelineGridMetrics.horizontalInset(
                 naturalAspectProgress: progress, isPhone: isPhone, squareInset: 2, isDarkMode: dark
             )
             let side = TimelineGridMetrics.itemWidth(rowWidth: size.width, columns: columns, spacing: assetSpacing, horizontalInset: inset)
-            let rowHeight = scale == .square ? side : baseSide
+            let rowHeight = side
             var lower = range.lowerBound
             while lower < range.upperBound {
                 let dayIndex = catalog.index(containing: lower, scale: .day)!

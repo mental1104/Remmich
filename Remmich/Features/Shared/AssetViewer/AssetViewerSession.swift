@@ -89,6 +89,7 @@ final class AssetViewerSession {
     private let bucketIDs: [TimelineBucketID]
     private let loadBucket: BucketLoader?
     private var loadedBucketIDs: Set<TimelineBucketID> = []
+    private var completedBucketIDs: Set<TimelineBucketID> = []
     private var bucketByAssetID: [String: TimelineBucketID] = [:]
     private var refreshedAssets: [String: TimelineAssetSummary] = [:]
 
@@ -119,6 +120,21 @@ final class AssetViewerSession {
         self.loadBucket = loadBucket
 
         if case let .timeline(bucketID, _) = route.origin {
+            // Timeline buckets use capture-local (or upload-local) calendar months.
+            // The opening window may straddle a month; do not assign all of it to
+            // the selected item's bucket before a complete bucket has been read.
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+            let bucketsByMonth = Dictionary(grouping: bucketIDs.compactMap { id -> (DateComponents, TimelineBucketID)? in
+                guard let date = id.displayDate else { return nil }
+                return (calendar.dateComponents([.year, .month], from: date), id)
+            }, by: \.0)
+            for asset in sourceAssets {
+                let month = calendar.dateComponents([.year, .month], from: asset.timelineLocalDate)
+                if let candidates = bucketsByMonth[month], candidates.count == 1 {
+                    bucketByAssetID[asset.id] = candidates[0].1
+                }
+            }
             bucketByAssetID[route.selectedAsset.id] = bucketID
         }
     }
@@ -135,6 +151,15 @@ final class AssetViewerSession {
         guard !isVideoPlayback,
               case let .timeline(bucketID, _) = origin
         else { return }
+        // The native grid already supplied a bounded opening neighborhood.
+        // Keep that bounded first-open path; short and fixed-order routes retain
+        // their existing initial expansion behavior.
+        if ordering == .chronological, sourceAssets.count >= 7,
+           let selectedIndex, selectedIndex >= 2, selectedIndex < assets.count - 2,
+           assets.allSatisfy({ bucketByAssetID[$0.id] != nil })
+        {
+            return
+        }
         await load(bucketID)
         await loadNeighborsIfNeeded()
     }
@@ -160,6 +185,7 @@ final class AssetViewerSession {
         isLoadingNeighbor = false
         unavailableMessage = nil
         loadedBucketIDs.removeAll()
+        completedBucketIDs.removeAll()
         bucketByAssetID.removeAll()
         refreshedAssets.removeAll()
     }
@@ -188,10 +214,19 @@ final class AssetViewerSession {
     func loadNeighborsIfNeeded() async {
         guard allowsHorizontalPaging,
               case .timeline = origin,
-              let selectedIndex,
+              let initialIndex = selectedIndex,
               !assets.isEmpty
         else { return }
 
+        // A window edge is not necessarily a month edge. Complete the current
+        // month first, then recalculate the boundary before reading its neighbor.
+        guard initialIndex <= 1 || initialIndex >= max(0, assets.count - 2), let currentBucket = bucketByAssetID[selectedAssetID] else { return }
+        if !completedBucketIDs.contains(currentBucket) {
+            await load(currentBucket)
+            guard !Task.isCancelled, completedBucketIDs.contains(currentBucket),
+                  bucketByAssetID[selectedAssetID] == currentBucket else { return }
+        }
+        guard let selectedIndex else { return }
         if selectedIndex <= 1, let selectedBucket = bucketByAssetID[selectedAssetID] {
             await loadAdjacent(to: selectedBucket, offset: -1)
         }
@@ -227,6 +262,7 @@ final class AssetViewerSession {
             unavailableMessage = "Some nearby items could not be loaded."
         } else {
             unavailableMessage = nil
+            completedBucketIDs.insert(bucketID)
             for asset in loaded {
                 bucketByAssetID[asset.id] = bucketID
             }

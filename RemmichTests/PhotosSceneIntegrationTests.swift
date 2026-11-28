@@ -9,20 +9,22 @@ import UIKit
 @Suite("Photos scene geometry", .serialized)
 struct PhotosSceneGeometryTests {
     /// square/natural均跨日沿原桶顺序展开；scale仅选择细网格，粗日期目录和所有原摘要保持原样。
-    @Test(arguments: [TimelineSemanticScale.square, .natural])
-    func expandedMembersKeepOriginalIndexesAndDates(scale: TimelineSemanticScale) throws {
+    @Test(arguments: [TimelineSemanticScale.square, .natural], [false, true])
+    func expandedMembersKeepOriginalIndexesAndDates(scale: TimelineSemanticScale, dark: Bool) throws {
         let assets = photosSceneAssets(240)
         let catalog = TimelineSemanticCatalog(assets: assets)
-        let original = TimelineSemanticProjection.complete(catalog: catalog, scale: scale, size: photosSceneSize, isPhone: true, dark: true)
+        let original = TimelineSemanticProjection.complete(catalog: catalog, scale: scale, size: photosSceneSize, isPhone: true, dark: dark)
         let collapsed = photosScenePlan(assets, expanded: false)
         let expanded = photosScenePlan(assets, expanded: true, revision: 2)
-        let folded = TimelineSceneGeometry.apply(to: original, scenes: .init(plan: collapsed, catalog: catalog), size: photosSceneSize, isPhone: true, dark: true)
-        let open = TimelineSceneGeometry.apply(to: original, scenes: .init(plan: expanded, catalog: catalog), size: photosSceneSize, isPhone: true, dark: true)
+        let folded = TimelineSceneGeometry.apply(to: original, scenes: .init(plan: collapsed, catalog: catalog), size: photosSceneSize, isPhone: true, dark: dark)
+        let open = TimelineSceneGeometry.apply(to: original, scenes: .init(plan: expanded, catalog: catalog), size: photosSceneSize, isPhone: true, dark: dark)
         let cells = open.items.filter { !$0.isHeader }
         let position = try #require(cells.firstIndex { $0.id == assets[80].id })
         #expect(Array(cells[position ..< position + 3]).map(\.id) == [assets[80].id, assets[180].id, assets[20].id])
         #expect(Set(cells.map(\.id)) == Set(assets.map(\.id)))
         #expect(cells.count == assets.count && folded.items.filter { !$0.isHeader }.count == assets.count - 2)
+        #expect(cells.allSatisfy { abs($0.frame.width - $0.frame.height) < 0.001 })
+        #expect(folded.items.filter { !$0.isHeader }.allSatisfy { abs($0.frame.width - $0.frame.height) < 0.001 })
         for cell in cells {
             #expect(cell.assetRange == cell.nodeIndex ..< cell.nodeIndex + 1)
             #expect(catalog.assets[cell.nodeIndex].id == cell.id)

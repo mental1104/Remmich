@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Nuke
+import Observation
 import Synchronization
 import Testing
 import UIKit
@@ -9,6 +10,83 @@ import UIKit
 /// 真实恢复/匹配Controller→MediaLibraryController→Nuke链；仅替换Photos/远端metadata/字节来源，不复制路由算法。
 @Suite("Local media Nuke routing", .serialized)
 @MainActor struct LocalMediaNukeRoutingTests {
+    @Test func originObservationTracksOnlyTheSelectedAssetRevisionAndActualChanges() async throws {
+        let fixture = try await routingFixture()
+        defer { fixture.close() }
+        let changes = RoutingOriginChanges()
+        withObservationTracking {
+            #expect(fixture.media.mediaReadOrigin(assetID: fixture.assetID, revision: routingRevision) == nil)
+        } onChange: { changes.record() }
+        fixture.media.recordVideoMediaOrigin(.devicePhotos, assetID: "another-asset", revision: routingRevision)
+        fixture.media.recordVideoMediaOrigin(.immichResource, assetID: fixture.assetID, revision: routingRevision.addingTimeInterval(1))
+        #expect(changes.isEmpty)
+        fixture.media.recordVideoMediaOrigin(.devicePhotos, assetID: fixture.assetID, revision: routingRevision)
+        #expect(changes.count == 1)
+        withObservationTracking {
+            #expect(fixture.media.mediaReadOrigin(assetID: fixture.assetID, revision: routingRevision) == .devicePhotos)
+        } onChange: { changes.record() }
+        fixture.media.recordVideoMediaOrigin(.devicePhotos, assetID: fixture.assetID, revision: routingRevision)
+        fixture.media.recordVideoMediaOrigin(.immichResource, assetID: "another-asset", revision: routingRevision)
+        #expect(changes.count == 1)
+        fixture.media.recordVideoMediaOrigin(.immichResource, assetID: fixture.assetID, revision: routingRevision)
+        #expect(changes.count == 2)
+    }
+
+    @Test(arguments: [false, true])
+    func retiringOriginsNotifiesTheViewerAndCannotSurviveAccountRestoration(changeAccount: Bool) async throws {
+        let fixture = try await routingFixture()
+        defer { fixture.close() }
+        fixture.media.recordVideoMediaOrigin(.devicePhotos, assetID: fixture.assetID, revision: routingRevision)
+        let changes = RoutingOriginChanges()
+        withObservationTracking {
+            #expect(fixture.media.mediaReadOrigin(assetID: fixture.assetID, revision: routingRevision) == .devicePhotos)
+        } onChange: { changes.record() }
+        if changeAccount {
+            let next = routingSession(owner: UUID().uuidString, endpoint: fixture.session.apiURL)
+            fixture.media.configure(session: next, activeEndpoint: next.apiURL)
+        } else {
+            fixture.media.clearAll()
+        }
+        #expect(!changes.isEmpty)
+        #expect(fixture.media.mediaReadOrigin(assetID: fixture.assetID, revision: routingRevision) == nil)
+        fixture.media.configure(session: fixture.session, activeEndpoint: fixture.session.apiURL)
+        let restore = try #require(fixture.matches.restoreAndRefresh(using: fixture.media.management, scope: MediaAccountScope(session: fixture.session)))
+        await restore.value
+        try #require(fixture.matches.association(assetID: fixture.assetID, revision: routingRevision) != nil)
+        #expect(fixture.media.mediaReadOrigin(assetID: fixture.assetID, revision: routingRevision) == nil)
+        withObservationTracking {
+            _ = fixture.media.mediaReadOrigin(assetID: fixture.assetID, revision: routingRevision)
+        } onChange: { changes.record() }
+        let before = changes.count
+        fixture.media.recordVideoMediaOrigin(.devicePhotos, assetID: fixture.assetID, revision: routingRevision)
+        #expect(changes.count == before + 1)
+    }
+
+    @Test(arguments: [false, true])
+    func boundedOriginCacheRevokesItsEvictedObservedBox(hasOrigin: Bool) async throws {
+        let fixture = try await routingFixture()
+        defer { fixture.close() }
+        if hasOrigin {
+            fixture.media.recordVideoMediaOrigin(.devicePhotos, assetID: fixture.assetID, revision: routingRevision)
+        }
+        let changes = RoutingOriginChanges()
+        withObservationTracking {
+            _ = fixture.media.mediaReadOrigin(assetID: fixture.assetID, revision: routingRevision)
+        } onChange: { changes.record() }
+        for index in 0 ..< 255 {
+            fixture.media.recordVideoMediaOrigin(.devicePhotos, assetID: "unrelated-\(index)", revision: routingRevision)
+        }
+        #expect(changes.isEmpty)
+        fixture.media.recordVideoMediaOrigin(.devicePhotos, assetID: "capacity-overflow", revision: routingRevision)
+        #expect(changes.count == 1)
+        #expect(fixture.media.mediaReadOrigin(assetID: fixture.assetID, revision: routingRevision) == nil)
+        withObservationTracking {
+            _ = fixture.media.mediaReadOrigin(assetID: fixture.assetID, revision: routingRevision)
+        } onChange: { changes.record() }
+        fixture.media.recordVideoMediaOrigin(.devicePhotos, assetID: fixture.assetID, revision: routingRevision)
+        #expect(changes.count == 2)
+    }
+
     @Test(.timeLimit(.minutes(1))) func strictServerOnlyEvidenceActuallyLoadsImmichThumbnailThroughNuke() async throws {
         let fixture = try await routingFixture(strictPhotoSourcePolicy: true, hasAssociation: false)
         defer { fixture.close() }
@@ -441,6 +519,17 @@ import UIKit
 
 private nonisolated let routingRevision = Date(timeIntervalSince1970: 100.123)
 private nonisolated let routingAssetID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+private final nonisolated class RoutingOriginChanges: Sendable {
+    private let changes = Mutex(0)
+    var count: Int {
+        changes.withLock { $0 }
+    }
+
+    func record() {
+        changes.withLock { $0 += 1 }
+    }
+}
 
 /// 每例真实Media/Controller/原子JSON/SQLite依赖均隔离，所有HTTP/Photos来源都只能进入合成适配。
 @MainActor private struct RoutingFixture {

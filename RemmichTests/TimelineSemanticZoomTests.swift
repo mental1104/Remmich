@@ -551,6 +551,18 @@ struct TimelineSemanticZoomTests {
         #expect(frames[1].id == "5")
     }
 
+    @Test(arguments: [TimelineSemanticScale.square, .natural], [false, true])
+    func bothAssetDensitiesUseSquareCells(scale: TimelineSemanticScale, dark: Bool) {
+        let catalog = TimelineSemanticCatalog(assets: (0 ..< 60).map { asset("\($0)", "2027-01-01T12:00:00Z") })
+        for (size, isPhone) in [(CGSize(width: 402, height: 874), true), (CGSize(width: 1194, height: 834), false)] {
+            let projection = TimelineSemanticProjection.build(catalog: catalog, scale: scale, focusAssetIndex: 30,
+                                                              size: size, isPhone: isPhone, dark: dark)
+            let photos = projection.items.filter { !$0.isHeader }
+            #expect(!photos.isEmpty)
+            #expect(photos.allSatisfy { abs($0.frame.width - $0.frame.height) < 0.001 })
+        }
+    }
+
     @Test func growingWindowPreservesCellColumnsAndRelativeFrames() throws {
         let catalog = TimelineSemanticCatalog(assets: (0 ..< 900).map { asset(String(format: "%04d", $0), "2027-01-01T12:00:00Z") })
         for scale in [TimelineSemanticScale.square, .natural] {
@@ -769,13 +781,14 @@ struct TimelineSemanticZoomTests {
         #expect(controller.view.subviews.count == 1)
     }
 
-    @Test @MainActor func openingSourceRetainsVisiblePixelsWithoutAViewerCacheAndRejectsReusedCells() throws {
+    @Test(arguments: [TimelineSemanticScale.square, .natural])
+    @MainActor func openingSourceRetainsVisiblePixelsWithoutAViewerCacheAndRejectsReusedCells(scale: TimelineSemanticScale) throws {
         let catalog = TimelineSemanticCatalog(assets: (0 ..< 60).map { asset(String(format: "%03d", $0), "2027-01-01T12:00:00Z") })
         let runtime = TimelineSemanticRuntime()
         let controller = TimelineSemanticCollectionController()
         runtime.controller = controller
         let input = TimelineSemanticCollectionView(
-            catalog: catalog, revision: 1, scale: .natural, media: MediaLibraryController(), namespace: nil,
+            catalog: catalog, revision: 1, scale: scale, media: MediaLibraryController(), namespace: nil,
             bottomClearance: 96, topClearance: 180, runtime: runtime, latestRequest: 0, isActive: true,
             hiddenThumbnailID: nil, hiddenLivePhotoID: nil, selectAsset: { _, _ in }, selectGroup: { _, _ in },
             scaleChanged: { _ in }, scrolled: { _, _, _ in }, visibleAssetsChanged: { _, _, _ in }, refresh: {}
@@ -796,6 +809,9 @@ struct TimelineSemanticZoomTests {
         cell.coverImageAssetID = selected.id
         let source = try #require(runtime.openingSource(for: selected))
         #expect(source.image === image)
+        #expect(source.target.fillsFrame)
+        #expect(source.target.cornerRadius == 0)
+        #expect(abs(source.target.imageFrame.width - source.target.imageFrame.height) < 0.001)
         #expect(source.target.imageFrame == controller.dismissalTarget(assetID: selected.id, aspectRatio: selected.aspectRatio)?.imageFrame)
 
         // The captured source survives cell reuse; lookup cannot return the replacement's pixels.

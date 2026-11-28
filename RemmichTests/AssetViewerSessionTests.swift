@@ -86,6 +86,96 @@ struct AssetViewerSessionTests {
         #expect(session.assets.map(\.id) == ["scoped-1", "scoped-2"])
     }
 
+    @Test @MainActor func openingNeighborhoodDefersMonthUntilItsWindowEdgeAndKeepsIntermediateItems() async {
+        let october = TimelineBucketID(rawValue: "2026-10-01")
+        let september = TimelineBucketID(rawValue: "2026-09-01")
+        let month = assets("oct", count: 300, newestAt: "2026-10-30T10:00:00Z")
+        let older = asset("sep", at: "2026-09-30T10:00:00Z")
+        var loads: [TimelineBucketID] = []
+        let session = AssetViewerSession(
+            route: .init(selectedAsset: month[150], initialAssets: Array(month[70 ..< 231]),
+                         origin: .timeline(bucketID: october, contentName: "Photos")),
+            bucketIDs: [october, september],
+            loadBucket: { bucket in
+                loads.append(bucket)
+                return bucket == october ? month : [older]
+            }
+        )
+
+        await session.start()
+        #expect(loads.isEmpty)
+        #expect(session.assets.count == 161)
+        await session.select(month[230].id)
+        #expect(loads == [october])
+        #expect(session.selectedAssetID == month[230].id)
+        #expect(session.assets.map(\.id) == month.map(\.id))
+        await session.select(month[299].id)
+        #expect(loads == [october, september])
+        #expect(session.assets.map(\.id) == month.map(\.id) + [older.id])
+        #expect(session.selectedAssetID == month[299].id)
+    }
+
+    @Test @MainActor func crossMonthOpeningWindowCompletesSelectedEdgeMonthBeforeItsNeighbor() async {
+        let october = TimelineBucketID(rawValue: "2026-10-01")
+        let september = TimelineBucketID(rawValue: "2026-09-01")
+        let august = TimelineBucketID(rawValue: "2026-08-01")
+        let newer = assets("oct", count: 200, newestAt: "2026-10-30T10:00:00Z")
+        let current = assets("sep", count: 200, newestAt: "2026-09-30T10:00:00Z")
+        let oldest = asset("aug", at: "2026-08-31T10:00:00Z")
+        var loads: [TimelineBucketID] = []
+        let session = AssetViewerSession(
+            route: .init(selectedAsset: newer[150], initialAssets: Array(newer[100...]) + Array(current.prefix(61)),
+                         origin: .timeline(bucketID: october, contentName: "Photos")),
+            bucketIDs: [october, september, august],
+            loadBucket: { bucket in
+                loads.append(bucket)
+                return bucket == october ? newer : bucket == september ? current : [oldest]
+            }
+        )
+        await session.start()
+        #expect(loads.isEmpty)
+        await session.select(current[60].id)
+        #expect(loads == [september])
+        #expect(session.selectedAssetID == current[60].id)
+        #expect(Set(current.map(\.id)).isSubset(of: Set(session.assets.map(\.id))))
+        #expect(!session.assets.contains(where: { $0.id == oldest.id }))
+        await session.select(current[199].id)
+        #expect(loads == [september, august])
+        #expect(session.selectedAssetID == current[199].id)
+    }
+
+    @Test @MainActor func sevenItemOpeningNeighborhoodCanStayBounded() async {
+        let month = TimelineBucketID(rawValue: "2026-10-01")
+        let values = assets("oct", count: 9, newestAt: "2026-10-30T10:00:00Z")
+        var loads = 0
+        let session = AssetViewerSession(
+            route: .init(selectedAsset: values[4], initialAssets: Array(values[1 ..< 8]),
+                         origin: .timeline(bucketID: month, contentName: "Photos")),
+            bucketIDs: [month], loadBucket: { _ in loads += 1; return values }
+        )
+        await session.start()
+        #expect(loads == 0)
+        #expect(session.assets.count == 7)
+    }
+
+    @Test @MainActor func openingEdgeDoesNotSkipAnUnavailableCurrentMonth() async {
+        let october = TimelineBucketID(rawValue: "2026-10-01")
+        let september = TimelineBucketID(rawValue: "2026-09-01")
+        let values = assets("oct", count: 9, newestAt: "2026-10-30T10:00:00Z")
+        var loads: [TimelineBucketID] = []
+        let session = AssetViewerSession(
+            route: .init(selectedAsset: values[4], initialAssets: Array(values[1 ..< 8]),
+                         origin: .timeline(bucketID: october, contentName: "Photos")),
+            bucketIDs: [october, september], loadBucket: { bucket in loads.append(bucket); return [] }
+        )
+        await session.start()
+        await session.select(values[7].id)
+        #expect(loads == [october])
+        #expect(session.selectedAssetID == values[7].id)
+        #expect(session.assets.count == 7)
+        #expect(session.unavailableMessage != nil)
+    }
+
     @Test @MainActor func lockedVideoSessionNeverRequestsTimelineBuckets() async {
         let october = TimelineBucketID(rawValue: "2026-10-01")
         let selected = asset(
@@ -190,6 +280,13 @@ struct AssetViewerSessionTests {
             AssetViewerContextPresentation(asset: summary, detail: cached)
                 == AssetViewerContextPresentation(asset: summary, detail: refreshed)
         )
+    }
+
+    private func assets(_ prefix: String, count: Int, newestAt timestamp: String) -> [TimelineAssetSummary] {
+        let newest = ISO8601DateFormatter().date(from: timestamp)!
+        return (0 ..< count).map { index in
+            asset("\(prefix)-\(index)", at: newest.addingTimeInterval(-Double(index)).ISO8601Format())
+        }
     }
 
     private func asset(

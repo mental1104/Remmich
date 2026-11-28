@@ -29,6 +29,7 @@ struct ZoomableStillImageView: View {
     @State private var renderedSource: AssetViewerRenderedImageSource?
     @State private var isZoomed = false
     @State private var loadedRevision: Date
+    @State private var originalLoadOwner: UUID?
 
     init(
         asset: TimelineAssetSummary,
@@ -99,6 +100,20 @@ struct ZoomableStillImageView: View {
         .task(id: loadID) {
             await loadDisplayImage()
         }
+        .task(id: originalLoadID) {
+            guard fullResolutionRequestID != nil, isSelected, let pipeline = media.pipeline else { return }
+            prepareCurrentRevision()
+            let owner = UUID()
+            originalLoadOwner = owner
+            failed = false
+            defer {
+                if originalLoadOwner == owner {
+                    originalLoadOwner = nil
+                    failed = image == nil
+                }
+            }
+            await loadFullResolutionIfRequested(with: pipeline)
+        }
         .onDisappear {
             isZoomed = false
             zoomChanged(false)
@@ -109,16 +124,24 @@ struct ZoomableStillImageView: View {
 
     /// 源revision保留子秒精度；同一照片的新服务端版本必须触发真实预览读取，不能只更新summary标签。
     private var loadID: String {
-        "\(asset.id)|\(asset.thumbnailRevision.timeIntervalSinceReferenceDate)|\(targetPixels.width)x\(targetPixels.height)|\(isSelected)|\(reportsRenderedImageMetadata)|\(fullResolutionRequestID ?? 0)"
+        "\(asset.id)|\(asset.thumbnailRevision.timeIntervalSinceReferenceDate)|\(targetPixels.width)x\(targetPixels.height)|\(isSelected)|\(reportsRenderedImageMetadata)"
+    }
+
+    private var originalLoadID: String {
+        "\(asset.id)|\(asset.thumbnailRevision.timeIntervalSinceReferenceDate)|\(isSelected)|\(fullResolutionRequestID.map(String.init) ?? "none")"
     }
 
     /// 已明确切到新服务器版本时清除旧显示状态；规格/选择变化仍复用当前版本，不改变原片显式触发条件。
-    private func loadDisplayImage() async {
+    private func prepareCurrentRevision() {
         if loadedRevision != asset.thumbnailRevision {
             loadedRevision = asset.thumbnailRevision
             image = nil; failed = false; loadedTargetPixels = nil; loadedFileSizeBytes = nil; renderedSource = nil
             isZoomed = false; zoomChanged(false)
         }
+    }
+
+    private func loadDisplayImage() async {
+        prepareCurrentRevision()
         guard let pipeline = media.pipeline else {
             if fullResolutionRequestID != nil {
                 fullResolutionLoadFailed("Unable to load original.")
@@ -144,10 +167,6 @@ struct ZoomableStillImageView: View {
             }
             return
         }
-        if fullResolutionRequestID != nil, isSelected {
-            await loadFullResolutionIfRequested(with: pipeline)
-            return
-        }
         if image == nil,
            let fallbackRequest = media.viewerThumbnailFallbackRequest(
                for: asset,
@@ -156,7 +175,7 @@ struct ZoomableStillImageView: View {
         {
             do {
                 let fallback = try await pipeline.imageTask(with: fallbackRequest).response
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, renderedSource != .original else { return }
                 image = fallback.image
                 renderedSource = .thumbnail
                 loadedFileSizeBytes = media.viewerThumbnailFallbackByteCount(for: asset)
@@ -170,7 +189,7 @@ struct ZoomableStillImageView: View {
         }
         await loadPreviewIfNeeded(with: pipeline)
         guard !Task.isCancelled else { return }
-        failed = image == nil
+        failed = image == nil && originalLoadOwner == nil
     }
 
     private func loadPreviewIfNeeded(with pipeline: ImagePipeline) async {
@@ -195,9 +214,8 @@ struct ZoomableStillImageView: View {
         }
         do {
             let response = try await pipeline.imageTask(with: request).response
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, renderedSource != .original else { return }
             image = response.image
-            await Task.yield()
             renderedSource = .preview
             loadedTargetPixels = targetPixels
             loadedFileSizeBytes = nil
@@ -260,6 +278,8 @@ struct ZoomableStillImageView: View {
               let byteCount = await cachedEncodedByteCount(pipeline: pipeline, request: request),
               byteCount > 0,
               !Task.isCancelled,
+              renderedSource == source,
+              self.image === image,
               reportsRenderedImageMetadata
         else { return }
         loadedFileSizeBytes = byteCount

@@ -19,6 +19,74 @@ import UIKit
         #expect(driver.observationReads == 1 && driver.imageRequests == 0)
     }
 
+    /// Detail/current and original reads must use the async preparation and prepared-request ports,
+    /// while still waiting for a final-quality result with the requested Photos version.
+    @Test(arguments: [false, true])
+    func detailImagesUseAsynchronousPreparedObservations(_ original: Bool) async throws {
+        let identity = localReadIdentity(), observation = localReadObservation(identity)
+        let driver = LocalReadDriver(observations: [])
+        driver.asynchronousObservation = { _ in await Task.yield(); return observation }
+        let expected = syntheticLocalImage()
+        driver.imageReplies = [.init(image: syntheticLocalImage(), degraded: true, failed: false),
+                               .init(image: expected, degraded: false, failed: false)]
+        let reader = PhotoKitLocalPhotoMediaReader(driver: driver)
+        let value = if original {
+            try await reader.original(for: identity, validateContext: {})
+        } else {
+            try await reader.image(for: identity, targetPixels: .init(width: 320, height: 240), validateContext: {})
+        }
+        #expect(value === expected)
+        #expect(driver.observationReads == 0 && driver.preparedObservationReads == 2 && driver.preparedImageRequests == 1)
+        #expect(driver.imageVersion == (original ? .original : .current))
+        #expect(driver.imageDelivery == .highQualityFormat && driver.imageNetwork == true)
+    }
+
+    /// Both async observation awaits can return after retirement. The real reader must reject
+    /// those late values before starting a request or publishing an already delivered image.
+    @Test(arguments: ["permission", "account", "cancel"], [1, 2])
+    func detailPreparationRejectsRetiredLateObservations(_ mode: String, _ heldRead: Int) async throws {
+        let identity = localReadIdentity(), gate = LocalReadPreparationGate(observation: localReadObservation(localReadIdentity()), heldRead: heldRead)
+        let driver = LocalReadDriver(observations: [])
+        driver.asynchronousObservation = { await gate.read($0) }
+        driver.imageReplies = [.init(image: syntheticLocalImage(), degraded: false, failed: false)]
+        let control = LocalReadControl(), reader = PhotoKitLocalPhotoMediaReader(driver: driver)
+        let operation = Task { try await reader.original(for: identity, validateContext: control.validate) }
+        do {
+            try await waitUntil { gate.isHeld }
+            if mode == "cancel" {
+                operation.cancel()
+            } else {
+                control.failure = mode == "permission" ? .permission : .sourceChanged
+            }
+            gate.release()
+            if mode == "cancel" {
+                await #expect(throws: CancellationError.self) { try await operation.value }
+            } else {
+                await #expect(throws: mode == "permission" ? LocalMediaMetadataError.permission : .sourceChanged) { try await operation.value }
+            }
+            #expect(driver.observationReads == 0 && driver.preparedObservationReads == heldRead)
+            #expect(driver.preparedImageRequests == heldRead - 1)
+        } catch {
+            operation.cancel(); gate.release(); _ = await operation.result; throw error
+        }
+    }
+
+    /// A complete original callback cannot override a fresh missing/changed Photos source.
+    @Test(arguments: ["missing", "version", "permission"])
+    func asynchronousOriginalPreparationStillRejectsChangedSources(_ mode: String) async throws {
+        let identity = localReadIdentity(), before = localReadObservation(localReadIdentity())
+        let after = mode == "version" ? localReadObservation(localReadIdentity(modification: 16))
+            : localReadObservation(identity, limited: mode == "permission")
+        let driver = LocalReadDriver(observations: [])
+        driver.asynchronousObservation = { index in
+            await Task.yield()
+            return index == 1 ? before : mode == "missing" ? nil : after
+        }
+        driver.imageReplies = [.init(image: syntheticLocalImage(), degraded: false, failed: false)]
+        let value = try await PhotoKitLocalPhotoMediaReader(driver: driver).original(for: identity, validateContext: {})
+        #expect(value == nil && driver.observationReads == 0 && driver.preparedObservationReads == 2 && driver.preparedImageRequests == 1)
+    }
+
     /// 图片、视频poster和LivePhoto still都用明确current、允许Photos从iCloud读取的目标像素请求；多回调只接受第一个完整结果。
     @Test(arguments: ["image", "video", "live"])
     func currentImagesUsePhotosCloudOptionsAndIgnoreDegraded(_ kind: String) async throws {
@@ -270,6 +338,7 @@ private final nonisolated class LocalReadCancellations: Sendable {
 /// 只替换PHImageManager及授权元数据读点，真实reader构造Photos options并负责全部gate/状态/取消。
 @MainActor private final class LocalReadDriver: LocalPhotoMediaRequesting {
     private var observations: [LocalPhotoMediaObservation?]
+    var asynchronousObservation: (@MainActor (Int) async throws -> LocalPhotoMediaObservation?)?
     var imageReplies: [LocalPhotoImageDelivery] = []
     var videoReplies: [AVPlayerItem?] = []
     var startRequests = true
@@ -278,7 +347,10 @@ private final nonisolated class LocalReadCancellations: Sendable {
     private(set) var imageRequests = 0
     private(set) var videoRequests = 0
     private(set) var observationReads = 0
+    private(set) var preparedObservationReads = 0
+    private(set) var preparedImageRequests = 0
     private(set) var imageVersion: PHImageRequestOptionsVersion?
+    private(set) var imageDelivery: PHImageRequestOptionsDeliveryMode?
     private(set) var imageNetwork: Bool?
     private(set) var pixels: MediaPixelSize?
     private(set) var videoVersion: PHVideoRequestOptionsVersion?
@@ -297,11 +369,26 @@ private final nonisolated class LocalReadCancellations: Sendable {
         return observations.isEmpty ? nil : observations.removeFirst()
     }
 
+    func prepareObservation(for localIdentifier: String) async throws -> LocalPhotoMediaObservation? {
+        preparedObservationReads += 1
+        if let asynchronousObservation {
+            return try await asynchronousObservation(preparedObservationReads)
+        }
+        return observation(for: localIdentifier)
+    }
+
+    func requestPreparedImage(for expected: LocalPhotoIdentity, targetPixels: MediaPixelSize, options: PHImageRequestOptions,
+                              result: @escaping @Sendable (LocalPhotoImageDelivery) -> Void) -> LocalPhotoMediaRequest?
+    {
+        preparedImageRequests += 1
+        return requestImage(for: expected, targetPixels: targetPixels, options: options, result: result)
+    }
+
     /// 接收真实构造的options，先发脚本回调再返回ID以覆盖同步/ID安装前取消窗口。
     func requestImage(for _: LocalPhotoIdentity, targetPixels: MediaPixelSize, options: PHImageRequestOptions,
                       result: @escaping @Sendable (LocalPhotoImageDelivery) -> Void) -> LocalPhotoMediaRequest?
     {
-        imageRequests += 1; imageVersion = options.version; imageNetwork = options.isNetworkAccessAllowed; pixels = targetPixels
+        imageRequests += 1; imageVersion = options.version; imageDelivery = options.deliveryMode; imageNetwork = options.isNetworkAccessAllowed; pixels = targetPixels
         guard startRequests else { return nil }
         imageResult = result; onImageStart?()
         for reply in imageReplies {
@@ -339,11 +426,40 @@ private final nonisolated class LocalReadCancellations: Sendable {
 @MainActor private final class LocalReadControl {
     var cancel: (() -> Void)?
     var active = true
+    var failure: LocalMediaMetadataError?
 
     /// 失去发布权时抛出明确错误供真实reader传播，不能转化成普通本机miss。
     func validate() throws {
+        if let failure {
+            throw failure
+        }
         if !active {
             throw LocalMediaMetadataError.sourceChanged
         }
+    }
+}
+
+/// A non-cooperative async metadata result permits deterministic retirement at either await.
+@MainActor private final class LocalReadPreparationGate {
+    private let observation: LocalPhotoMediaObservation
+    private let heldRead: Int
+    private var continuation: CheckedContinuation<LocalPhotoMediaObservation?, Never>?
+
+    init(observation: LocalPhotoMediaObservation, heldRead: Int) {
+        self.observation = observation; self.heldRead = heldRead
+    }
+
+    var isHeld: Bool {
+        continuation != nil
+    }
+
+    func read(_ index: Int) async -> LocalPhotoMediaObservation? {
+        guard index == heldRead else { return observation }
+        return await withCheckedContinuation { continuation = $0 }
+    }
+
+    func release() {
+        let pending = continuation; continuation = nil
+        pending?.resume(returning: observation)
     }
 }

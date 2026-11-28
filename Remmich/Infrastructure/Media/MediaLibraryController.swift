@@ -17,6 +17,23 @@ private nonisolated struct MediaReadOriginKey: Hashable {
     let revision: Date
 }
 
+/// A viewer observes only its own asset/version, rather than every completed grid request.
+@MainActor @Observable private final class MediaReadOriginBox {
+    var value: MediaReadOrigin?
+    var retired = false
+    @ObservationIgnored var lastUse: UInt64
+
+    init(lastUse: UInt64) {
+        self.lastUse = lastUse
+    }
+
+    func retire() {
+        // Even an observed nil must notify on eviction so its reader can subscribe to a new box.
+        retired = true
+        value = nil
+    }
+}
+
 @MainActor
 @Observable
 final class MediaLibraryController {
@@ -40,7 +57,8 @@ final class MediaLibraryController {
     @ObservationIgnored private let localPhotoReader: any LocalPhotoMediaReading
     @ObservationIgnored private let localLivePhotoReader: any LocalLivePhotoMediaReading
     @ObservationIgnored private let localLivePhotoRemote: (any LocalMediaMatchingReading)?
-    private var mediaReadOrigins: [MediaReadOriginKey: MediaReadOrigin] = [:]
+    @ObservationIgnored private var mediaReadOrigins: [MediaReadOriginKey: MediaReadOriginBox] = [:]
+    @ObservationIgnored private var mediaReadOriginClock: UInt64 = 0
     #if DEBUG
         @ObservationIgnored private var thumbnailRouteCounts: [String: Int] = [:]
         @ObservationIgnored private var mediaRequestFactoryCounts: [String: Int] = [:]
@@ -886,16 +904,45 @@ final class MediaLibraryController {
 
     /// 只保留有限最近读取来源，不记录私人文件名/Photos标识或网络凭据。
     private func recordMediaOrigin(_ origin: MediaReadOrigin, assetID: String, revision: Date) {
-        if mediaReadOrigins.count >= 256 {
-            mediaReadOrigins.removeAll(keepingCapacity: true)
+        let box = mediaReadOriginBox(for: .init(assetID: assetID, revision: revision))
+        guard !box.retired, box.value != origin else { return }
+        box.value = origin
+    }
+
+    private func mediaReadOriginBox(for key: MediaReadOriginKey) -> MediaReadOriginBox {
+        mediaReadOriginClock &+= 1
+        if let box = mediaReadOrigins[key] {
+            box.lastUse = mediaReadOriginClock
+            return box
         }
-        mediaReadOrigins[.init(assetID: assetID, revision: revision)] = origin
+        let evicted = if mediaReadOrigins.count >= 256,
+                         let oldest = mediaReadOrigins.min(by: { $0.value.lastUse < $1.value.lastUse })?.key
+        {
+            mediaReadOrigins.removeValue(forKey: oldest)
+        } else {
+            nil as MediaReadOriginBox?
+        }
+        let box = MediaReadOriginBox(lastUse: mediaReadOriginClock)
+        mediaReadOrigins[key] = box
+        // Revoke the old observed box too; dropping a dictionary reference alone cannot notify it.
+        evicted?.retire()
+        return box
+    }
+
+    private func clearMediaReadOrigins() {
+        let retired = Array(mediaReadOrigins.values)
+        mediaReadOrigins.removeAll(keepingCapacity: true)
+        mediaReadOriginClock = 0
+        for box in retired {
+            box.retire()
+        }
     }
 
     /// 返回该版本最近实际选用的来源；nil代表尚未经过本机匹配路径，不能推断是否产生网络流量。
     func mediaReadOrigin(assetID: String, revision: Date) -> MediaReadOrigin? {
         guard localMediaMatches.association(assetID: assetID, revision: revision) != nil else { return nil }
-        return mediaReadOrigins[.init(assetID: assetID, revision: revision)]
+        let box = mediaReadOriginBox(for: .init(assetID: assetID, revision: revision))
+        return box.retired ? nil : box.value
     }
 
     /// 视频播放选定路径可覆盖先前poster来源；Immich缓存和流属于同一资源来源，不代表已传输字节。
@@ -1641,7 +1688,7 @@ final class MediaLibraryController {
         photoBackups.automaticConditionsChanged(using: management, scope: nil)
         photoBackupAlbumAutomation.conditionsChanged(using: management, scope: nil)
         localMediaMatches.configure(using: management, scope: nil)
-        mediaReadOrigins.removeAll()
+        clearMediaReadOrigins()
         resumeOpeningPhotosHydration()
         exports.reset()
         exportManifestSave?.cancel()

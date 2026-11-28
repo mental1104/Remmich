@@ -99,7 +99,6 @@ nonisolated enum TimelineSceneGeometry {
         }
         let spacing: CGFloat = original.scale == .natural ? 8 : 2
         let columns = TimelineGridOrder.timelineColumnCount(availableSize: size, minimumLandscapeColumnWidth: isPhone ? 88 : 120, spacing: spacing)
-        let baseSide = (size.width - CGFloat(columns - 1) * spacing) / CGFloat(columns)
         let inset = TimelineGridMetrics.horizontalInset(naturalAspectProgress: original.scale == .natural ? 1 : 0,
                                                         isPhone: isPhone, squareInset: 2, isDarkMode: dark)
         let side = TimelineGridMetrics.itemWidth(rowWidth: size.width, columns: columns, spacing: spacing, horizontalInset: inset)
@@ -142,10 +141,10 @@ nonisolated enum TimelineSceneGeometry {
             while position < cells.count {
                 let rowCount = min(rowCapacity, cells.count - position)
                 for column in 0 ..< rowCount {
-                    let frame = CGRect(x: inset + CGFloat(column) * (side + spacing), y: y, width: side, height: baseSide)
+                    let frame = CGRect(x: inset + CGFloat(column) * (side + spacing), y: y, width: side, height: side)
                     output.append(moving(cells[position + column], to: frame))
                 }
-                position += rowCount; rowCapacity = columns; y += baseSide + spacing
+                position += rowCount; rowCapacity = columns; y += side + spacing
             }
         }
         return .init(scale: original.scale, nodeRange: original.nodeRange, items: output,

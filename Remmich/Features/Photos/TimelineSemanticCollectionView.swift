@@ -1211,7 +1211,7 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
             cell.coverAssetID = asset.id
             cell.setHostedContent(
                 TimelineAssetThumbnail(asset: asset, media: input.media,
-                                       assetLayout: projection.scale == .square ? .square : .naturalAspect,
+                                       assetLayout: .square,
                                        requestSide: max(item.frame.width, item.frame.height),
                                        visibilityChanged: { _, _ in }, viewportChanged: { _, _ in },
                                        transitionNamespace: input.namespace,
@@ -1808,14 +1808,12 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         }
     }
 
-    private func imageRect(item: TimelineSemanticProjection.Item, scale: TimelineSemanticScale, asset: TimelineAssetSummary) -> CGRect {
-        guard scale == .natural else { return item.frame }
-        return TimelineThumbnailGeometry.renderedImageRect(in: item.frame.size, aspectRatio: asset.aspectRatio, naturalAspectProgress: 1)
-            .offsetBy(dx: item.frame.minX, dy: item.frame.minY)
+    private func imageRect(item: TimelineSemanticProjection.Item, scale _: TimelineSemanticScale, asset _: TimelineAssetSummary) -> CGRect {
+        item.frame
     }
 
     private func radius(_ scale: TimelineSemanticScale) -> CGFloat {
-        scale == .square ? 0 : scale == .natural ? DesignMetrics.compactCornerRadius : DesignMetrics.defaultCornerRadius
+        scale.isAssets ? 0 : DesignMetrics.defaultCornerRadius
     }
 
     private func placeholderCaption(for item: TimelineSemanticProjection.Item, scale: TimelineSemanticScale) -> RemmichCoverPlaceholder.Caption? {
@@ -2627,14 +2625,11 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         return (target, image ?? cachedImage(asset: asset, frame: projection.items[index].frame))
     }
 
-    func dismissalTarget(assetID: String, aspectRatio: Double) -> AssetViewerDismissalTarget? {
+    func dismissalTarget(assetID: String, aspectRatio _: Double) -> AssetViewerDismissalTarget? {
         guard scale.isAssets, let projection, let item = projection.items.first(where: { $0.id == assetID }),
               item.frame.intersects(collection.bounds) else { return nil }
-        let fitted = scale == .natural
-            ? TimelineThumbnailGeometry.renderedImageRect(in: item.frame.size, aspectRatio: aspectRatio, naturalAspectProgress: 1)
-            : CGRect(origin: .zero, size: item.frame.size)
-        let frame = collection.convert(fitted.offsetBy(dx: item.frame.minX, dy: item.frame.minY), to: nil)
-        return AssetViewerDismissalTarget(imageFrame: frame, cornerRadius: radius(scale), fillsFrame: scale == .square)
+        let frame = collection.convert(item.frame, to: nil)
+        return AssetViewerDismissalTarget(imageFrame: frame, cornerRadius: radius(scale), fillsFrame: true)
     }
 
     func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {

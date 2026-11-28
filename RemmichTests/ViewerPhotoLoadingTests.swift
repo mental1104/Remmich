@@ -37,6 +37,32 @@ struct ViewerPhotoLoadingTests {
         #expect(fixture.loader.urls.count == 2)
     }
 
+    /// The real View keeps its pending preview when the independent original request starts.
+    @Test(arguments: [false, true])
+    func originalUpgradeDoesNotCancelPreviewOrAllowALatePreviewDowngrade(_ originalFirst: Bool) async throws {
+        let gate = PhotoDeliveryGate()
+        let fixture = try await makeFixture(gate: gate)
+        defer { fixture.close() }
+        try await waitUntil { fixture.loader.urls.count == 1 }
+        fixture.state.requestID = 1
+        try await waitUntil { fixture.loader.urls.contains { $0.lastPathComponent == "original" } }
+        #expect(fixture.loader.cancelledPaths.isEmpty)
+        #expect(fixture.loader.urls.filter { $0.lastPathComponent == "thumbnail" }.count == 1)
+        if originalFirst {
+            await gate.release("original")
+            try await waitUntil { fixture.state.metadata.last?.source == .original }
+            await gate.release("thumbnail")
+            try await waitUntil { fixture.loader.completedCount == 2 }
+            #expect(fixture.state.metadata.last?.source == .original)
+        } else {
+            await gate.release("thumbnail")
+            try await waitUntil { fixture.state.metadata.last?.source == .preview }
+            #expect(fixture.loader.completedCount == 1)
+            await gate.release("original")
+            try await waitUntil { fixture.state.metadata.last?.source == .original }
+        }
+    }
+
     /// 展示预览失败仍保留已有缩略图；edited查询变化不能绕过失败fixture或引入自动原片回退。
     @Test func unavailablePreviewKeepsTheThumbnailWithoutFetchingOriginal() async throws {
         let fixture = try await makeFixture(failsPreview: true)
@@ -75,7 +101,9 @@ struct ViewerPhotoLoadingTests {
     }
 
     /// selected控制预载角色，failsPreview模拟失败，revision固定源版本；返回真实UIKit宿主及局部媒体loader。
-    private func makeFixture(selected: Bool = true, failsPreview: Bool = false, revision: Date = .distantPast) async throws -> PhotoFixture {
+    private func makeFixture(selected: Bool = true, failsPreview: Bool = false, revision: Date = .distantPast,
+                             gate: PhotoDeliveryGate? = nil) async throws -> PhotoFixture
+    {
         try await waitUntil { UIApplication.shared.connectedScenes.contains { $0 is UIWindowScene } }
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         func image(width: CGFloat, height: CGFloat) -> UIImage {
@@ -89,7 +117,7 @@ struct ViewerPhotoLoadingTests {
         let thumbnail = image(width: 8, height: 6)
         let loader = try PhotoDataLoader(preview: #require(image(width: 24, height: 18).pngData()),
                                          original: #require(image(width: 64, height: 48).pngData()),
-                                         failsPreview: failsPreview)
+                                         failsPreview: failsPreview, gate: gate)
         let media = MediaLibraryController(imageDataLoader: loader)
         let session = AccountSession(apiURL: URL(string: "https://viewer.invalid/api")!, accessToken: "test",
                                      userID: UUID().uuidString, userEmail: "test@example.com", name: "Test",
@@ -125,6 +153,7 @@ private struct PhotoFixture {
         window.isHidden = true
         window.rootViewController = nil
         media.clearAll()
+        loader.releasePending()
     }
 }
 
@@ -164,11 +193,23 @@ private final class PhotoDataLoader: DataLoading, @unchecked Sendable {
     private let preview: Data
     private let original: Data
     private let failsPreview: Bool
+    private let gate: PhotoDeliveryGate?
+    private var cancelled: [String] = []
 
-    init(preview: Data, original: Data, failsPreview: Bool) {
+    init(preview: Data, original: Data, failsPreview: Bool, gate: PhotoDeliveryGate? = nil) {
         self.preview = preview
         self.original = original
         self.failsPreview = failsPreview
+        self.gate = gate
+    }
+
+    var cancelledPaths: [String] {
+        lock.withLock { cancelled }
+    }
+
+    func releasePending() {
+        guard let gate else { return }
+        Task { await gate.releaseAll() }
     }
 
     var urls: [URL] {
@@ -188,6 +229,9 @@ private final class PhotoDataLoader: DataLoading, @unchecked Sendable {
         lock.withLock { requests.append(url) }
         let work = Task {
             await Task.yield()
+            if let gate {
+                await gate.wait(url.lastPathComponent)
+            }
             guard !Task.isCancelled else { return }
             if failsPreview, URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(.init(name: "size", value: "preview")) == true {
                 completion(URLError(.notConnectedToInternet))
@@ -199,17 +243,47 @@ private final class PhotoDataLoader: DataLoading, @unchecked Sendable {
             }
             lock.withLock { completed += 1 }
         }
-        return PhotoLoadCancellation(task: work)
+        return PhotoLoadCancellation(task: work, onCancel: { [self] in lock.withLock { cancelled.append(url.lastPathComponent) } })
     }
 }
 
 private final class PhotoLoadCancellation: Nuke.Cancellable, @unchecked Sendable {
     let task: Task<Void, Never>
-    init(task: Task<Void, Never>) {
+    let onCancel: @Sendable () -> Void
+    init(task: Task<Void, Never>, onCancel: @escaping @Sendable () -> Void) {
         self.task = task
+        self.onCancel = onCancel
     }
 
     func cancel() {
+        onCancel()
         task.cancel()
+    }
+}
+
+private actor PhotoDeliveryGate {
+    private var opened = Set<String>()
+    private var allOpen = false
+    private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    func wait(_ path: String) async {
+        guard !allOpen, !opened.contains(path) else { return }
+        await withCheckedContinuation { waiting[path, default: []].append($0) }
+    }
+
+    func release(_ path: String) {
+        opened.insert(path)
+        for continuation in waiting.removeValue(forKey: path) ?? [] {
+            continuation.resume()
+        }
+    }
+
+    func releaseAll() {
+        allOpen = true
+        let pending = waiting.values.flatMap(\.self)
+        waiting.removeAll()
+        for continuation in pending {
+            continuation.resume()
+        }
     }
 }

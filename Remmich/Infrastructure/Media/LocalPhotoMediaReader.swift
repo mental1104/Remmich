@@ -104,6 +104,9 @@ nonisolated struct LocalPhotoMediaRequest: Sendable {
     /// expected限定当前源版本，targetPixels为界面像素，options由展示策略允许iCloud；任意线程多次result由上层gate收束，nil表示未启动。
     func requestImage(for expected: LocalPhotoIdentity, targetPixels: MediaPixelSize, options: PHImageRequestOptions,
                       result: @escaping @Sendable (LocalPhotoImageDelivery) -> Void) -> LocalPhotoMediaRequest?
+    /// The caller has just prepared the current observation asynchronously; production must not fetch PHAsset here.
+    func requestPreparedImage(for expected: LocalPhotoIdentity, targetPixels: MediaPixelSize, options: PHImageRequestOptions,
+                              result: @escaping @Sendable (LocalPhotoImageDelivery) -> Void) -> LocalPhotoMediaRequest?
     func requestThumbnailImage(for expected: LocalPhotoIdentity, targetPixels: MediaPixelSize, options: PHImageRequestOptions,
                                result: @escaping @Sendable (LocalPhotoImageDelivery) -> Void) -> LocalPhotoMediaRequest?
     /// expected仅普通video，options限定current/Photos；result可在任意线程迟到，nil句柄表示未启动系统请求。
@@ -119,6 +122,12 @@ extension LocalPhotoMediaRequesting {
     func prepareObservation(for localIdentifier: String) async throws -> LocalPhotoMediaObservation? {
         try Task.checkCancellation()
         return observation(for: localIdentifier)
+    }
+
+    func requestPreparedImage(for expected: LocalPhotoIdentity, targetPixels: MediaPixelSize, options: PHImageRequestOptions,
+                              result: @escaping @Sendable (LocalPhotoImageDelivery) -> Void) -> LocalPhotoMediaRequest?
+    {
+        requestImage(for: expected, targetPixels: targetPixels, options: options, result: result)
     }
 
     func requestThumbnailImage(for expected: LocalPhotoIdentity, targetPixels: MediaPixelSize, options: PHImageRequestOptions,
@@ -203,11 +212,7 @@ extension LocalPhotoMediaRequesting {
     {
         try checkContext(validateContext)
         guard targetPixels.width > 0, targetPixels.height > 0 else { return nil }
-        let observation = if acceptsDegraded {
-            try await freshObservation(expected)
-        } else {
-            currentObservation(expected)
-        }
+        let observation = try await freshObservation(expected)
         try checkContext(validateContext)
         guard let before = observation else { return nil }
         let read = PhotoResourceRead<UIImage>()
@@ -233,7 +238,7 @@ extension LocalPhotoMediaRequesting {
                 }
                 let request = acceptsDegraded
                     ? driver.requestThumbnailImage(for: before.identity, targetPixels: targetPixels, options: options, result: receive)
-                    : driver.requestImage(for: before.identity, targetPixels: targetPixels, options: options, result: receive)
+                    : driver.requestPreparedImage(for: before.identity, targetPixels: targetPixels, options: options, result: receive)
                 if let request {
                     read.install(request.cancel)
                 } else {
@@ -242,11 +247,7 @@ extension LocalPhotoMediaRequesting {
             }
             try checkContext(validateContext)
             // 成功或miss都重新观察源；账户失效必须抛错，不能变成nil触发旧账户远端回源。
-            let after = if acceptsDegraded {
-                try await freshObservation(expected)
-            } else {
-                currentObservation(expected)
-            }
+            let after = try await freshObservation(expected)
             try checkContext(validateContext)
             guard after == before else { return nil }
             return value
@@ -572,6 +573,16 @@ nonisolated struct LocalPhotoPreparedMediaObservation: Sendable {
     {
         guard options.version == .current, let asset = observationCache.preparedAsset(for: expected, access: access()) else { return nil }
         return requestImage(asset: asset, targetPixels: targetPixels, options: options, contentMode: .aspectFill, result: result)
+    }
+
+    /// Detail previews and originals reuse the exact asynchronously prepared asset. An invalidated
+    /// access/source epoch is a miss; never perform a synchronous PhotoKit fetch on this path.
+    func requestPreparedImage(for expected: LocalPhotoIdentity, targetPixels: MediaPixelSize, options: PHImageRequestOptions,
+                              result: @escaping @Sendable (LocalPhotoImageDelivery) -> Void) -> LocalPhotoMediaRequest?
+    {
+        guard options.version == .current || options.version == .original,
+              let asset = observationCache.preparedAsset(for: expected, access: access()) else { return nil }
+        return requestImage(asset: asset, targetPixels: targetPixels, options: options, contentMode: .aspectFit, result: result)
     }
 
     /// localIdentifier限定当前设备；权限不足/对象消失不弹框、不请求文件，返回nil供远端显示回退。
