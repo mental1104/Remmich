@@ -526,6 +526,10 @@ private final nonisolated class RoutingOriginChanges: Sendable {
         changes.withLock { $0 }
     }
 
+    var isEmpty: Bool {
+        count == 0
+    }
+
     func record() {
         changes.withLock { $0 += 1 }
     }

@@ -349,6 +349,7 @@ struct ZoomableStillImageView: View {
                     request: request
                 )
             }
+            guard !Task.isCancelled else { return }
             fullResolutionLoadFailed(nil)
         } catch {
             guard !Task.isCancelled else { return }

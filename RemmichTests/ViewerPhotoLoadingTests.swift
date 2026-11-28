@@ -53,6 +53,11 @@ struct ViewerPhotoLoadingTests {
             try await waitUntil { fixture.state.metadata.last?.source == .original }
             await gate.release("thumbnail")
             try await waitUntil { fixture.loader.completedCount == 2 }
+            let previewRequest = try #require(fixture.media.imageRequest(for: MediaLibraryController.viewerPreviewDescriptor(
+                for: fixture.asset, targetPixels: .init(width: 20, height: 20)
+            )))
+            try await waitUntil { fixture.media.pipeline?.cache.cachedImage(for: previewRequest, caches: [.memory]) != nil }
+            await Task.yield()
             #expect(fixture.state.metadata.last?.source == .original)
         } else {
             await gate.release("thumbnail")
