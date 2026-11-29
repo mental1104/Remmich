@@ -529,6 +529,158 @@ final class LivePhotoRoutingAcceptanceUITests: XCTestCase {
 
     /// activate() preserves the running account, launch arguments, preferences and data container.
     /// It can cold-start a stopped app, including the app's normal foreground lifecycle work.
+    /// Explicit user-requested acceptance on the existing signed-in iPad. No fixture/account reset.
+    @MainActor func testLiveExperience01ColdIndexSummary() throws {
+        let app = try activateLiveApp()
+        func openIndex() throws -> XCUIElement {
+            try tapPrimaryTab(identifiers: ["profile-tab"], labels: ["Me", "我的"], in: app)
+            let entry = app.buttons.matching(NSPredicate(format: "label IN %@", ["Library Sync & Index", "图库同步与索引"])).firstMatch
+            XCTAssertTrue(entry.waitForExistence(timeout: 10), "Index entry must be available.")
+            entry.tap()
+            let meter = app.descendants(matching: .any).matching(NSPredicate(format: "label IN %@", ["Library indexing progress", "图库索引进度"])).firstMatch
+            XCTAssertTrue(meter.waitForExistence(timeout: 10), "Index progress must be accessible.")
+            return meter
+        }
+        func indexed(_ meter: XCUIElement) -> Int {
+            guard let raw = meter.value as? String, let start = raw.firstIndex(of: "("), let slash = raw[start...].firstIndex(of: "/") else { return -1 }
+            return Int(raw[raw.index(after: start) ..< slash].compactMap(\.wholeNumberValue).map(String.init).joined()) ?? -1
+        }
+        let warm = try indexed(openIndex())
+        XCTAssertGreaterThan(warm, 0, "Warm index must have a nonzero saved inventory.")
+        XCUIDevice.shared.press(.home)
+        dwell(3)
+        app.terminate()
+        app.activate()
+        try stopForSystemOrAppAlert(in: app)
+        let coldMeter = try openIndex()
+        var samples: [Int] = []
+        for _ in 0 ..< 5 {
+            samples.append(indexed(coldMeter)); dwell(0.25)
+        }
+        attachAnonymous(["warmIndexed=\(warm)", "coldIndexedSamples=\(samples)", "allPositive=\(samples.allSatisfy { $0 > 0 })"], name: "live-experience-cold-index")
+        XCTAssertTrue(samples.allSatisfy { $0 > 0 }, "First exposed cold index and subsequent samples must retain nonzero inventory.")
+    }
+
+    @MainActor func testLiveExperience02PhotosHomeWithoutMemories() throws {
+        let app = try activateLiveApp()
+        try tapPrimaryTab(identifiers: ["photos-tab"], labels: ["Photos", "照片"], in: app)
+        let root = app.descendants(matching: .any).matching(identifier: "photos-root").firstMatch
+        XCTAssertTrue(root.waitForExistence(timeout: 10))
+        let asset = root.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "asset-")).firstMatch
+        XCTAssertTrue(asset.waitForExistence(timeout: 15), "A populated Photos home is required; an empty loading shell is insufficient.")
+        let lane = root.descendants(matching: .any).matching(identifier: "memory-lane").firstMatch
+        let memories = root.descendants(matching: .any).matching(identifier: "library-memories-grid").firstMatch
+        attachAnonymous(["photosHomePopulated=true", "memoryLanePresent=\(lane.exists)", "memoriesGridPresent=\(memories.exists)"], name: "live-experience-home-memories")
+        XCTAssertFalse(lane.exists)
+        XCTAssertFalse(memories.exists)
+    }
+
+    @MainActor func testLiveExperience03GroupedDateSquareImages() throws {
+        let app = try activateLiveApp()
+        try tapPrimaryTab(identifiers: ["photos-tab"], labels: ["Photos", "照片"], in: app)
+        let root = app.descendants(matching: .any).matching(identifier: "photos-root").firstMatch
+        XCTAssertTrue(root.waitForExistence(timeout: 10))
+        let surface = try XCTUnwrap(photoTimelineSurface(in: app, root: root))
+        let groups = app.descendants(matching: .any).matching(NSPredicate(format: "label ENDSWITH %@", " items"))
+        func groupFrame() -> CGRect? {
+            groups.allElementsBoundByIndex.first(where: { element in
+                let count = element.label.split(separator: ",").last?.split(separator: " ").first.flatMap { Int($0) } ?? 0
+                return element.isHittable && count >= 2 && element.frame.width > 70 && element.frame.height > 70 && element.frame.height < app.frame.height * 0.85
+            })?.frame
+        }
+        for _ in 0 ..< 3 where groupFrame() == nil {
+            surface.pinch(withScale: 0.55, velocity: -1)
+            dwell(0.5)
+        }
+        let groupedFrame = try XCTUnwrap(groupFrame(), "A real grouped date cover must be reached.")
+        tapFrame(groupedFrame, in: app)
+        let grid = app.descendants(matching: .any).matching(NSPredicate(format: "identifier IN %@", ["asset-grid-regular", "asset-grid-compact"])).firstMatch
+        for _ in 0 ..< 2 where !grid.exists {
+            if let next = groupFrame() {
+                tapFrame(next, in: app); dwell(0.5)
+            }
+        }
+        XCTAssertTrue(grid.waitForExistence(timeout: 10), "Grouped navigation must reach its scoped asset grid.")
+        let query = grid.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "asset-"))
+        let frames = query.allElementsBoundByIndex.filter { $0.isHittable && $0.frame.width > 20 && $0.frame.height > 20 }.prefix(20).map(\.frame)
+        XCTAssertGreaterThanOrEqual(frames.count, 2, "Need multiple rendered asset hit regions, not just a cover.")
+        let errors = frames.map { abs($0.width - $0.height) }
+        attachAnonymous(["scopedAssetCount=\(frames.count)", "maxSquareErrorPoints=\(errors.max() ?? -1)"], name: "live-experience-date-squares")
+        XCTAssertTrue(errors.allSatisfy { $0 <= 2 }, "Every sampled date-grid asset must have square geometry.")
+        let back = app.buttons.matching(identifier: "timeline-grouped-back").firstMatch
+        if back.exists, back.isHittable {
+            back.tap()
+        }
+    }
+
+    @MainActor func testLiveExperience04AutomaticVideoPlayback() throws {
+        let app = try activateLiveApp()
+        let root = app.descendants(matching: .any).matching(identifier: "videos-root").firstMatch
+        let videoTab = app.buttons.matching(NSPredicate(format: "identifier == %@ OR label IN %@", "videos-tab", ["Videos", "视频"])).firstMatch
+        if !videoTab.exists {
+            try tapPrimaryTab(identifiers: ["photos-tab"], labels: ["Photos", "照片"], in: app)
+            let photos = app.descendants(matching: .any).matching(identifier: "photos-root").firstMatch
+            if let surface = photoTimelineSurface(in: app, root: photos) {
+                surface.swipeDown()
+            }
+        }
+        try tapPrimaryTab(identifiers: ["videos-tab"], labels: ["Videos", "视频"], in: app)
+        XCTAssertTrue(root.waitForExistence(timeout: 10))
+        let videos = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "asset-", ", Video"))
+        func videoFrame() -> CGRect? {
+            videos.allElementsBoundByIndex.first { $0.isHittable && $0.frame.width > 30 }?.frame
+        }
+        for _ in 0 ..< 3 where videoFrame() == nil {
+            if let surface = photoTimelineSurface(in: app, root: root) {
+                surface.pinch(withScale: 2, velocity: 1)
+            }
+            dwell(1)
+        }
+        let frame = try XCTUnwrap(videoFrame(), "A visible real video is required.")
+        tapFrame(frame, in: app)
+        let player = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "asset-viewer-video-player-")).firstMatch
+        XCTAssertTrue(player.waitForExistence(timeout: 15), "Opening a video must present its player automatically.")
+        let viewer = app.descendants(matching: .any).matching(NSPredicate(format: "identifier IN %@", ["asset-viewer-portrait", "asset-viewer-landscape", "asset-viewer-landscape-split"])).firstMatch
+        XCTAssertTrue(viewer.waitForExistence(timeout: 5))
+        let unavailable = viewer.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ OR label CONTAINS %@", "This video is currently unavailable", "此视频目前不可用")).firstMatch
+        var positiveElapsed = false
+        let deadline = Date().addingTimeInterval(40)
+        repeat {
+            let times = viewer.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "[0-9]{1,3}:[0-9]{2}"))
+            if times.isEmpty {
+                tapFrame(viewer.frame, in: app)
+            }
+            positiveElapsed = times.allElementsBoundByIndex.contains { element in
+                let parts = element.label.split(separator: ":").compactMap { Int($0) }
+                return parts.count == 2 && (parts[0] > 0 || parts[1] > 0)
+            }
+            if positiveElapsed || unavailable.exists {
+                break
+            }
+            dwell(0.5)
+        } while Date() < deadline
+        attachAnonymous(["playerPresent=\(player.exists)", "positiveElapsedObserved=\(positiveElapsed)", "unavailableMessagePresent=\(unavailable.exists)", "manualOriginalAction=false"], name: "live-experience-video-playback")
+        XCTAssertFalse(unavailable.exists, "The previously reported unavailable error must not appear in the sampled video.")
+        XCTAssertTrue(positiveElapsed, "Automatic playback must advance beyond zero without a Load Original action.")
+        let close = app.buttons.matching(identifier: "asset-viewer-video-close").firstMatch
+        let back = app.buttons.matching(identifier: "asset-viewer-back").firstMatch
+        if close.exists, close.isHittable {
+            close.tap()
+        } else if back.exists, back.isHittable {
+            back.tap()
+        }
+    }
+
+    @MainActor private func dwell(_ seconds: TimeInterval) {
+        let until = Date().addingTimeInterval(seconds)
+        _ = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in Date() >= until }, object: nil)], timeout: seconds + 1)
+    }
+
+    @MainActor private func tapFrame(_ frame: CGRect, in app: XCUIApplication) {
+        let origin = app.frame.origin
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX - origin.x, dy: frame.midY - origin.y)).tap()
+    }
+
     @MainActor private func activateLiveApp() throws -> XCUIApplication {
         let app = XCUIApplication(bundleIdentifier: Self.bundleIdentifier)
         app.activate()
