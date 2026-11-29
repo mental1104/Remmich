@@ -36,6 +36,7 @@
 
         private init(scenario: Scenario, run: UUID) {
             self.scenario = scenario; self.run = run
+            idleLease.acquire()
             write(state: "starting")
             timeout = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(120))
