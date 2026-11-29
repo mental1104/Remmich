@@ -2213,6 +2213,19 @@ struct AssetViewerView: View {
         }
     }
 
+    /// The gesture reuses the exact pixels already owned by this selected viewer.
+    /// A Photos preview may deliberately disable Nuke memory reads until source validation;
+    /// that is not a reason to redraw the entire SwiftUI pager for every pan update.
+    private func dismissalTransitionImage(for asset: TimelineAssetSummary, targetPixels: MediaPixelSize) -> UIImage? {
+        if let current = displayedShareImage, current.assetID == asset.id, current.revision == asset.thumbnailRevision {
+            return current.image
+        }
+        if asset.id == route.selectedAsset.id, asset.thumbnailRevision == route.selectedAsset.thumbnailRevision, let sourceImage {
+            return sourceImage
+        }
+        return media.cachedViewerTransitionImage(for: asset, targetPixels: targetPixels)
+    }
+
     /// The real pan handler and opt-in runtime check share the same incremental update.
     private func updateViewerDismissalDrag(translation: CGSize, startLocation: CGPoint,
                                            viewportSize: CGSize, viewerRect: CGRect, mediaRect: CGRect)
@@ -2232,7 +2245,7 @@ struct AssetViewerView: View {
         if dismissalDragTranslation.height == 0 {
             if let asset = session.selectedAsset,
                asset.mediaKind != .video,
-               let transitionImage = media.cachedViewerTransitionImage(
+               let transitionImage = dismissalTransitionImage(
                    for: asset,
                    targetPixels: MediaPixelSize(
                        width: Int(max(1, viewportSize.width * displayScale)),
@@ -2520,7 +2533,7 @@ struct AssetViewerView: View {
         if isMemoryViewer,
            !nativeDismissalController.isActive,
            asset.mediaKind != .video,
-           let transitionImage = media.cachedViewerTransitionImage(
+           let transitionImage = dismissalTransitionImage(
                for: asset,
                targetPixels: MediaPixelSize(
                    width: Int(max(1, viewportSize.width * displayScale)),
