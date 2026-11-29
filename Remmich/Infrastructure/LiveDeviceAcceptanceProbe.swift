@@ -115,6 +115,24 @@
             evaluateVideo()
         }
 
+        func videoSourceSelected(_ origin: MediaReadOrigin) {
+            guard scenario == .video, !finished else { return }
+            observations["videoSource"] = origin == .devicePhotos ? "PhotoKit" : "ImmichOrCache"
+        }
+
+        func videoError(_ error: any Error, stage: String) {
+            guard scenario == .video, !finished else { return }
+            var chain: [[String: Any]] = []
+            var current: NSError? = error as NSError
+            while let value = current, chain.count < 5 {
+                chain.append(["domain": value.domain, "code": value.code])
+                current = value.userInfo[NSUnderlyingErrorKey] as? NSError
+            }
+            // Codes only: no filenames, media identifiers, URLs or NSError userInfo.
+            observations[stage + "ErrorCodes"] = chain
+            write(state: "observingVideoFailure")
+        }
+
         func video(position: Double, duration: Double, failed: Bool) {
             guard scenario == .video, !finished else { return }
             maximumVideoPosition = max(maximumVideoPosition, position.isFinite ? position : 0)
@@ -176,8 +194,9 @@
                     }
                 } catch { observations["snapshotWriteFailed"] = true }
             }
-            observations["passed"] = passed
-            write(state: passed ? "passed" : "failed")
+            observations["appWindowCaptured"] = captured
+            observations["passed"] = passed && captured
+            write(state: passed && captured ? "passed" : "failed")
         }
 
         private func write(state: String) {

@@ -214,6 +214,9 @@ final class VideoPlaybackSession {
             if let revision {
                 media.recordVideoMediaOrigin(selectedOrigin, assetID: assetID, revision: revision)
             }
+            #if DEBUG
+                LiveDeviceAcceptanceProbe.current?.videoSourceSelected(selectedOrigin)
+            #endif
             applyNowPlayingMetadata(to: item)
             item.preferredForwardBufferDuration = 10
             playerItem = item
@@ -697,6 +700,9 @@ final class VideoPlaybackSession {
             guard accepts(generation: generation) else { return }
             metadata = loadedMetadata
         } catch {
+            #if DEBUG
+                LiveDeviceAcceptanceProbe.current?.videoError(error, stage: "metadata")
+            #endif
             let assetPrefix = assetID.prefix(8)
             Self.logger.error(
                 "Video metadata failed asset=\(assetPrefix, privacy: .private) error=\(error.localizedDescription, privacy: .public)"
@@ -705,6 +711,11 @@ final class VideoPlaybackSession {
     }
 
     private func fail(_ error: any Error, generation: Int) {
+        #if DEBUG
+            if accepts(generation: generation) {
+                LiveDeviceAcceptanceProbe.current?.videoError(error, stage: "playback")
+            }
+        #endif
         guard let failure = Self.normalizedFailure(for: error) else { return }
         fail(failure, generation: generation)
     }
