@@ -5,6 +5,26 @@ import Testing
 
 @Suite("Metadata-only full Photos reconciliation", .serialized)
 @MainActor struct LocalPhotoDisplayReconcilerTests {
+    @Test func fullBatchOfAliasesKeepsOneCanonicalEvidenceDigestAndReusesCompletedProofs() async throws {
+        let ids = (0 ..< 64).map { "alias-\($0)" }
+        let fixture = try ReconciliationFixture(ids: ids)
+        defer { fixture.cleanup() }
+        fixture.remote.events = try [reconciliationMarker(fixture.assetID, cloud: "cloud-" + ids[0])]
+            + (ids.dropFirst().map { try reconciliationOrigin(fixture.assetID, cloud: "cloud-" + $0) })
+        try await #require(fixture.worker.run(scope: fixture.scope, remote: fixture.remote, validateContext: {})).value
+        let rows = try await fixture.store.localWork(localIDs: ids, scope: fixture.scope)
+        #expect(rows.count == 64 && rows.allSatisfy { $0.result == .matched })
+        #expect(Set(rows.map(\.evidenceHash)).count == 1)
+        let assetReads = fixture.remote.assetReads
+        fixture.remote.events.reverse()
+        try await #require(fixture.worker.run(scope: fixture.scope, remote: fixture.remote, validateContext: {})).value
+        let restored = try await fixture.store.localWork(localIDs: ids, scope: fixture.scope)
+        #expect(Set(restored.map(\.evidenceHash)) == Set(rows.map(\.evidenceHash)))
+        #expect(fixture.remote.assetReads == assetReads && fixture.worker.progress.matchedLocal == 64)
+        let links = try await fixture.store.aliasLinks(localIDs: ids, scope: fixture.scope, access: .full)
+        #expect(links.count == 64)
+    }
+
     @Test func completeDictionaryPrecedesPhotosAndEveryLocalItemHasAnHonestResult() async throws {
         let fixture = try ReconciliationFixture(ids: ["matched", "missing-cloud", "missing-server"])
         defer { fixture.cleanup() }
