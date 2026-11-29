@@ -16,6 +16,23 @@ struct ViewerVideoSurface: View {
         )
         .accessibilityLabel("Video player")
         .accessibilityIdentifier("asset-viewer-video-player-\(session.assetID)")
+        .onChange(of: session.timelineState) { _, timeline in
+            #if DEBUG
+                let failed = if case .failed = session.phase {
+                    true
+                } else {
+                    false
+                }
+                LiveDeviceAcceptanceProbe.current?.video(position: timeline.positionSeconds, duration: timeline.durationSeconds, failed: failed)
+            #endif
+        }
+        .onChange(of: session.phase) { _, phase in
+            #if DEBUG
+                if case .failed = phase {
+                    LiveDeviceAcceptanceProbe.current?.video(position: 0, duration: 0, failed: true)
+                }
+            #endif
+        }
     }
 }
 
@@ -84,6 +101,9 @@ struct ViewerVideoControllerHost: UIViewControllerRepresentable {
             ) { [weak self] controller, _ in
                 Task { @MainActor [weak self] in
                     self?.readyForDisplayChanged(controller.isReadyForDisplay)
+                    #if DEBUG
+                        LiveDeviceAcceptanceProbe.current?.videoDisplayReady(controller.isReadyForDisplay)
+                    #endif
                 }
             }
         }

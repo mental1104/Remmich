@@ -642,6 +642,13 @@ struct TimelineAssetThumbnail: View {
                         scopedTransitionContext.runtime.imageLoaded($0.image, asset: asset, scope: scopedTransitionContext.scope)
                     }
                     imageLoaded($0.image)
+                    #if DEBUG
+                        if scopedTransitionContext != nil {
+                            LiveDeviceAcceptanceProbe.current?.scopedImageDelivered(id: asset.id)
+                        } else {
+                            LiveDeviceAcceptanceProbe.current?.homeImageDelivered(id: asset.id)
+                        }
+                    #endif
                 }
             )
             .frame(width: proxy.size.width, height: proxy.size.height)
@@ -668,7 +675,14 @@ struct TimelineAssetThumbnail: View {
                     }
                 }
             }
-            .onAppear { visibilityChanged(asset.id, descriptor) }
+            .onAppear {
+                visibilityChanged(asset.id, descriptor)
+                #if DEBUG
+                    if scopedTransitionContext != nil {
+                        LiveDeviceAcceptanceProbe.current?.scopedTile(id: asset.id, frame: proxy.frame(in: .global))
+                    }
+                #endif
+            }
             .onDisappear { visibilityChanged(asset.id, nil) }
             .onScrollVisibilityChange(threshold: 0.5) { visible in
                 viewportChanged(asset, visible)

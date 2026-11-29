@@ -12,9 +12,27 @@ struct MyView: View {
     let sessionController: AppSessionController?
     @State private var showsBackup = false
     @State private var showsPartners = false
+    #if DEBUG
+        @State private var showsAcceptanceIndex = false
+    #endif
 
     /// 页面只呈现入口；备份和匹配仍由Media中的共享实例负责生命周期。
     var body: some View {
+        #if DEBUG
+            content.navigationDestination(isPresented: $showsAcceptanceIndex) {
+                settings(initialPage: .index)
+            }
+            .task {
+                if LiveDeviceAcceptanceProbe.current?.claimNavigation(.cache) == true {
+                    showsAcceptanceIndex = true
+                }
+            }
+        #else
+            content
+        #endif
+    }
+
+    private var content: some View {
         List {
             Section {
                 HStack(spacing: 16) {

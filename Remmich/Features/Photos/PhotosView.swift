@@ -775,6 +775,23 @@ struct PhotosView: View {
                     media.beginTimelineContentPresentation(contentName)
                 }
             }
+            .task(id: liveAcceptanceRevision) {
+                #if DEBUG
+                    guard isTabContentActivated, let probe = LiveDeviceAcceptanceProbe.current,
+                          let assets = semanticCatalog?.assets, !assets.isEmpty else { return }
+                    if probe.scenario == .day, tabDestination == .photos {
+                        let groups = Dictionary(grouping: assets, by: { TimelineCaptureDay(capturedAt: $0.timelineLocalDate) })
+                        if let asset = assets.first(where: { (groups[TimelineCaptureDay(capturedAt: $0.timelineLocalDate)]?.count ?? 0) >= 4 }), probe.claimNavigation(.day) {
+                            selectRoute(.day(semanticBucketID(for: asset), TimelineCaptureDay(capturedAt: asset.timelineLocalDate)), representativeAssetID: asset.id)
+                        }
+                    } else if probe.scenario == .video, tabDestination == .videos,
+                              let asset = assets.first(where: { $0.mediaKind == .video && (1000 ... 15000).contains($0.durationMilliseconds ?? 0) }) ?? assets.first(where: { $0.mediaKind == .video }), probe.claimNavigation(.video)
+                    {
+                        presentViewer(AssetViewerRoute(selectedAsset: asset, initialAssets: assets,
+                                                       origin: .timeline(bucketID: semanticBucketID(for: asset), contentName: contentName)))
+                    }
+                #endif
+            }
             .task(id: isTabContentActivated) {
                 guard isTabContentActivated else { return }
                 if let loadTimeline {
@@ -908,6 +925,15 @@ struct PhotosView: View {
             .overlay(alignment: .bottomTrailing) {
                 rangeUITestControls
             }
+    }
+
+    private var liveAcceptanceRevision: String? {
+        #if DEBUG
+            guard LiveDeviceAcceptanceProbe.current != nil, isTabContentActivated else { return nil }
+            return "\(tabDestination):\(semanticCatalog?.assets.count ?? 0)"
+        #else
+            return nil
+        #endif
     }
 
     private var rangePresentation: some View {
@@ -2229,6 +2255,11 @@ private struct TimelineMemoryLane: View {
         .frame(maxWidth: .infinity)
         .ignoresSafeArea(.container, edges: .horizontal)
         .accessibilityIdentifier("memory-lane")
+        .onAppear {
+            #if DEBUG
+                LiveDeviceAcceptanceProbe.current?.memoryLaneMounted()
+            #endif
+        }
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .global)
         } action: { frame in

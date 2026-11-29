@@ -1179,6 +1179,9 @@ final class LibraryIndexController {
             indexedVideoCount = summary.videos
             expectedAssetCount = summary.expected
             lastUpdatedAt = summary.updatedAt
+            #if DEBUG
+                LiveDeviceAcceptanceProbe.current?.cacheRestored(namespace: nextScope.cacheNamespace, count: summary.indexed)
+            #endif
         }
         albumIndex.configure(scope: nextScope)
         collections.configure(scope: nextScope)

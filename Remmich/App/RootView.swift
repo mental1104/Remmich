@@ -43,6 +43,9 @@ struct RootView: View {
             LoadingStateView(isLoading: loadingLabel != nil, label: loadingLabel ?? "Loading library")
         }
         .task {
+            #if DEBUG
+                _ = LiveDeviceAcceptanceProbe.current
+            #endif
             guard scenePhase != .background else { return }
             await controller.start()
             LibraryBackgroundSyncCoordinator.shared.scheduleNextSync()

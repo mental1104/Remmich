@@ -1360,6 +1360,12 @@ struct AccountSettingsView: View {
                 )
                 VStack(spacing: 0) {
                     statistic("Indexed assets", libraryIndex.indexedAssetCount.formatted())
+                        .onAppear {
+                            #if DEBUG
+                                LiveDeviceAcceptanceProbe.current?.indexPresented(namespace: MediaAccountScope(session: session).cacheNamespace,
+                                                                                  count: libraryIndex.indexedAssetCount, expected: libraryIndex.expectedAssetCount)
+                            #endif
+                        }
                     statistic("Photos", libraryIndex.indexedPhotoCount.formatted())
                     statistic("Videos", libraryIndex.indexedVideoCount.formatted())
                     statistic("Index database", libraryIndex.storageReport.featureStorage["timeline"].map { ByteCountFormatter.string(fromByteCount: $0.bytes, countStyle: .file) } ?? "—")

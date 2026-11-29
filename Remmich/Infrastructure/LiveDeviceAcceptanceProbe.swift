@@ -1,0 +1,181 @@
+#if DEBUG
+    import Foundation
+    import UIKit
+
+    /// Opt-in self-inspection of this App's own normal views and media session only.
+    /// No UI-event injection, system automation, fixture account or HTTP control endpoint.
+    @MainActor final class LiveDeviceAcceptanceProbe {
+        enum Scenario: String { case cache, home, day, video }
+        static let current: LiveDeviceAcceptanceProbe? = {
+            let args = ProcessInfo.processInfo.arguments
+            guard let flag = args.firstIndex(of: "-remmich-live-acceptance"), args.indices.contains(flag + 1),
+                  let scenario = Scenario(rawValue: args[flag + 1]),
+                  let runFlag = args.firstIndex(of: "-remmich-live-run"), args.indices.contains(runFlag + 1),
+                  let run = UUID(uuidString: args[runFlag + 1]),
+                  !args.contains("-ui-testing-signed-in"), !args.contains("-ui-testing-signed-out") else { return nil }
+            return .init(scenario: scenario, run: run)
+        }()
+
+        let scenario: Scenario
+        private let run: UUID
+        private let startedAt = Date()
+        private var finished = false
+        private var completing = false
+        private var driven = false
+        private var cacheRestores: [String: Int] = [:]
+        private var measurements: [String: CGRect] = [:]
+        private var delivered: Set<String> = []
+        private var memoryMounts = 0
+        private var readyForVideoDisplay = false
+        private var maximumVideoPosition = 0.0
+        private var observations: [String: Any] = [:]
+        private var timeout: Task<Void, Never>?
+        private let reportURL = URL.documentsDirectory.appendingPathComponent("remmich-live-acceptance.json")
+
+        private init(scenario: Scenario, run: UUID) {
+            self.scenario = scenario; self.run = run
+            write(state: "starting")
+            timeout = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(120))
+                guard !Task.isCancelled, let self, !finished else { return }
+                observations["failure"] = "viewOrMediaDidNotComplete"
+                finish(passed: false)
+            }
+        }
+
+        func claimNavigation(_ expected: Scenario) -> Bool {
+            guard scenario == expected, !driven, !finished else { return false }
+            driven = true; observations["navigationRequested"] = true
+            write(state: "openingView")
+            return true
+        }
+
+        func cacheRestored(namespace: String, count: Int) {
+            guard scenario == .cache, cacheRestores[namespace] == nil else { return }
+            cacheRestores[namespace] = count
+        }
+
+        func indexPresented(namespace: String, count: Int, expected: Int) {
+            guard scenario == .cache, !finished, !completing else { return }
+            observations["firstPresentedIndexedCount"] = count
+            observations["firstPresentedExpectedCount"] = expected
+            observations["cachedCountBeforeView"] = cacheRestores[namespace] ?? -1
+            observations["cacheRestoredBeforeView"] = cacheRestores[namespace] != nil
+            completeAfterLayout(passed: count > 0 && cacheRestores[namespace].map { $0 > 0 } == true)
+        }
+
+        func memoryLaneMounted() {
+            guard scenario == .home, !finished else { return }
+            memoryMounts += 1
+        }
+
+        func homeImageDelivered(id: String) {
+            guard scenario == .home, !finished else { return }
+            delivered.insert(id)
+            observations["deliveredHomeImages"] = delivered.count
+            guard delivered.count >= 3 else { return }
+            completeAfterLayout(passed: true)
+        }
+
+        func scopedTile(id: String, frame: CGRect) {
+            guard scenario == .day, !finished, frame.width > 20, frame.height > 20,
+                  let window = window(), frame.intersects(window.bounds), measurements.count < 20 || measurements[id] != nil else { return }
+            measurements[id] = frame
+            evaluateDay()
+        }
+
+        func scopedImageDelivered(id: String) {
+            guard scenario == .day, !finished else { return }
+            delivered.insert(id)
+            evaluateDay()
+        }
+
+        private func evaluateDay() {
+            let visible = measurements.filter { delivered.contains($0.key) }
+            observations["scopedVisibleDecodedImages"] = visible.count
+            guard visible.count >= 4 else { write(state: "waitingForScopedImages"); return }
+            let error = visible.values.map { abs($0.width - $0.height) }.max() ?? .infinity
+            observations["maximumSquareErrorPoints"] = error
+            observations["sampledSizes"] = visible.values.map { [Double($0.width), Double($0.height)] }
+            completeAfterLayout(passed: error <= 2)
+        }
+
+        func videoDisplayReady(_ ready: Bool) {
+            guard scenario == .video, !finished else { return }
+            readyForVideoDisplay = readyForVideoDisplay || ready
+            evaluateVideo()
+        }
+
+        func video(position: Double, duration: Double, failed: Bool) {
+            guard scenario == .video, !finished else { return }
+            maximumVideoPosition = max(maximumVideoPosition, position.isFinite ? position : 0)
+            observations["videoDurationSeconds"] = duration.isFinite ? duration : 0
+            observations["videoFailed"] = failed
+            if failed {
+                completeAfterLayout(passed: false)
+            } else {
+                evaluateVideo()
+            }
+        }
+
+        private func evaluateVideo() {
+            observations["firstFrameReadyForDisplay"] = readyForVideoDisplay
+            observations["maximumPlaybackPositionSeconds"] = maximumVideoPosition
+            observations["manualOriginalAction"] = false
+            if readyForVideoDisplay, maximumVideoPosition >= 1 {
+                completeAfterLayout(passed: true)
+            } else {
+                write(state: "waitingForVideoFrameAndProgress")
+            }
+        }
+
+        private func completeAfterLayout(passed: Bool) {
+            guard !finished, !completing else { return }
+            completing = true
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(700))
+                guard let self, !finished else { return }
+                observations["homeMemoryLaneMounts"] = memoryMounts
+                finish(passed: passed && (scenario != .home || memoryMounts == 0))
+            }
+        }
+
+        private func window() -> UIWindow? {
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                .filter { $0.activationState == .foregroundActive }
+                .flatMap(\.windows).first { $0.isKeyWindow && !$0.isHidden }
+        }
+
+        private func finish(passed: Bool) {
+            guard !finished else { return }
+            finished = true; timeout?.cancel()
+            if let window = window() {
+                let renderer = UIGraphicsImageRenderer(bounds: window.bounds)
+                let image = renderer.image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
+                let name = "remmich-live-acceptance-\(scenario.rawValue).png"
+                do {
+                    if let data = image.pngData() {
+                        let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+                        try data.write(to: cache.appendingPathComponent(name), options: .atomic)
+                        observations["appWindowImageRelativePath"] = "Library/Caches/" + name
+                        observations["appWindowImage"] = name
+                    }
+                } catch { observations["snapshotWriteFailed"] = true }
+            }
+            observations["passed"] = passed
+            write(state: passed ? "passed" : "failed")
+        }
+
+        private func write(state: String) {
+            var payload = observations
+            payload["version"] = 1; payload["scenario"] = scenario.rawValue
+            payload["run"] = run.uuidString; payload["state"] = state
+            payload["startedAt"] = startedAt.timeIntervalSince1970
+            payload["recordedAt"] = Date().timeIntervalSince1970
+            payload["method"] = "appOwnedNavigationAndRuntimeObservation"
+            payload["systemUIAutomationUsed"] = false
+            guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return }
+            try? data.write(to: reportURL, options: .atomic)
+        }
+    }
+#endif

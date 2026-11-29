@@ -376,7 +376,14 @@ struct AppShellView: View {
             }
         }
         .onChange(of: media.photoBackupAlbumSync.state.mappings) { _, _ in media.photoBackupAlbumAutomation.contentsChanged() }
-        .onAppear { media.logShellPresented() }
+        .onAppear {
+            media.logShellPresented()
+            #if DEBUG
+                if let probe = LiveDeviceAcceptanceProbe.current {
+                    tabSelectionState.selection = probe.scenario == .cache ? .account : probe.scenario == .video ? .videos : .photos
+                }
+            #endif
+        }
         .onChange(of: media.photoBackups.backgroundAutomaticEnabled) { _, _ in
             // 冷恢复或明确修改同意后更新原系统请求；不会移动已排请求的最早日期。
             LibraryBackgroundSyncCoordinator.shared.scheduleNextSync()
