@@ -47,6 +47,7 @@
         }
 
         struct DetailActions {
+            let id: UUID
             let toggle: () -> Void
             let drag: (CGSize) -> Bool
             let cancel: () -> Void
@@ -64,32 +65,38 @@
 
         func detailMounted(_ actions: DetailActions) {
             guard scenario == .details, !finished else { return }
+            detailOpeningDone = false
+            detailImageReady = false
             detailActions = actions
             detailEvent("viewerMounted")
         }
 
-        func detailInteractiveReady() {
-            guard scenario == .details, !finished else { return }
+        func detailInteractiveReady(id: UUID) {
+            guard scenario == .details, !finished, detailActions?.id == id else { return }
             detailOpeningDone = true
             detailEvent("openingInputReady")
         }
 
-        func detailOpeningFinished() {
-            guard scenario == .details, !finished else { return }
+        func detailOpeningFinished(id: UUID) {
+            guard scenario == .details, !finished, detailActions?.id == id else { return }
             detailOpeningDone = true
             detailEvent("openingAnimationFinished")
         }
 
-        func detailImageDelivered() {
-            guard scenario == .details, !finished, !detailImageReady else { return }
+        func detailImageDelivered(id: UUID) {
+            guard scenario == .details, !finished, detailActions?.id == id, !detailImageReady else { return }
             detailImageReady = true
             detailEvent("selectedImageDelivered")
         }
 
-        func detailDisappeared() {
+        func detailDisappeared(id: UUID) {
             guard scenario == .details, !finished else { return }
-            detailActions = nil
-            detailEvent("viewerRemoved")
+            if detailActions?.id == id {
+                detailActions = nil
+                detailEvent("viewerRemoved")
+            } else {
+                detailEvent("retiredViewerRemoved")
+            }
         }
 
         func detailPreviewReady() {
@@ -140,23 +147,27 @@
                 guard let self else { return }
                 do {
                     try await Task.sleep(for: .seconds(2))
-                    for iteration in 0 ..< 2 {
+                    let fastReopen = ProcessInfo.processInfo.arguments.contains("-remmich-detail-fast-reopen")
+                    let cycles = fastReopen ? 6 : 2
+                    observations["fastReopenEnabled"] = fastReopen
+                    observations["touchDeliveryTested"] = false
+                    for iteration in 0 ..< cycles {
+                        let previousViewer = detailActions?.id
                         detailOpeningDone = false; detailImageReady = false
                         try await detailWait {
-                            guard detailActions == nil else { return true }
                             let before = Date()
                             guard open() else { return false }
                             detailEvent("openAction-\(iteration)", duration: Date().timeIntervalSince(before) * 1000)
                             return true
                         }
-                        try await detailWait { detailActions != nil && detailOpeningDone && detailImageReady }
+                        try await detailWait { detailActions != nil && detailActions?.id != previousViewer && detailOpeningDone && detailImageReady }
                         guard let actions = detailActions else { throw CancellationError() }
-                        for _ in 0 ..< 2 {
+                        for _ in 0 ..< (fastReopen ? 0 : 2) {
                             let before = Date(); actions.toggle()
                             detailEvent("toggleChrome", duration: Date().timeIntervalSince(before) * 1000)
                             try await Task.sleep(for: .milliseconds(250))
                         }
-                        if iteration == 0 {
+                        if iteration == 0, !fastReopen {
                             var nativeSteps = 0
                             for step in 1 ... 12 {
                                 let before = Date()
@@ -175,9 +186,15 @@
                             }
                         }
                         let before = Date(); actions.close()
-                        detailEvent(iteration == 0 ? "completePanReturn" : "backAction", duration: Date().timeIntervalSince(before) * 1000)
-                        try await detailWait { detailActions == nil }
-                        try await Task.sleep(for: .milliseconds(400))
+                        detailEvent(!fastReopen && iteration == 0 ? "completePanReturn" : "backAction", duration: Date().timeIntervalSince(before) * 1000)
+                        if fastReopen, iteration < cycles - 1 {
+                            detailEvent("requestReopenWhileOldViewerRetires")
+                        } else {
+                            try await detailWait { detailActions == nil }
+                            if !fastReopen {
+                                try await Task.sleep(for: .milliseconds(400))
+                            }
+                        }
                     }
                     detailPreviewOpen = false
                     try await detailWait {
@@ -193,7 +210,7 @@
                     observations["maximumMainActorHeartbeatGapMilliseconds"] = heartbeatGaps.max() ?? 0
                     let sorted = heartbeatGaps.sorted()
                     observations["p95MainActorHeartbeatGapMilliseconds"] = sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))]
-                    observations["completedOpenReturnCycles"] = 2
+                    observations["completedOpenReturnCycles"] = cycles
                     heartbeatTask?.cancel()
                     finish(passed: true)
                 } catch {

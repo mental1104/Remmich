@@ -539,6 +539,7 @@ struct AssetViewerView: View {
                 .onAppear {
                     #if DEBUG
                         LiveDeviceAcceptanceProbe.current?.detailMounted(.init(
+                            id: mediaViewerID,
                             toggle: { mediaTapped() },
                             drag: { translation in
                                 updateViewerDismissalDrag(translation: translation, startLocation: CGPoint(x: fullRect.midX, y: fullRect.midY),
@@ -553,7 +554,7 @@ struct AssetViewerView: View {
                 .onChange(of: openingIsActive) { _, active in
                     #if DEBUG
                         if !active {
-                            LiveDeviceAcceptanceProbe.current?.detailOpeningFinished()
+                            LiveDeviceAcceptanceProbe.current?.detailOpeningFinished(id: mediaViewerID)
                         }
                     #endif
                 }
@@ -771,7 +772,7 @@ struct AssetViewerView: View {
     /// 原片列表在调用时从实时session/ID字典读取，先固定再取消其余任务，不能捕获构建body时的旧快照。
     private func viewerDidDisappear() {
         #if DEBUG
-            LiveDeviceAcceptanceProbe.current?.detailDisappeared()
+            LiveDeviceAcceptanceProbe.current?.detailDisappeared(id: mediaViewerID)
         #endif
         viewerRefresh.cancel()
         interactiveMapFrame = nil
@@ -1158,7 +1159,7 @@ struct AssetViewerView: View {
                           || displayedShareImage?.image !== image || displayedShareImage?.tier != source.exportTier else { return }
                     displayedShareImage = (asset.id, asset.thumbnailRevision, image, source.exportTier)
                     #if DEBUG
-                        LiveDeviceAcceptanceProbe.current?.detailImageDelivered()
+                        LiveDeviceAcceptanceProbe.current?.detailImageDelivered(id: mediaViewerID)
                     #endif
                 },
                 fullResolutionLoadFailed: { message in
@@ -2380,7 +2381,7 @@ struct AssetViewerView: View {
                 guard openingGeneration == generation, openingIsActive, !isDismissing else { return }
                 openingInputReady = true
                 #if DEBUG
-                    LiveDeviceAcceptanceProbe.current?.detailInteractiveReady()
+                    LiveDeviceAcceptanceProbe.current?.detailInteractiveReady(id: mediaViewerID)
                 #endif
             }
             transaction.addAnimationCompletion(criteria: .removed) {
