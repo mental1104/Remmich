@@ -901,8 +901,8 @@ struct PhotosRangeAssetsView: View {
 
     private var layoutAccessibilityActionName: String {
         assetLayout == .square
-            ? "Use Natural Aspect Layout"
-            : "Use Square Layout"
+            ? String(localized: "Use Spacious Grid")
+            : String(localized: "Use Compact Grid")
     }
 
     private func handlePinch(_ gesture: PhotosPinchGesture) {

@@ -198,7 +198,9 @@ struct TimelineAssetGrid: View {
                             TimelineAssetThumbnail(
                                 asset: asset,
                                 media: media,
-                                assetLayout: assetLayout,
+                                // Layout preference controls grid density/spacing. Every ordinary
+                                // grid tile, including grouped date destinations, crops to a square.
+                                assetLayout: .square,
                                 visibilityChanged: visibilityChanged,
                                 viewportChanged: viewportChanged,
                                 transitionNamespace: transitionNamespace,

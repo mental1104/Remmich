@@ -1787,3 +1787,5 @@
 "Prepare the full Photos library queue before starting backup. Saved progress is retained." = "请先准备完整照片资料库队列再开始，已有进度会保留。";
 "The backup account or settings changed. Reload the queue and start again. Saved progress is retained." = "备份账号或设置已变化，请重新打开队列后开始，已有进度会保留。";
 "The video's Photos source is not confirmed yet. Please retry." = "尚未确认此视频的 Photos 来源，请重试。";
+"Use Spacious Grid" = "使用宽松网格";
+"Use Compact Grid" = "使用紧凑网格";

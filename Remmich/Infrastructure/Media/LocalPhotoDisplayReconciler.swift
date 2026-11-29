@@ -485,12 +485,11 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
         guard metadataRows.reduce(0, { $0 + $1.value.count }) <= 8_388_608 else {
             return Batch(rows: ids.map { Self.work($0, snapshot: byID[$0], evidence: snapshot.evidenceVersion, reason: .failed) }, links: [])
         }
-        let evidence = Self.evidence(metadataRows)
-        var evidenceHashes: [String: String] = [:]
-        for cloud in clouds {
-            let candidates = Set(evidence.filter { $0.value.cloudIDs.contains(cloud) }.keys)
-            evidenceHashes[cloud] = Self.evidenceHash(metadataRows.filter { candidates.contains($0.assetID) })
-        }
+        try validate()
+        let index = try await Self.indexEvidence(metadataRows, clouds: clouds)
+        try validate()
+        let evidence = index.byRemote
+        let evidenceHashes = index.hashes
         let emptyEvidence = Self.evidenceHash([])
         func row(_ id: String, _ value: LocalPhotoSnapshot?, _ reason: LocalPhotoDisplayLocalWork.Reason) -> LocalPhotoDisplayLocalWork {
             let hash = value.flatMap(Self.cloudID).flatMap { evidenceHashes[$0] } ?? emptyEvidence
@@ -498,7 +497,6 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
         }
         let oldRows = try await store.localWork(localIDs: ids, scope: scope)
         let old = Dictionary(uniqueKeysWithValues: oldRows.map { ($0.localID, $0) })
-        let candidateIDs = evidence.keys.sorted { $0.uuidString < $1.uuidString }
         let savedAliases = try await store.aliasLinks(localIDs: ids, scope: scope, access: access)
         try validate()
         let savedLocalIDs = savedAliases.map(\.localIdentity.localIdentifier)
@@ -517,7 +515,8 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
             skipped.insert(id)
         }
         let neededClouds = Set(before.filter { !skipped.contains($0.identity.localIdentifier) }.compactMap(Self.cloudID))
-        let neededIDs = candidateIDs.filter { evidence[$0]?.cloudIDs.isDisjoint(with: neededClouds) == false }
+        let neededIDs = Set(neededClouds.flatMap { index.byCloud[$0, default: []] })
+            .sorted { $0.uuidString < $1.uuidString }
         var remoteByID: [UUID: LocalMediaRemoteAsset] = [:]
         for start in stride(from: 0, to: neededIDs.count, by: 64) {
             let part = Array(neededIDs[start ..< min(start + 64, neededIDs.count)])
@@ -551,17 +550,17 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
             if skipped.contains(id), let previous = old[id] {
                 results.append(previous); continue
             }
-            let candidates = evidence.filter { $0.value.cloudIDs.contains(cloud) }
+            let candidates = index.byCloud[cloud, default: []]
             guard !candidates.isEmpty else {
                 results.append(row(id, now, .noServerIdentity)); continue
             }
-            guard candidates.allSatisfy({ candidate in
-                guard let fresh = remoteByID[candidate.key] else { return true }
-                return candidate.value.accepts(cloud, checksum: fresh.checksum)
+            guard candidates.allSatisfy({ remoteID in
+                guard let fresh = remoteByID[remoteID] else { return true }
+                return evidence[remoteID]?.accepts(cloud, checksum: fresh.checksum) == true
             }) else {
                 results.append(row(id, now, .conflictingMetadata)); continue
             }
-            let verified = candidates.keys.compactMap { remoteID -> LocalMediaAssociation? in
+            let verified = candidates.compactMap { remoteID -> LocalMediaAssociation? in
                 guard let fresh = remoteByID[remoteID] else { return nil }
                 return LocalMediaAssociation.verified(remote: fresh, requestedID: remoteID, ownerID: scope.userID,
                                                       local: now.identity, source: .exactCloudIdentity, prefersCurrentPhotos: true)
@@ -573,6 +572,46 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
             results.append(row(id, now, .matched))
         }
         return Batch(rows: results, links: Array(links.values))
+    }
+
+    private nonisolated struct EvidenceIndex: Sendable {
+        let byRemote: [UUID: Evidence]
+        let byCloud: [String: [UUID]]
+        let hashes: [String: String]
+    }
+
+    /// Immutable, batch-local evidence only. Keep every row belonging to a candidate asset in its
+    /// canonical digest, including other aliases and invalid declarations, exactly as before.
+    /// No Photos reads, network writes or durable work are performed on this executor.
+    @concurrent private static func indexEvidence(_ rows: [LocalPhotoDisplayMetadataRow], clouds: Set<String>) async throws -> EvidenceIndex {
+        try Task.checkCancellation()
+        let evidence = Self.evidence(rows)
+        var byCloud: [String: [UUID]] = [:]
+        for (id, value) in evidence {
+            try Task.checkCancellation()
+            // cloudIDs creates a set from all portable identity declarations. Compute it once
+            // per remote asset rather than twice for every requested local identity.
+            for cloud in value.cloudIDs where clouds.contains(cloud) {
+                byCloud[cloud, default: []].append(id)
+            }
+        }
+        let rowsByRemote = Dictionary(grouping: rows, by: \.assetID)
+        var hashesByCandidates: [[UUID]: String] = [:]
+        var hashes: [String: String] = [:]
+        for cloud in clouds {
+            try Task.checkCancellation()
+            let candidates = byCloud[cloud, default: []].sorted { $0.uuidString < $1.uuidString }
+            byCloud[cloud] = candidates
+            if let hash = hashesByCandidates[candidates] {
+                hashes[cloud] = hash
+            } else {
+                let hash = Self.evidenceHash(candidates.flatMap { rowsByRemote[$0, default: []] })
+                hashesByCandidates[candidates] = hash
+                hashes[cloud] = hash
+            }
+        }
+        try Task.checkCancellation()
+        return EvidenceIndex(byRemote: evidence, byCloud: byCloud, hashes: hashes)
     }
 
     private nonisolated struct Evidence: Sendable {
