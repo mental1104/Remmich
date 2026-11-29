@@ -580,6 +580,15 @@ extension AuthenticatedVideoStreamSource: URLSessionDataDelegate, URLSessionTask
             return
         }
 
+        #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-remmich-live-acceptance") {
+                let status = response.statusCode
+                let mime = response.mimeType ?? "missing"
+                let length = Self.totalLength(response: response) ?? -1
+                Self.logger.notice("Live video response status=\(status) mime=\(mime, privacy: .public) length=\(length)")
+            }
+        #endif
+
         let plan: AuthenticatedVideoResponsePlan
         do {
             plan = try Self.responsePlan(
