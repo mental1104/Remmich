@@ -123,7 +123,8 @@ actor SQLiteLibraryIndexStore: LibraryIndexStoring, AlbumCatalogStoring, Partner
     /// journal为冷快照/明确扫描结果，scope为同一账号；批量事务创建任务并保存扫描顺序，热转换使用savePhotoBackupJob。
     /// 已有未知版本或损坏旧日志不能覆盖；账号删除后不能重建其日志。
     func savePhotoBackups(_ journal: PhotoBackupJournal, scope: MediaAccountScope,
-                          nativeCheckpoint: PhotoBackupNativeCheckpoint? = nil, invalidateNativeCheckpoint: Bool = false) throws {
+                          nativeCheckpoint: PhotoBackupNativeCheckpoint? = nil, invalidateNativeCheckpoint: Bool = false) throws
+    {
         try Task.checkCancellation()
         try journal.validate(namespace: scope.cacheNamespace)
         try nativeCheckpoint?.validate(namespace: scope.cacheNamespace)
@@ -146,7 +147,8 @@ actor SQLiteLibraryIndexStore: LibraryIndexStoring, AlbumCatalogStoring, Partner
                 try db.execute("INSERT INTO main.photo_backup_native_checkpoint(scope,payload) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET payload=excluded.payload",
                                [.text(scope.cacheNamespace), .text(String(decoding: data, as: UTF8.self))])
             } else if invalidateNativeCheckpoint,
-                      try db.scalarInt64("SELECT count(*) FROM main.sqlite_master WHERE type='table' AND name='photo_backup_native_checkpoint'") == 1 {
+                      try db.scalarInt64("SELECT count(*) FROM main.sqlite_master WHERE type='table' AND name='photo_backup_native_checkpoint'") == 1
+            {
                 try db.execute("DELETE FROM main.photo_backup_native_checkpoint WHERE scope=?", [.text(scope.cacheNamespace)])
             }
             try Task.checkCancellation()

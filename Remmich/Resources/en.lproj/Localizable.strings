@@ -1789,3 +1789,5 @@
 "The video's Photos source is not confirmed yet. Please retry." = "The video's Photos source is not confirmed yet. Please retry.";
 "Use Spacious Grid" = "Use Spacious Grid";
 "Use Compact Grid" = "Use Compact Grid";
+
+"Checking %lld Photos changes; resuming the saved backup queue." = "Checking %lld Photos changes; resuming the saved backup queue.";

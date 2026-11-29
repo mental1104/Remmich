@@ -19,7 +19,7 @@ import Testing
             let initial = try PhotoBackupLibraryScan.plan([old, removed, unchanged].map { .init(source: $0, capturedAt: nil) })
             try journal.applyNativeAutomaticLibraryScan(initial)
             let before = PhotoBackupNativeCheckpoint(namespace: f.scope.cacheNamespace, token: Data([1]),
-                                                    candidates: [old, removed, unchanged], libraryCount: 4)
+                                                     candidates: [old, removed, unchanged], libraryCount: 4)
             let edited = nativeAutomaticAsset("edited", at: 5).source
             let added = nativeAutomaticAsset("added", at: 6).source
             let after = try before.applying(affectedIDs: ["edited", "removed", "added"], replacements: [edited, added],
@@ -46,7 +46,7 @@ import Testing
                                                      candidates: [source], libraryCount: 1)
             try await f.store.savePhotoBackups(journal, scope: f.scope, nativeCheckpoint: cursor)
             let before = try journal.jobs.map(nativeAutomaticPayload)
-            let invalid = PhotoBackupJournal(header: journal.header, jobs: journal.jobs + [try #require(journal.jobs.first)])
+            let invalid = try PhotoBackupJournal(header: journal.header, jobs: journal.jobs + [#require(journal.jobs.first)])
             var rejected = false
             do {
                 let advanced = PhotoBackupNativeCheckpoint(namespace: f.scope.cacheNamespace, token: Data([2]),
@@ -56,7 +56,7 @@ import Testing
             #expect(rejected)
             #expect(try await f.store.loadPhotoBackupNativeCheckpoint(scope: f.scope) == cursor)
             #expect(try await f.journal().jobs.map(nativeAutomaticPayload) == before)
-            try await f.store.savePhotoBackupJob(try #require(journal.jobs.first), scope: f.scope)
+            try await f.store.savePhotoBackupJob(#require(journal.jobs.first), scope: f.scope)
             #expect(try await f.store.loadPhotoBackupNativeCheckpoint(scope: f.scope) == cursor)
         }
     }

@@ -27,7 +27,8 @@ nonisolated struct PhotoBackupNativeCheckpoint: Codable, Equatable, Sendable {
     /// Changed IDs replace their previous source versions; deleted/unsupported IDs have no replacement.
     /// An empty delta retains the exact candidate set, including work paused on entering the background.
     func applying(affectedIDs: Set<String>, replacements: [PhotoBackupSource], token: Data,
-                  libraryCount: Int) throws -> Self {
+                  libraryCount: Int) throws -> Self
+    {
         guard Set(replacements.map(\.localID)).isSubset(of: affectedIDs) else { throw PhotoBackupStateError.invalidJournal }
         let next = Self(namespace: namespace, token: token,
                         candidates: candidates.filter { !affectedIDs.contains($0.localID) } + replacements,

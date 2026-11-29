@@ -1789,3 +1789,5 @@
 "The video's Photos source is not confirmed yet. Please retry." = "尚未确认此视频的 Photos 来源，请重试。";
 "Use Spacious Grid" = "使用宽松网格";
 "Use Compact Grid" = "使用紧凑网格";
+
+"Checking %lld Photos changes; resuming the saved backup queue." = "正在核对 %lld 项照片变化，并继续已保存的备份队列。";

@@ -917,7 +917,7 @@ import Photos
                         if let changes, changes.baselineReason == nil, let previousCheckpoint, let token = changes.token {
                             let changed = try await Self.planLibraryScan(changes.assets)
                             let current = try previousCheckpoint.applying(affectedIDs: changes.affectedIDs, replacements: changed.sources,
-                                                                         token: token, libraryCount: changes.libraryCount)
+                                                                          token: token, libraryCount: changes.libraryCount)
                             scan = try current.scan()
                             self.preparingNativeSources = true
                             self.nativeInventoryMode = "incremental"
@@ -936,12 +936,12 @@ import Photos
                         try validateNative()
                         let deferred = try await self.deferredNativeSources(scan, manager: manager, owner: owner, scope: scope, validateContext: validateNative)
                         try validateNative()
-                        if let token = changes?.token {
-                            let count = changes?.baselineReason == nil ? changes!.libraryCount : scan.sources.count
-                            nativeCheckpoint = .init(namespace: scope.cacheNamespace, token: token,
-                                                     candidates: scan.sources.filter { !deferred.contains($0) }, libraryCount: count)
+                        if let changes, let token = changes.token {
+                            let count = changes.baselineReason == nil ? changes.libraryCount : scan.sources.count
+                            let candidates = scan.sources.filter { !deferred.contains($0) }
+                            nativeCheckpoint = .init(namespace: scope.cacheNamespace, token: token, candidates: candidates, libraryCount: count)
                             self.scannedNativeCount = count
-                            self.deferredNativeCount = count - nativeCheckpoint!.candidates.count
+                            self.deferredNativeCount = count - candidates.count
                         }
                         invalidateNativeCheckpoint = true
                         if mode.isNativeAutomatic {

@@ -13,7 +13,8 @@ nonisolated enum PhotoKitBackupChangeReader {
     }
 
     @concurrent static func read(since checkpoint: PhotoBackupNativeCheckpoint?,
-                                validate: @escaping @MainActor @Sendable () throws -> Void) async throws -> Result {
+                                 validate: @escaping @MainActor @Sendable () throws -> Void) async throws -> Result
+    {
         try Task.checkCancellation(); try await validate()
         let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard authorization == .authorized || authorization == .limited else { throw LocalMediaMetadataError.permission }
