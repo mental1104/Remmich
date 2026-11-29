@@ -290,7 +290,7 @@ struct TimelineAssetPreview: View {
             try? await Task.sleep(for: .milliseconds(16))
             guard !Task.isCancelled, !session.isDismissing else { return }
             withAnimation(reduceMotion ? AssetViewerTransitionMotion.reducedMotion : AssetViewerTransitionMotion.opening,
-                          completionCriteria: .removed)
+                          completionCriteria: .logicallyComplete)
             {
                 session.transitionProgress = 1
             } completion: {

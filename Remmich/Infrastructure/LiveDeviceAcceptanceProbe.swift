@@ -68,6 +68,12 @@
             detailEvent("viewerMounted")
         }
 
+        func detailInteractiveReady() {
+            guard scenario == .details, !finished else { return }
+            detailOpeningDone = true
+            detailEvent("openingInputReady")
+        }
+
         func detailOpeningFinished() {
             guard scenario == .details, !finished else { return }
             detailOpeningDone = true

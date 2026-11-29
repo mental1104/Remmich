@@ -89,6 +89,7 @@ struct AssetViewerView: View {
     @State private var pagerWindowCenterID: String
     @State private var pagerPhase: ScrollPhase = .idle
     @State private var pagerSelectionTask: Task<Void, Never>?
+    @State private var openingInputReady = false
     @State private var openingIsActive: Bool
     @State private var openingProgress: CGFloat
     @State private var openingTask: Task<Void, Never>?
@@ -505,8 +506,8 @@ struct AssetViewerView: View {
                             : (isolatesDismissalAsset ? 0 : (chromeVisible ? 1 : 0)))
                         * (isMemoryViewer ? memoryContentOpacity : 1)))
                     .modifier(AssetViewerTransitionOpacity(value: isOpening ? dismissalBackdropOpacity : 1))
-                    .allowsHitTesting(!isolatesDismissalAsset && (chromeVisible || showsInfo))
-                    .accessibilityHidden(isolatesDismissalAsset || (!chromeVisible && !showsInfo))
+                    .allowsHitTesting((!isolatesDismissalAsset || (isOpening && openingInputReady && !isDismissing && !isDismissalInteractionActive)) && (chromeVisible || showsInfo))
+                    .accessibilityHidden((isolatesDismissalAsset && !(isOpening && openingInputReady && !isDismissing && !isDismissalInteractionActive)) || (!chromeVisible && !showsInfo))
                 }
                 .contentShape(isMemoryViewer
                     ? AssetViewerMemoryInteractionShape(
@@ -603,8 +604,8 @@ struct AssetViewerView: View {
                 updateViewerPrefetch()
                 resetMemoryAutoRotation()
             }
-            .task(id: openingIsActive ? nil : videoPlaybackSession?.assetID) {
-                guard !openingIsActive, !isDismissing, let videoPlaybackSession else { return }
+            .task(id: openingBlocksInput ? nil : videoPlaybackSession?.assetID) {
+                guard !openingBlocksInput, !isDismissing, let videoPlaybackSession else { return }
                 updateVideoNowPlayingTitle()
                 seedVideoNowPlayingArtwork()
                 await videoPlaybackSession.prepare(using: media)
@@ -835,7 +836,7 @@ struct AssetViewerView: View {
             .scrollDisabled(
                 !session.allowsHorizontalPaging
                     || zoomedAssetID == session.selectedAssetID
-                    || isDismissalInteractionActive || openingIsActive
+                    || isDismissalInteractionActive || openingBlocksInput
                     || viewerDragAxis == .vertical
             )
             .onChange(of: pagerPosition) { _, assetID in
@@ -2328,9 +2329,14 @@ struct AssetViewerView: View {
         )
     }
 
+    private var openingBlocksInput: Bool {
+        openingIsActive && !openingInputReady
+    }
+
     private func beginOpeningAnimation() {
         openingTask?.cancel()
         openingGeneration += 1
+        openingInputReady = false
         openingDrag = AssetViewerOpeningDrag()
         returnsThroughOpening = false
         openingReturnTarget = nil
@@ -2368,22 +2374,26 @@ struct AssetViewerView: View {
                 resumeMemoryAutoRotation()
                 return
             }
-            // Keep source geometry mounted through the spring's settling tail.
-            // Logical completion can precede the final rendered spring frames.
-            withAnimation(AssetViewerTransitionMotion.opening, completionCriteria: .removed) {
-                openingProgress = 1
-            } completion: {
+            // Input follows the perceptual duration; source pixels survive the settling tail.
+            var transaction = Transaction(animation: AssetViewerTransitionMotion.opening)
+            transaction.addAnimationCompletion(criteria: .logicallyComplete) {
                 guard openingGeneration == generation, openingIsActive, !isDismissing else { return }
-                var transaction = Transaction(animation: nil)
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    // Keep the same geometry/crop while a finger owns the
-                    // opening hero, even after its spring has settled.
+                openingInputReady = true
+                #if DEBUG
+                    LiveDeviceAcceptanceProbe.current?.detailInteractiveReady()
+                #endif
+            }
+            transaction.addAnimationCompletion(criteria: .removed) {
+                guard openingGeneration == generation, openingIsActive, !isDismissing else { return }
+                var settled = Transaction(animation: nil)
+                settled.disablesAnimations = true
+                withTransaction(settled) {
                     if openingDrag.openingSettled() {
                         openingIsActive = false
                     }
                 }
             }
+            withTransaction(transaction) { openingProgress = 1 }
         }
     }
 
