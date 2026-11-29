@@ -8,6 +8,59 @@ import Testing
 /// Real Controller/Coordinator/SQLite/Worker/client; synthetic Photos, files and private HTTP only.
 @Suite("Native foreground original backup")
 @MainActor struct PhotoBackupNativeAutomaticTests {
+    @Test
+    func nativeHistoryDeltaRetainsUnchangedWorkAndReceiptsWithoutAnInventoryRead() async throws {
+        try await withNativeAutomatic(enabled: true) { f in
+            var journal = try await f.journal()
+            let receipt = try nativeAutomaticPayload(#require(journal.jobs.first))
+            let old = nativeAutomaticAsset("edited", at: 2).source
+            let removed = nativeAutomaticAsset("removed", at: 3).source
+            let unchanged = nativeAutomaticAsset("unchanged", at: 4).source
+            let initial = try PhotoBackupLibraryScan.plan([old, removed, unchanged].map { .init(source: $0, capturedAt: nil) })
+            try journal.applyNativeAutomaticLibraryScan(initial)
+            let before = PhotoBackupNativeCheckpoint(namespace: f.scope.cacheNamespace, token: Data([1]),
+                                                    candidates: [old, removed, unchanged], libraryCount: 4)
+            let edited = nativeAutomaticAsset("edited", at: 5).source
+            let added = nativeAutomaticAsset("added", at: 6).source
+            let after = try before.applying(affectedIDs: ["edited", "removed", "added"], replacements: [edited, added],
+                                            token: Data([2]), libraryCount: 4)
+            try journal.applyNativeAutomaticLibraryScan(after.scan())
+            #expect(journal.jobs.first { $0.source == removed }?.stage == .paused)
+            #expect(journal.jobs.first { $0.source == old }?.stage == .paused)
+            #expect(journal.jobs.first { $0.source == unchanged }?.stage == .queued)
+            #expect(journal.jobs.first { $0.source == edited }?.stage == .queued)
+            #expect(journal.jobs.first { $0.source == added }?.stage == .queued)
+            #expect(try nativeAutomaticPayload(#require(journal.jobs.first)) == receipt)
+            #expect(f.port.scans == 0 && f.exporter.observations.isEmpty)
+            let empty = try after.applying(affectedIDs: [], replacements: [], token: Data([3]), libraryCount: 4)
+            #expect(empty.candidates == after.candidates)
+        }
+    }
+
+    @Test
+    func nativeHistoryCursorCannotAdvanceWhenQueueCommitFails() async throws {
+        try await withNativeAutomatic { f in
+            let journal = try await f.journal()
+            let source = try #require(journal.jobs.first?.source)
+            let cursor = PhotoBackupNativeCheckpoint(namespace: f.scope.cacheNamespace, token: Data([1]),
+                                                     candidates: [source], libraryCount: 1)
+            try await f.store.savePhotoBackups(journal, scope: f.scope, nativeCheckpoint: cursor)
+            let before = try journal.jobs.map(nativeAutomaticPayload)
+            let invalid = PhotoBackupJournal(header: journal.header, jobs: journal.jobs + [try #require(journal.jobs.first)])
+            var rejected = false
+            do {
+                let advanced = PhotoBackupNativeCheckpoint(namespace: f.scope.cacheNamespace, token: Data([2]),
+                                                           candidates: [], libraryCount: 1)
+                try await f.store.savePhotoBackups(invalid, scope: f.scope, nativeCheckpoint: advanced)
+            } catch { rejected = true }
+            #expect(rejected)
+            #expect(try await f.store.loadPhotoBackupNativeCheckpoint(scope: f.scope) == cursor)
+            #expect(try await f.journal().jobs.map(nativeAutomaticPayload) == before)
+            try await f.store.savePhotoBackupJob(try #require(journal.jobs.first), scope: f.scope)
+            #expect(try await f.store.loadPhotoBackupNativeCheckpoint(scope: f.scope) == cursor)
+        }
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func explicitVisibleStartReconcilesAnInactiveLifecycleWithoutAnotherConfirmation() async throws {
         try await withNativeAutomatic { f in

@@ -120,6 +120,7 @@ import Photos
     @ObservationIgnored private let albumLoader: @MainActor () async throws -> AlbumCatalog
     @ObservationIgnored private let libraryScanner: LibraryScanner
     @ObservationIgnored private let usesProductionLibraryScanner: Bool
+    @ObservationIgnored private let usesPersistentNativeChanges: Bool
     @ObservationIgnored private let progressiveLibraryScanner: ProgressiveLibraryScanner
     @ObservationIgnored private let candidateEvidence: PhotoBackupContinuityChecker.DisplayAliasProvider?
     @ObservationIgnored private let diagnosticsURL: URL?
@@ -136,6 +137,9 @@ import Photos
     @ObservationIgnored private var startReason = "none"
     @ObservationIgnored private var startGates: [String: Bool] = [:]
     @ObservationIgnored private var explicitForeground: Bool?
+    @ObservationIgnored private var nativeInventoryMode = "none"
+    @ObservationIgnored private var nativeBaselineReason = "none"
+    @ObservationIgnored private var nativeChangedCount = 0
     @ObservationIgnored private var automaticTask: Task<Void, Never>?
     @ObservationIgnored private weak var automaticManager: LibraryManagementController?
     @ObservationIgnored private var automaticManagerGeneration: UUID?
@@ -177,6 +181,7 @@ import Photos
         self.scanSource = scanSource
         self.libraryScanner = libraryScanner ?? { validate in try await Self.libraryAssets(validateContext: validate) }
         usesProductionLibraryScanner = libraryScanner == nil
+        usesPersistentNativeChanges = libraryScanner == nil && progressiveLibraryScanner == nil
         self.progressiveLibraryScanner = progressiveLibraryScanner ?? { validate, progress in
             try await Self.libraryAssets(validateContext: validate, progress: progress)
         }
@@ -410,6 +415,7 @@ import Photos
                 }
             }
             do {
+                let baseline = usesPersistentNativeChanges ? try await PhotoKitBackupChangeReader.read(since: nil, validate: validateContext) : nil
                 let assets = try await readNativeLibrary(validateContext)
                 let scan = try await Self.planLibraryScan(assets)
                 try validateContext()
@@ -424,7 +430,11 @@ import Photos
                     try journal.applyLibraryScan(scan, allowCloud: cloud, deferredSources: deferred)
                     try journal.saveOrganizationSelection(included: organizationIncluded, excluded: organizationExcluded)
                     try validateContext()
-                    try await store.savePhotoBackups(journal, scope: scope)
+                    let checkpoint = baseline?.token.map {
+                        PhotoBackupNativeCheckpoint(namespace: scope.cacheNamespace, token: $0,
+                                                    candidates: scan.sources.filter { !deferred.contains($0) }, libraryCount: scan.sources.count)
+                    }
+                    try await store.savePhotoBackups(journal, scope: scope, nativeCheckpoint: checkpoint, invalidateNativeCheckpoint: true)
                     try validateContext()
                     return journal
                 }
@@ -887,6 +897,8 @@ import Photos
                     try Self.validate(manager, owner: owner, scope: scope)
                     // 前一会话可能已失去发布权而不能暂停；屏障后由当前会话接管恢复，不能跳过遗留in-flight。
                     journal.recoverInterrupted()
+                    var nativeCheckpoint: PhotoBackupNativeCheckpoint?
+                    var invalidateNativeCheckpoint = false
                     if self.usesNativeLibrarySource {
                         guard journal.scanSource == .nativeLibrary else { throw PhotoBackupStateError.invalidTransition }
                         if mode.isNativeAutomatic {
@@ -896,11 +908,42 @@ import Photos
                             try Task.checkCancellation(); try Self.validate(manager, owner: owner, scope: scope)
                             guard self.authorizationStatus() == authorization, !self.requiresSelectionScan else { throw AlbumReadError.permission }
                         }
-                        let assets = try await self.readNativeLibrary(validateNative)
-                        let scan = try await Self.planLibraryScan(assets)
+                        let previousCheckpoint = self.usesPersistentNativeChanges && mode.isNativeAutomatic
+                            ? try await store.loadPhotoBackupNativeCheckpoint(scope: scope) : nil
+                        let changes = self.usesPersistentNativeChanges && mode.isNativeAutomatic
+                            ? try await PhotoKitBackupChangeReader.read(since: previousCheckpoint, validate: validateNative) : nil
+                        try validateNative()
+                        let scan: PhotoBackupLibraryScan
+                        if let changes, changes.baselineReason == nil, let previousCheckpoint, let token = changes.token {
+                            let changed = try await Self.planLibraryScan(changes.assets)
+                            let current = try previousCheckpoint.applying(affectedIDs: changes.affectedIDs, replacements: changed.sources,
+                                                                         token: token, libraryCount: changes.libraryCount)
+                            scan = try current.scan()
+                            self.preparingNativeSources = true
+                            self.nativeInventoryMode = "incremental"
+                            self.nativeBaselineReason = "none"
+                            self.nativeChangedCount = changes.affectedIDs.count
+                            self.nativeScanDone = changes.assets.count; self.nativeScanTotal = changes.affectedIDs.count
+                            self.statusMessage = "Checking \(changes.affectedIDs.count) Photos changes; resuming the saved backup queue."
+                            self.writeDiagnostics(phase: "readingNativeChanges", force: true)
+                        } else {
+                            self.nativeInventoryMode = "baseline"
+                            self.nativeBaselineReason = changes?.baselineReason ?? "explicitScan"
+                            self.nativeChangedCount = 0
+                            let assets = try await self.readNativeLibrary(validateNative)
+                            scan = try await Self.planLibraryScan(assets)
+                        }
                         try validateNative()
                         let deferred = try await self.deferredNativeSources(scan, manager: manager, owner: owner, scope: scope, validateContext: validateNative)
                         try validateNative()
+                        if let token = changes?.token {
+                            let count = changes?.baselineReason == nil ? changes!.libraryCount : scan.sources.count
+                            nativeCheckpoint = .init(namespace: scope.cacheNamespace, token: token,
+                                                     candidates: scan.sources.filter { !deferred.contains($0) }, libraryCount: count)
+                            self.scannedNativeCount = count
+                            self.deferredNativeCount = count - nativeCheckpoint!.candidates.count
+                        }
+                        invalidateNativeCheckpoint = true
                         if mode.isNativeAutomatic {
                             try journal.applyNativeAutomaticLibraryScan(scan, deferredSources: deferred)
                         } else if case .verification = mode {
@@ -939,7 +982,9 @@ import Photos
                         case .nativeAutomatic: throw PhotoBackupStateError.invalidTransition
                         }
                     }
-                    try await store.savePhotoBackups(journal, scope: scope)
+                    // Cursor and scheduling result commit together, before any original or network side effect.
+                    try await store.savePhotoBackups(journal, scope: scope, nativeCheckpoint: nativeCheckpoint,
+                                                     invalidateNativeCheckpoint: invalidateNativeCheckpoint)
                     try Self.validate(manager, owner: owner, scope: scope)
                     self.queue.restore(journal.jobs, scope: scope)
                     self.total = journal.jobs.count { $0.stage == .queued }
@@ -1174,6 +1219,9 @@ import Photos
             var diagnosticValues = values
             diagnosticValues["preparingNativeSources"] = preparingNativeSources
             diagnosticValues["scanDone"] = nativeScanDone; diagnosticValues["scanTotal"] = nativeScanTotal
+            diagnosticValues["nativeInventoryMode"] = nativeInventoryMode
+            diagnosticValues["nativeBaselineReason"] = nativeBaselineReason
+            diagnosticValues["nativeChangedCount"] = nativeChangedCount
             diagnosticValues["startReason"] = startReason; diagnosticValues["startGates"] = startGates
             if let data = try? JSONSerialization.data(withJSONObject: diagnosticValues, options: [.sortedKeys]) {
                 try? data.write(to: diagnosticsURL, options: .atomic)
