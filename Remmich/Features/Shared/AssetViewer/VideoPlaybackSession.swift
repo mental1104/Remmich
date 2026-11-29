@@ -676,7 +676,8 @@ final class VideoPlaybackSession {
         do {
             let videoTracks = try await asset.loadTracks(withMediaType: .video)
             guard let videoTrack = videoTracks.first else {
-                fail(AuthenticatedVideoStreamError.invalidResponse, generation: generation)
+                // HLS may expose tracks only after a media variant becomes ready.
+                // Optional inspector metadata must never stop an otherwise valid player.
                 return
             }
             let audioTrackList = try await asset.loadTracks(withMediaType: .audio)
