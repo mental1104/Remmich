@@ -16,6 +16,10 @@ import Photos
         }
     }
 
+    private nonisolated static func isMainThreadSnapshot() -> Bool {
+        Thread.isMainThread
+    }
+
     func requestAuthorization() async -> LocalPhotoLibraryAccess {
         await PhotoKitLocalPhotoInventory().requestAuthorization()
     }
@@ -98,7 +102,7 @@ import Photos
             guard currentAccess() == access else { throw LocalMediaMetadataError.permission }
             let coverage: [String: Any] = [
                 "schemaVersion": 1, "session": session, "authorization": access.rawValue,
-                "identifierEnumerationOnMainThread": Thread.isMainThread,
+                "identifierEnumerationOnMainThread": Self.isMainThreadSnapshot(),
                 "fullCount": fetched.count, "standardCount": standardCount,
                 "difference": fetched.count - standardCount,
                 "differenceIsCountComparisonNotSetDifference": true,
