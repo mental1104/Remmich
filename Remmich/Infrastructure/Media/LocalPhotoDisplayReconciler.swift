@@ -147,10 +147,8 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
                     statusMessage = "Counting authorized Photos images and videos."
                     let allIDs = try await inventory.localIdentifiers(validateContext: checkBatch)
                     try checkBatch()
-                    guard allIDs.allSatisfy({ !$0.isEmpty }), Set(allIDs).count == allIDs.count else {
-                        throw LocalPhotoDisplayReconciliationError.invalidBatch
-                    }
-                    let ids = allIDs.sorted(), fingerprint = Self.fingerprint(ids)
+                    let (ids, fingerprint) = try await Self.prepareInventoryIdentity(allIDs)
+                    try checkBatch()
                     let photosGeneration = UUID()
                     let resumedProcessed = previousCheckpoint.flatMap {
                         $0.inventoryFingerprint == fingerprint && $0.access == access && $0.totalLocal == ids.count ? $0.processedLocal : nil
@@ -763,6 +761,18 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
                                     "adjusted": snapshot.hasAdjustments, "width": snapshot.pixelWidth, "height": snapshot.pixelHeight,
                                     "duration": snapshot.duration.bitPattern.description, "subtypes": snapshot.mediaSubtypes]
         return SHA256.hash(data: (try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])) ?? Data()).map { String(format: "%02x", $0) }.joined()
+    }
+
+    @concurrent private static func prepareInventoryIdentity(_ allIDs: [String]) async throws -> ([String], String) {
+        try Task.checkCancellation()
+        guard allIDs.allSatisfy({ !$0.isEmpty }), Set(allIDs).count == allIDs.count else {
+            throw LocalPhotoDisplayReconciliationError.invalidBatch
+        }
+        let ids = allIDs.sorted()
+        try Task.checkCancellation()
+        let value = fingerprint(ids)
+        try Task.checkCancellation()
+        return (ids, value)
     }
 
     private nonisolated static func fingerprint(_ ids: [String]) -> String {

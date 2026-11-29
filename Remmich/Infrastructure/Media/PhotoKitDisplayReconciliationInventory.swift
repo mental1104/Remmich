@@ -4,7 +4,16 @@ import Photos
 /// Enumerates identifiers only. Hidden/burst items remain subject to the system's current authorization.
 @MainActor struct PhotoKitDisplayReconciliationInventory: LocalPhotoInventoryReading {
     var authorization: LocalPhotoLibraryAccess {
-        PhotoKitLocalPhotoInventory().authorization
+        Self.currentAccess()
+    }
+
+    private nonisolated static func currentAccess() -> LocalPhotoLibraryAccess {
+        switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
+        case .authorized: .full
+        case .limited: .limited
+        case .notDetermined: .unknown
+        default: .denied
+        }
     }
 
     func requestAuthorization() async -> LocalPhotoLibraryAccess {
@@ -15,6 +24,19 @@ import Photos
         try Task.checkCancellation(); try validateContext()
         let access = authorization
         guard access == .full || access == .limited else { throw LocalMediaMetadataError.permission }
+        let identifiers = try await Self.enumerateIdentifiers(access: access, validateContext: validateContext)
+        try Task.checkCancellation(); try validateContext()
+        guard authorization == access else { throw LocalMediaMetadataError.permission }
+        return identifiers
+    }
+
+    /// PHAsset materialization and diagnostic classification are synchronous PhotoKit work.
+    /// Yielding a MainActor loop does not move that work off the UI executor.
+    @concurrent private static func enumerateIdentifiers(access: LocalPhotoLibraryAccess,
+                                                         validateContext: @MainActor () throws -> Void) async throws -> [String]
+    {
+        try Task.checkCancellation(); try await validateContext()
+        guard currentAccess() == access else { throw LocalMediaMetadataError.permission }
         let options = PHFetchOptions()
         options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
         options.includeHiddenAssets = true
@@ -31,8 +53,8 @@ import Photos
         for index in 0 ..< fetched.count {
             if index.isMultiple(of: 256) {
                 await Task.yield()
-                try Task.checkCancellation(); try validateContext()
-                guard authorization == access else { throw LocalMediaMetadataError.permission }
+                try Task.checkCancellation(); try await validateContext()
+                guard currentAccess() == access else { throw LocalMediaMetadataError.permission }
             }
             let id = autoreleasepool {
                 let asset = fetched.object(at: index)
@@ -63,8 +85,8 @@ import Photos
             }
             ids.append(id)
         }
-        try Task.checkCancellation(); try validateContext()
-        guard authorization == access else { throw LocalMediaMetadataError.permission }
+        try Task.checkCancellation(); try await validateContext()
+        guard currentAccess() == access else { throw LocalMediaMetadataError.permission }
         guard Set(ids).count == ids.count else { throw LocalMediaMetadataError.invalidBatch }
         #if DEBUG
             let standardOptions = PHFetchOptions()
@@ -72,10 +94,11 @@ import Photos
             standardOptions.includeHiddenAssets = false
             standardOptions.includeAllBurstAssets = false
             let standardCount = PHAsset.fetchAssets(with: standardOptions).count
-            try Task.checkCancellation(); try validateContext()
-            guard authorization == access else { throw LocalMediaMetadataError.permission }
+            try Task.checkCancellation(); try await validateContext()
+            guard currentAccess() == access else { throw LocalMediaMetadataError.permission }
             let coverage: [String: Any] = [
                 "schemaVersion": 1, "session": session, "authorization": access.rawValue,
+                "identifierEnumerationOnMainThread": Thread.isMainThread,
                 "fullCount": fetched.count, "standardCount": standardCount,
                 "difference": fetched.count - standardCount,
                 "differenceIsCountComparisonNotSetDifference": true,
