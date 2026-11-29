@@ -647,7 +647,7 @@ final class LivePhotoRoutingAcceptanceUITests: XCTestCase {
         let deadline = Date().addingTimeInterval(40)
         repeat {
             let times = viewer.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "[0-9]{1,3}:[0-9]{2}"))
-            if times.isEmpty {
+            if !times.firstMatch.exists {
                 tapFrame(viewer.frame, in: app)
             }
             positiveElapsed = times.allElementsBoundByIndex.contains { element in
