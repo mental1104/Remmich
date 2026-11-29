@@ -376,12 +376,12 @@ struct AppShellView: View {
             }
         }
         .onChange(of: media.photoBackupAlbumSync.state.mappings) { _, _ in media.photoBackupAlbumAutomation.contentsChanged() }
-        .onAppear {
-            media.logShellPresented()
+        .onAppear { media.logShellPresented() }
+        .task(id: media.hasShownStartupPhoto || photos.loadState == .empty) {
             #if DEBUG
-                if let probe = LiveDeviceAcceptanceProbe.current {
-                    tabSelectionState.selection = probe.scenario == .cache ? .account : probe.scenario == .video ? .videos : .photos
-                }
+                guard media.hasShownStartupPhoto || photos.loadState == .empty,
+                      let probe = LiveDeviceAcceptanceProbe.current, probe.claimShellNavigation() else { return }
+                tabSelectionState.selection = probe.scenario == .cache ? .account : probe.scenario == .video ? .videos : .photos
             #endif
         }
         .onChange(of: media.photoBackups.backgroundAutomaticEnabled) { _, _ in

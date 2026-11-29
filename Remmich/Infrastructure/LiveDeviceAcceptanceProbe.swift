@@ -22,6 +22,8 @@
         private var finished = false
         private var completing = false
         private var driven = false
+        private var shellDriven = false
+        private let idleLease = PhotoLibraryIdleTimerLease(timer: ApplicationPhotoReconciliationIdleTimer.shared)
         private var cacheRestores: [String: Int] = [:]
         private var measurements: [String: CGRect] = [:]
         private var delivered: Set<String> = []
@@ -41,6 +43,12 @@
                 observations["failure"] = "viewOrMediaDidNotComplete"
                 finish(passed: false)
             }
+        }
+
+        func claimShellNavigation() -> Bool {
+            guard !shellDriven, !finished else { return false }
+            shellDriven = true
+            return true
         }
 
         func claimNavigation(_ expected: Scenario) -> Bool {
@@ -136,7 +144,9 @@
                 try? await Task.sleep(for: .milliseconds(700))
                 guard let self, !finished else { return }
                 observations["homeMemoryLaneMounts"] = memoryMounts
-                finish(passed: passed && (scenario != .home || memoryMounts == 0))
+                let framesValid = scenario != .day || measurements.values.allSatisfy { abs($0.width - $0.height) <= 2 }
+                let videoValid = scenario != .video || observations["videoFailed"] as? Bool != true
+                finish(passed: passed && framesValid && videoValid && (scenario != .home || memoryMounts == 0))
             }
         }
 
@@ -149,6 +159,8 @@
         private func finish(passed: Bool) {
             guard !finished else { return }
             finished = true; timeout?.cancel()
+            defer { idleLease.release() }
+            var captured = false
             if let window = window() {
                 let renderer = UIGraphicsImageRenderer(bounds: window.bounds)
                 let image = renderer.image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
@@ -159,6 +171,7 @@
                         try data.write(to: cache.appendingPathComponent(name), options: .atomic)
                         observations["appWindowImageRelativePath"] = "Library/Caches/" + name
                         observations["appWindowImage"] = name
+                        captured = true
                     }
                 } catch { observations["snapshotWriteFailed"] = true }
             }

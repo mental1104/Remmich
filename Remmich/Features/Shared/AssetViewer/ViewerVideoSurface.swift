@@ -9,6 +9,35 @@ struct ViewerVideoSurface: View {
     let readyForDisplayChanged: (Bool) -> Void
 
     var body: some View {
+        #if DEBUG
+            if LiveDeviceAcceptanceProbe.current?.scenario == .video {
+                surface
+                    .onChange(of: session.timelineState) { _, timeline in
+                        #if DEBUG
+                            let failed = if case .failed = session.phase {
+                                true
+                            } else {
+                                false
+                            }
+                            LiveDeviceAcceptanceProbe.current?.video(position: timeline.positionSeconds, duration: timeline.durationSeconds, failed: failed)
+                        #endif
+                    }
+                    .onChange(of: session.phase) { _, phase in
+                        #if DEBUG
+                            if case .failed = phase {
+                                LiveDeviceAcceptanceProbe.current?.video(position: 0, duration: 0, failed: true)
+                            }
+                        #endif
+                    }
+            } else {
+                surface
+            }
+        #else
+            surface
+        #endif
+    }
+
+    private var surface: some View {
         ViewerVideoControllerHost(
             session: session,
             readyForDisplayChanged: readyForDisplayChanged,
@@ -16,23 +45,6 @@ struct ViewerVideoSurface: View {
         )
         .accessibilityLabel("Video player")
         .accessibilityIdentifier("asset-viewer-video-player-\(session.assetID)")
-        .onChange(of: session.timelineState) { _, timeline in
-            #if DEBUG
-                let failed = if case .failed = session.phase {
-                    true
-                } else {
-                    false
-                }
-                LiveDeviceAcceptanceProbe.current?.video(position: timeline.positionSeconds, duration: timeline.durationSeconds, failed: failed)
-            #endif
-        }
-        .onChange(of: session.phase) { _, phase in
-            #if DEBUG
-                if case .failed = phase {
-                    LiveDeviceAcceptanceProbe.current?.video(position: 0, duration: 0, failed: true)
-                }
-            #endif
-        }
     }
 }
 
