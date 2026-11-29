@@ -4,6 +4,39 @@ import Testing
 @testable import Remmich
 
 struct AuthenticatedVideoStreamSourceTests {
+    @Test func playlistResponsesUseNativeHLSInsteadOfProgressiveByteLoading() {
+        for mime in ["application/vnd.apple.mpegurl", "APPLICATION/X-MPEGURL; charset=utf-8", "audio/mpegurl", "audio/x-mpegurl"] {
+            #expect(AuthenticatedVideoStreamSource.isHLS(mimeType: mime))
+        }
+        for mime in ["video/mp4", "video/quicktime", "application/octet-stream", ""] {
+            #expect(!AuthenticatedVideoStreamSource.isHLS(mimeType: mime))
+        }
+    }
+
+    @Test func nativePlaybackCookieStaysWithinTheCurrentAssetAndDoesNotPersist() throws {
+        let url = try #require(URL(string: "https://media.example/proxy/api/assets/asset-id/video/playback"))
+        let configuration = AuthenticatedVideoStreamConfiguration(assetID: "asset-id", url: url, authorization: "Bearer disposable-test-token")
+        let before = HTTPCookieStorage.shared.cookies?.count ?? 0
+        let cookie = try AuthenticatedVideoStreamSource.playbackCookie(configuration: configuration)
+        #expect(cookie.name == "immich_access_token")
+        #expect(cookie.value == "disposable-test-token")
+        #expect(cookie.domain == "media.example")
+        #expect(!cookie.domain.hasPrefix("."))
+        #expect(cookie.path == "/proxy/api/assets/asset-id/")
+        #expect(cookie.isSecure && cookie.isSessionOnly)
+        #expect((HTTPCookieStorage.shared.cookies?.count ?? 0) == before)
+        #expect(configuration.url.query == nil)
+    }
+
+    @Test func nativePlaybackCookieRejectsHeaderAndCookieInjection() throws {
+        let url = try #require(URL(string: "https://media.example/api/assets/asset-id/video/playback"))
+        for authorization in ["Bearer token;other=value", "Bearer token\r\nheader:value", "Bearer ", "Basic token"] {
+            #expect(throws: AuthenticatedVideoStreamError.invalidRequest) {
+                try AuthenticatedVideoStreamSource.playbackCookie(configuration: .init(assetID: "asset-id", url: url, authorization: authorization))
+            }
+        }
+    }
+
     @Test func rangeRequestKeepsAuthenticationOutOfTheURL() throws {
         let url = try #require(URL(string: "https://immich.example/api/assets/video/video/playback"))
         let configuration = AuthenticatedVideoStreamConfiguration(
