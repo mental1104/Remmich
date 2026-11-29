@@ -195,22 +195,34 @@ final class VideoPlaybackSession {
             } else {
                 try Task.checkCancellation()
                 let configuration = try media.videoStreamConfiguration(assetID: assetID)
-                let source = try AuthenticatedVideoStreamSource(
-                    configuration: configuration,
-                    contentLengthChanged: { [weak self] length in
-                        Task { @MainActor [weak self] in
-                            self?.updateContentLength(length, generation: preparationGeneration)
+                if let hls = try await AuthenticatedVideoStreamSource.nativeHLSAssetIfNeeded(configuration: configuration) {
+                    item = AVPlayerItem(asset: hls)
+                    #if DEBUG
+                        LiveDeviceAcceptanceProbe.current?.videoTransportSelected("nativeAuthenticatedHLS")
+                    #endif
+                } else {
+                    let source = try AuthenticatedVideoStreamSource(
+                        configuration: configuration,
+                        contentLengthChanged: { [weak self] length in
+                            Task { @MainActor [weak self] in
+                                self?.updateContentLength(length, generation: preparationGeneration)
+                            }
                         }
+                    )
+                    guard accepts(generation: preparationGeneration) else {
+                        source.invalidate()
+                        return
                     }
-                )
-                guard accepts(generation: preparationGeneration) else {
-                    source.invalidate()
-                    return
-                }
 
-                item = AVPlayerItem(asset: source.asset)
-                streamSource = source
+                    item = AVPlayerItem(asset: source.asset)
+                    streamSource = source
+                    #if DEBUG
+                        LiveDeviceAcceptanceProbe.current?.videoTransportSelected("authenticatedByteRanges")
+                    #endif
+                }
             }
+            try Task.checkCancellation()
+            guard accepts(generation: preparationGeneration) else { return }
             if let revision {
                 media.recordVideoMediaOrigin(selectedOrigin, assetID: assetID, revision: revision)
             }

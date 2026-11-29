@@ -211,6 +211,65 @@ final nonisolated class AuthenticatedVideoStreamSource: NSObject, @unchecked Sen
         session?.invalidateAndCancel()
     }
 
+    /// HLS playlists must retain HTTP(S) so AVFoundation can resolve variants and segments.
+    /// Read response headers only; a server ignoring Range must not download the whole movie.
+    static func nativeHLSAssetIfNeeded(configuration: AuthenticatedVideoStreamConfiguration) async throws -> AVURLAsset? {
+        let settings = URLSessionConfiguration.ephemeral
+        settings.httpCookieStorage = nil
+        settings.httpShouldSetCookies = false
+        settings.urlCache = nil
+        settings.timeoutIntervalForRequest = 20
+        let session = URLSession(configuration: settings, delegate: MediaRedirectAuthorizationDelegate(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (bytes, rawResponse) = try await session.bytes(for: request(configuration: configuration, range: 0 ..< 2))
+        defer { bytes.task.cancel() }
+        try Task.checkCancellation()
+        guard let response = rawResponse as? HTTPURLResponse else { throw AuthenticatedVideoStreamError.invalidResponse }
+        guard response.statusCode == 200 || response.statusCode == 206 else {
+            throw responseError(statusCode: response.statusCode) ?? AuthenticatedVideoStreamError.invalidResponse
+        }
+        guard isHLS(mimeType: response.mimeType) else { return nil }
+        guard let target = response.url, sameOrigin(configuration.url, target) else {
+            throw AuthenticatedVideoStreamError.invalidResponse
+        }
+        let cookie = try playbackCookie(configuration: configuration)
+        return AVURLAsset(url: target, options: [
+            AVURLAssetHTTPCookiesKey: [cookie],
+            AVURLAssetOverrideMIMETypeKey: "application/vnd.apple.mpegurl",
+        ])
+    }
+
+    static func isHLS(mimeType: String?) -> Bool {
+        guard let mime = mimeType?.split(separator: ";", maxSplits: 1).first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return false }
+        return ["application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "audio/x-mpegurl"].contains(mime)
+    }
+
+    /// Per-player session cookie: never in a URL, persistent cookie jar or another asset's path.
+    static func playbackCookie(configuration: AuthenticatedVideoStreamConfiguration) throws -> HTTPCookie {
+        let prefix = "Bearer "
+        guard configuration.authorization.hasPrefix(prefix),
+              ["http", "https"].contains(configuration.url.scheme?.lowercased() ?? ""),
+              configuration.url.host != nil else { throw AuthenticatedVideoStreamError.invalidRequest }
+        let token = String(configuration.authorization.dropFirst(prefix.count))
+        guard !token.isEmpty, token.utf8.allSatisfy({ byte in
+            byte == 0x21 || (0x23 ... 0x2B).contains(byte) || (0x2D ... 0x3A).contains(byte) || (0x3C ... 0x5B).contains(byte) || (0x5D ... 0x7E).contains(byte)
+        }) else { throw AuthenticatedVideoStreamError.invalidRequest }
+        let path = configuration.url.deletingLastPathComponent().deletingLastPathComponent().path + "/"
+        let secure = configuration.url.scheme?.lowercased() == "https" ? "; Secure" : ""
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": "immich_access_token=\(token); Path=\(path); HttpOnly\(secure)"], for: configuration.url)
+        guard let cookie = cookies.first, cookie.name == "immich_access_token", cookie.value == token else {
+            throw AuthenticatedVideoStreamError.invalidRequest
+        }
+        return cookie
+    }
+
+    private static func sameOrigin(_ lhs: URL, _ rhs: URL) -> Bool {
+        func port(_ url: URL) -> Int? {
+            url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80)
+        }
+        return lhs.scheme?.lowercased() == rhs.scheme?.lowercased() && lhs.host?.lowercased() == rhs.host?.lowercased() && port(lhs) == port(rhs)
+    }
+
     static func request(
         configuration: AuthenticatedVideoStreamConfiguration,
         range: Range<Int64>?

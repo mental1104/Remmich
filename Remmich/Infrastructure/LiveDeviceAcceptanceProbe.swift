@@ -120,6 +120,11 @@
             observations["videoSource"] = origin == .devicePhotos ? "PhotoKit" : "ImmichOrCache"
         }
 
+        func videoTransportSelected(_ transport: String) {
+            guard scenario == .video, !finished else { return }
+            observations["videoTransport"] = transport
+        }
+
         func videoError(_ error: any Error, stage: String) {
             guard scenario == .video, !finished else { return }
             var chain: [[String: Any]] = []
