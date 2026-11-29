@@ -5,7 +5,7 @@
     /// Opt-in self-inspection of this App's own normal views and media session only.
     /// No UI-event injection, system automation, fixture account or HTTP control endpoint.
     @MainActor final class LiveDeviceAcceptanceProbe {
-        enum Scenario: String { case cache, home, day, video }
+        enum Scenario: String { case cache, home, day, video, details }
         static let current: LiveDeviceAcceptanceProbe? = {
             let args = ProcessInfo.processInfo.arguments
             guard let flag = args.firstIndex(of: "-remmich-live-acceptance"), args.indices.contains(flag + 1),
@@ -43,6 +43,159 @@
                 guard !Task.isCancelled, let self, !finished else { return }
                 observations["failure"] = "viewOrMediaDidNotComplete"
                 finish(passed: false)
+            }
+        }
+
+        struct DetailActions {
+            let toggle: () -> Void
+            let drag: (CGSize) -> Bool
+            let cancel: () -> Void
+            let close: () -> Void
+        }
+
+        private var detailActions: DetailActions?
+        private var detailOpeningDone = false
+        private var detailImageReady = false
+        private var detailPreviewOpen = false
+        private var detailEvents: [[String: Any]] = []
+        private var detailTask: Task<Void, Never>?
+        private var heartbeatTask: Task<Void, Never>?
+        private var heartbeatGaps: [Double] = []
+
+        func detailMounted(_ actions: DetailActions) {
+            guard scenario == .details, !finished else { return }
+            detailActions = actions
+            detailEvent("viewerMounted")
+        }
+
+        func detailOpeningFinished() {
+            guard scenario == .details, !finished else { return }
+            detailOpeningDone = true
+            detailEvent("openingAnimationFinished")
+        }
+
+        func detailImageDelivered() {
+            guard scenario == .details, !finished, !detailImageReady else { return }
+            detailImageReady = true
+            detailEvent("selectedImageDelivered")
+        }
+
+        func detailDisappeared() {
+            guard scenario == .details, !finished else { return }
+            detailActions = nil
+            detailEvent("viewerRemoved")
+        }
+
+        func detailPreviewReady() {
+            guard scenario == .details, !finished else { return }
+            detailPreviewOpen = true
+            detailEvent("previewReady")
+        }
+
+        func detailPreviewClosed() {
+            guard scenario == .details, !finished else { return }
+            detailPreviewOpen = false
+            detailEvent("previewRemoved")
+        }
+
+        private func detailEvent(_ event: String, duration: Double? = nil) {
+            guard detailEvents.count < 100 else { return }
+            var value: [String: Any] = ["event": event, "milliseconds": Date().timeIntervalSince(startedAt) * 1000]
+            if let duration {
+                value["handlerMilliseconds"] = duration
+            }
+            detailEvents.append(value)
+        }
+
+        private func detailWait(_ predicate: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(10)
+            while !predicate() {
+                guard !finished, !Task.isCancelled, Date() < deadline else { throw CancellationError() }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+
+        func startDetails(open: @escaping () -> Bool, preview: @escaping () -> Bool, closePreview: @escaping () -> Void) {
+            guard scenario == .details, detailTask == nil, claimNavigation(.details) else { return }
+            observations["physicalGesturesExercised"] = false
+            observations["detailMethod"] = "normalAppSelectionPreviewAndPanHandlers"
+            heartbeatTask = Task { [weak self] in
+                var previous = Date()
+                while !Task.isCancelled, let self, !finished {
+                    try? await Task.sleep(for: .milliseconds(10))
+                    let now = Date()
+                    if heartbeatGaps.count < 10000 {
+                        heartbeatGaps.append(now.timeIntervalSince(previous) * 1000)
+                    }
+                    previous = now
+                }
+            }
+            detailTask = Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await Task.sleep(for: .seconds(2))
+                    for iteration in 0 ..< 2 {
+                        detailOpeningDone = false; detailImageReady = false
+                        try await detailWait {
+                            guard detailActions == nil else { return true }
+                            let before = Date()
+                            guard open() else { return false }
+                            detailEvent("openAction-\(iteration)", duration: Date().timeIntervalSince(before) * 1000)
+                            return true
+                        }
+                        try await detailWait { detailActions != nil && detailOpeningDone && detailImageReady }
+                        guard let actions = detailActions else { throw CancellationError() }
+                        for _ in 0 ..< 2 {
+                            let before = Date(); actions.toggle()
+                            detailEvent("toggleChrome", duration: Date().timeIntervalSince(before) * 1000)
+                            try await Task.sleep(for: .milliseconds(250))
+                        }
+                        if iteration == 0 {
+                            var nativeSteps = 0
+                            for step in 1 ... 12 {
+                                let before = Date()
+                                if actions.drag(CGSize(width: Double(step), height: Double(step) * 7)) {
+                                    nativeSteps += 1
+                                }
+                                detailEvent("cancelPanStep", duration: Date().timeIntervalSince(before) * 1000)
+                                try await Task.sleep(for: .milliseconds(16))
+                            }
+                            observations["nativeDismissalSteps"] = nativeSteps
+                            actions.cancel()
+                            try await Task.sleep(for: .milliseconds(450))
+                            for step in 1 ... 12 {
+                                _ = actions.drag(CGSize(width: Double(step), height: Double(step) * 14))
+                                try await Task.sleep(for: .milliseconds(16))
+                            }
+                        }
+                        let before = Date(); actions.close()
+                        detailEvent(iteration == 0 ? "completePanReturn" : "backAction", duration: Date().timeIntervalSince(before) * 1000)
+                        try await detailWait { detailActions == nil }
+                        try await Task.sleep(for: .milliseconds(400))
+                    }
+                    detailPreviewOpen = false
+                    try await detailWait {
+                        let before = Date()
+                        guard preview() else { return false }
+                        detailEvent("previewAction", duration: Date().timeIntervalSince(before) * 1000)
+                        return true
+                    }
+                    try await detailWait { detailPreviewOpen }
+                    closePreview()
+                    try await detailWait { !detailPreviewOpen }
+                    observations["detailEvents"] = detailEvents
+                    observations["maximumMainActorHeartbeatGapMilliseconds"] = heartbeatGaps.max() ?? 0
+                    let sorted = heartbeatGaps.sorted()
+                    observations["p95MainActorHeartbeatGapMilliseconds"] = sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))]
+                    observations["completedOpenReturnCycles"] = 2
+                    heartbeatTask?.cancel()
+                    finish(passed: true)
+                } catch {
+                    observations["detailEvents"] = detailEvents
+                    observations["failure"] = "detailActionOrViewDidNotComplete"
+                    heartbeatTask?.cancel()
+                    finish(passed: false)
+                }
             }
         }
 
@@ -182,7 +335,7 @@
 
         private func finish(passed: Bool) {
             guard !finished else { return }
-            finished = true; timeout?.cancel()
+            finished = true; timeout?.cancel(); heartbeatTask?.cancel()
             defer { idleLease.release() }
             var captured = false
             if let window = window() {

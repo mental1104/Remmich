@@ -109,11 +109,17 @@ final class TimelineAssetPreviewSession: Identifiable {
 
     func completeOpening() {
         guard !isDismissing else { return }
+        #if DEBUG
+            LiveDeviceAcceptanceProbe.current?.detailPreviewReady()
+        #endif
         isOpeningComplete = true
     }
 
     func close() {
         isClosed = true
+        #if DEBUG
+            LiveDeviceAcceptanceProbe.current?.detailPreviewClosed()
+        #endif
         isDismissing = true
         sourceIsReleased = true
         playback?.close()

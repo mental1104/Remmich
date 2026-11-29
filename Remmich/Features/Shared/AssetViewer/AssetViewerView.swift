@@ -535,6 +535,27 @@ struct AssetViewerView: View {
                     viewerEdgeBack(event, viewportSize: fullRect.size, viewportOrigin: fullFrame.origin,
                                    viewerRect: viewerRect, mediaRect: selectedMediaRect)
                 }
+                .onAppear {
+                    #if DEBUG
+                        LiveDeviceAcceptanceProbe.current?.detailMounted(.init(
+                            toggle: { mediaTapped() },
+                            drag: { translation in
+                                updateViewerDismissalDrag(translation: translation, startLocation: CGPoint(x: fullRect.midX, y: fullRect.midY),
+                                                          viewportSize: fullRect.size, viewerRect: viewerRect, mediaRect: selectedMediaRect)
+                                return nativeDismissalController.isActive
+                            },
+                            cancel: { cancelDismissalInteraction() },
+                            close: { completeDragDismissal(viewportSize: fullRect.size, viewportOrigin: fullFrame.origin, mediaRect: selectedMediaRect) }
+                        ))
+                    #endif
+                }
+                .onChange(of: openingIsActive) { _, active in
+                    #if DEBUG
+                        if !active {
+                            LiveDeviceAcceptanceProbe.current?.detailOpeningFinished()
+                        }
+                    #endif
+                }
                 .onChange(of: dismissalRequest) {
                     guard isMemoryViewer else { return }
                     completeDragDismissal(
@@ -748,6 +769,9 @@ struct AssetViewerView: View {
     /// 宿主实际消失时按原顺序收尾；在长SwiftUI表达式外确定数组类型，不改变状态所有权或视图identity。
     /// 原片列表在调用时从实时session/ID字典读取，先固定再取消其余任务，不能捕获构建body时的旧快照。
     private func viewerDidDisappear() {
+        #if DEBUG
+            LiveDeviceAcceptanceProbe.current?.detailDisappeared()
+        #endif
         viewerRefresh.cancel()
         interactiveMapFrame = nil
         returnSource?.stop()
@@ -1132,6 +1156,9 @@ struct AssetViewerView: View {
                           displayedShareImage?.assetID != asset.id || displayedShareImage?.revision != asset.thumbnailRevision
                           || displayedShareImage?.image !== image || displayedShareImage?.tier != source.exportTier else { return }
                     displayedShareImage = (asset.id, asset.thumbnailRevision, image, source.exportTier)
+                    #if DEBUG
+                        LiveDeviceAcceptanceProbe.current?.detailImageDelivered()
+                    #endif
                 },
                 fullResolutionLoadFailed: { message in
                     if let message {
@@ -2027,74 +2054,8 @@ struct AssetViewerView: View {
                     && (value.translation.height > 0
                         || (isMemoryViewer && value.translation.height < 0))
                 if drivesDismissal {
-                    guard !reduceMotion else { return }
-                    pauseVideoForDismissalIfNeeded()
-                    if nativeDismissalController.isActive {
-                        updateNativeDismissal(
-                            translation: value.translation,
-                            viewportHeight: viewportSize.height
-                        )
-                        return
-                    }
-                    if dismissalDragTranslation.height == 0 {
-                        if let asset = session.selectedAsset,
-                           asset.mediaKind != .video,
-                           let transitionImage = media.cachedViewerTransitionImage(
-                               for: asset,
-                               targetPixels: MediaPixelSize(
-                                   width: Int(max(1, viewportSize.width * displayScale)),
-                                   height: Int(max(1, viewportSize.height * displayScale))
-                               )
-                           )
-                        {
-                            let imageRect = selectedRenderedImageRect(in: mediaRect)
-                            let anchor = AssetViewerDismissalGeometry.anchor(
-                                startLocation: value.startLocation,
-                                viewportSize: viewportSize
-                            )
-                            nativeDismissalController.begin(
-                                image: transitionImage,
-                                imageRect: imageRect,
-                                viewportSize: viewportSize,
-                                anchor: anchor,
-                                backdropColor: isMemoryViewer ? .clear : .systemBackground
-                            )
-                            withTransaction(transaction) {
-                                nativeDismissalTransitionActive = true
-                                dismissalDragStartLocation = value.startLocation
-                                infoDragTranslation = 0
-                            }
-                            beginReturningTimelineTransition(for: asset)
-                            updateNativeDismissal(
-                                translation: value.translation,
-                                viewportHeight: viewportSize.height
-                            )
-                            return
-                        }
-                        if let asset = session.selectedAsset {
-                            beginReturningTimelineTransition(for: asset)
-                        }
-                    }
-                    withTransaction(transaction) {
-                        if dismissalViewerRect == nil {
-                            dismissalViewerRect = viewerRect
-                        }
-                        dismissalDragStartLocation = value.startLocation
-                        dismissalDragTranslation = CGSize(
-                            width: value.translation.width,
-                            height: isMemoryViewer
-                                ? value.translation.height
-                                : max(0, value.translation.height)
-                        )
-                        dismissalBackdropOpacity = AssetViewerDismissalGeometry.backgroundOpacity(
-                            translationHeight: AssetViewerDismissalGeometry.dismissalDistance(
-                                translationHeight: value.translation.height,
-                                allowsUpward: isMemoryViewer
-                            ),
-                            viewportHeight: viewportSize.height
-                        )
-                        infoDragTranslation = 0
-                    }
+                    updateViewerDismissalDrag(translation: value.translation, startLocation: value.startLocation,
+                                              viewportSize: viewportSize, viewerRect: viewerRect, mediaRect: mediaRect)
                     return
                 }
                 if isMemoryViewer {
@@ -2249,6 +2210,83 @@ struct AssetViewerView: View {
         returningTimelineThumbnailChanged(asset.id)
         if TimelineAssetOverlay.isVisible(for: asset, savedToPhotos: media.exports.saved(asset), isDownloading: media.exports.isDownloading(asset)) {
             returningLivePhotoBadgeChanged(asset.id)
+        }
+    }
+
+    /// The real pan handler and opt-in runtime check share the same incremental update.
+    private func updateViewerDismissalDrag(translation: CGSize, startLocation: CGPoint,
+                                           viewportSize: CGSize, viewerRect: CGRect, mediaRect: CGRect)
+    {
+        guard !isDismissing, zoomedAssetID == nil else { return }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        guard !reduceMotion else { return }
+        pauseVideoForDismissalIfNeeded()
+        if nativeDismissalController.isActive {
+            updateNativeDismissal(
+                translation: translation,
+                viewportHeight: viewportSize.height
+            )
+            return
+        }
+        if dismissalDragTranslation.height == 0 {
+            if let asset = session.selectedAsset,
+               asset.mediaKind != .video,
+               let transitionImage = media.cachedViewerTransitionImage(
+                   for: asset,
+                   targetPixels: MediaPixelSize(
+                       width: Int(max(1, viewportSize.width * displayScale)),
+                       height: Int(max(1, viewportSize.height * displayScale))
+                   )
+               )
+            {
+                let imageRect = selectedRenderedImageRect(in: mediaRect)
+                let anchor = AssetViewerDismissalGeometry.anchor(
+                    startLocation: startLocation,
+                    viewportSize: viewportSize
+                )
+                nativeDismissalController.begin(
+                    image: transitionImage,
+                    imageRect: imageRect,
+                    viewportSize: viewportSize,
+                    anchor: anchor,
+                    backdropColor: isMemoryViewer ? .clear : .systemBackground
+                )
+                withTransaction(transaction) {
+                    nativeDismissalTransitionActive = true
+                    dismissalDragStartLocation = startLocation
+                    infoDragTranslation = 0
+                }
+                beginReturningTimelineTransition(for: asset)
+                updateNativeDismissal(
+                    translation: translation,
+                    viewportHeight: viewportSize.height
+                )
+                return
+            }
+            if let asset = session.selectedAsset {
+                beginReturningTimelineTransition(for: asset)
+            }
+        }
+        withTransaction(transaction) {
+            if dismissalViewerRect == nil {
+                dismissalViewerRect = viewerRect
+            }
+            dismissalDragStartLocation = startLocation
+            dismissalDragTranslation = CGSize(
+                width: translation.width,
+                height: isMemoryViewer
+                    ? translation.height
+                    : max(0, translation.height)
+            )
+            dismissalBackdropOpacity = AssetViewerDismissalGeometry.backgroundOpacity(
+                translationHeight: AssetViewerDismissalGeometry.dismissalDistance(
+                    translationHeight: translation.height,
+                    allowsUpward: isMemoryViewer
+                ),
+                viewportHeight: viewportSize.height
+            )
+            infoDragTranslation = 0
         }
     }
 

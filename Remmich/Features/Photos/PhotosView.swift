@@ -779,7 +779,11 @@ struct PhotosView: View {
                 #if DEBUG
                     guard isTabContentActivated, let probe = LiveDeviceAcceptanceProbe.current,
                           let assets = semanticCatalog?.assets, !assets.isEmpty else { return }
-                    if probe.scenario == .day, tabDestination == .photos {
+                    if probe.scenario == .details, tabDestination == .photos {
+                        probe.startDetails(open: { semanticRuntime.controller?.liveDetailSelection(preview: false) == true },
+                                           preview: { semanticRuntime.controller?.liveDetailSelection(preview: true) == true },
+                                           closePreview: { dismissPreview() })
+                    } else if probe.scenario == .day, tabDestination == .photos {
                         let groups = Dictionary(grouping: assets, by: { TimelineCaptureDay(capturedAt: $0.timelineLocalDate) })
                         if let asset = assets.first(where: { (groups[TimelineCaptureDay(capturedAt: $0.timelineLocalDate)]?.count ?? 0) >= 4 }), probe.claimNavigation(.day) {
                             selectRoute(.day(semanticBucketID(for: asset), TimelineCaptureDay(capturedAt: asset.timelineLocalDate)), representativeAssetID: asset.id)

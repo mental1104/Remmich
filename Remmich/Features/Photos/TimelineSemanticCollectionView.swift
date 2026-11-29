@@ -1347,6 +1347,27 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         input.selectAsset(catalog.assets[index], Array(catalog.assets[max(0, index - 80) ..< min(catalog.assets.count, index + 81)].reversed()))
     }
 
+    #if DEBUG
+        /// Calls the same App-owned selection/preview actions as a decoded visible grid cell.
+        /// This does not synthesize touches or claim to test recognizer arbitration.
+        func liveDetailSelection(preview: Bool) -> Bool {
+            guard gesture == nil, animator == nil, let input, input.isActive, let catalog, scale.isAssets else { return false }
+            let visible = collection.visibleCells.compactMap { $0 as? TimelineSemanticCollectionCell }.sorted { $0.frame.minY < $1.frame.minY }
+            guard let cell = visible.first(where: { cell in
+                guard cell.coverImage != nil, let id = cell.coverAssetID, let index = catalog.assetIndexes[id] else { return false }
+                let asset = catalog.assets[index]
+                return asset.mediaKind == .image && asset.livePhotoVideoID == nil && resolvedScenes?.covers[index] == nil
+            }), let id = cell.coverAssetID, let index = catalog.assetIndexes[id] else { return false }
+            let assets = Array(catalog.assets[max(0, index - 80) ..< min(catalog.assets.count, index + 81)].reversed())
+            if preview {
+                input.previewAsset?.open(catalog.assets[index], cell.coverImage, assets)
+            } else {
+                activateAsset(id)
+            }
+            return true
+        }
+    #endif
+
     /// 跨日成员附注真正拍摄日；只读原catalog，不把封面日期写回成员摘要。
     private func sceneMemberDate(at index: Int) -> Date? {
         guard let catalog, let cover = resolvedScenes?.coverByMember[index], cover != index,
