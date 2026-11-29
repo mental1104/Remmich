@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// Build once per layout, then inspect only vertically overlapping candidates during scrolling.
