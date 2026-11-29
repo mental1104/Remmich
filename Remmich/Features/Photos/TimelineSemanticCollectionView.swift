@@ -133,7 +133,16 @@ nonisolated struct TimelineLatestScrollSpring {
 }
 
 private final class TimelineSemanticCollectionLayout: UICollectionViewLayout {
-    var frames: [CGRect] = []
+    var frames: [CGRect] = [] {
+        didSet { frameIndex = TimelineFrameQueryIndex(frames: frames) }
+    }
+
+    private var frameIndex = TimelineFrameQueryIndex(frames: [])
+
+    func intersectingIndices(in rect: CGRect) -> [Int] {
+        frameIndex.indices(in: rect)
+    }
+
     var headerIndices: [Int] = [] {
         didSet { headerIndexSet = Set(headerIndices) }
     }
@@ -151,7 +160,12 @@ private final class TimelineSemanticCollectionLayout: UICollectionViewLayout {
         let itemCount = collectionView.numberOfItems(inSection: 0)
         let top = collectionView.contentOffset.y + pinnedHeaderTopInset
         let pinned = TimelinePinnedDayHeaderGeometry.activeIndex(frames: frames, headers: headerIndices, top: top)
-        return frames.indices.compactMap { index in
+        var visible = intersectingIndices(in: rect)
+        if let pinned, !visible.contains(pinned) {
+            visible.append(pinned)
+            visible.sort()
+        }
+        return visible.compactMap { index in
             guard index < itemCount else { return nil }
             let frame = index == pinned
                 ? TimelinePinnedDayHeaderGeometry.frame(at: index, frames: frames, headers: headerIndices, top: top)
@@ -559,6 +573,7 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     private var revision: UInt64?
     private var scale: TimelineSemanticScale = .square
     private var projection: TimelineSemanticProjection?
+    private var materializedAssetBounds: (minY: CGFloat, maxY: CGFloat)?
     private var completeProjections: [TimelineSemanticScale: CompleteProjection] = [:]
     private var resolvedScenes: ResolvedTimelineScenes?
     private var pendingSceneAnchor: (assetID: String, viewportY: CGFloat)?
@@ -1140,6 +1155,12 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
             newerExpansionRearmOffset = nil
         }
         projection = next
+        materializedAssetBounds = nil
+        for item in next.items where !item.isHeader {
+            let previous = materializedAssetBounds
+            materializedAssetBounds = (min(previous?.minY ?? item.frame.minY, item.frame.minY),
+                                       max(previous?.maxY ?? item.frame.maxY, item.frame.maxY))
+        }
         itemIndexes = Dictionary(uniqueKeysWithValues: next.items.enumerated().map { ($0.element.id, $0.offset) })
         scale = next.scale
         layout.frames = next.items.map(\.frame)
@@ -2576,15 +2597,14 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     private func expandWindowIfNeeded() {
-        guard !isExpanding, let projection, let catalog else { return }
-        let cells = projection.items.filter { !$0.isHeader }
-        guard let firstY = cells.map(\.frame.minY).min(), let lastY = cells.map(\.frame.maxY).max() else { return }
+        guard !isExpanding, let projection, let catalog, let bounds = materializedAssetBounds else { return }
+        let firstY = bounds.minY, lastY = bounds.maxY
         let viewport = collection.bounds
         let older = viewport.minY - firstY < viewport.height
         let newer = lastY - viewport.maxY < viewport.height
         // Native indicator dragging can jump beyond the materialized window.
         // Rebuild around the destination using metadata, preserving that offset.
-        if !cells.contains(where: { $0.frame.intersects(viewport) }) {
+        if !layout.intersectingIndices(in: viewport).contains(where: { !projection.items[$0].isHeader }) {
             let maximum = max(0, layout.height - viewport.height + collection.contentInset.bottom)
             guard viewport.minY >= -collection.contentInset.top, viewport.minY <= maximum else { return }
             _ = completeProjection(at: scale)

@@ -1411,3 +1411,18 @@ Native backup controls now put the iCloud option directly in the queue and treat
 The production metadata scanner publishes its known item total before resource enumeration and updates every 64 items, with account/permission/cancellation checks. The UI separates source scanning, server checks, original preparation and upload verification. Matching and foreground backup share a counted screen-idle lease so one operation cannot restore auto-lock while the other still needs the screen; the original setting is restored after the last operation ends. No parallel media exports/uploads were enabled in this change.
 
 Static checks, build, new focused regression execution and deployment results remain pending below. The active iPad backup takes priority over installing this follow-up. No full-CI pass is claimed.
+
+
+### Remmich experience reminders and phone scrolling — 2026-11-29
+
+Read the four open children of the user's Remmich experience reminder. The client now restores a small account-scoped accepted-index display summary before asynchronous catalog restoration, updates it from accepted generations (including legitimate count decreases), and removes it on account-data deletion. It never marks a sync successful or skips reconciliation. Existing installations acquire this cache after their first accepted snapshot/refresh.
+
+The Photos home no longer reserves or displays the memory lane; memories remain under Library. Scoped day/month asset grids use square crops independently of the root semantic density preference, and no longer expose a nonfunctional layout accessibility action when scoped pinch layout switching is disabled.
+
+Ordinary video routing had rejected nil Photos matches even when fresh, version-bound server-only evidence explicitly permitted Immich. It now uses the same fallback proof as thumbnails. Positive Photos identities still prohibit silent Immich substitution. Pending/conflicting Photos evidence has a retryable, localized source-confirmation message instead of the generic unavailable-video error. This fixes an identified routing branch; real playback of the user's previously failing video remains unverified.
+
+The last iPhone gesture sample in outputs/iphone-scroll-latest.json covers only 0.347 seconds/11 intervals: P95/max about 50.8 ms and six intervals longer than twice the expected period. This demonstrates stalls in that short gesture, not a five-second benchmark or their exclusive cause. The collection layout and window-expansion path were redundantly scanning materialized frames on the main thread every scroll frame. A geometry index now bounds intersection queries while preserving arbitrary overlapping/unsorted scene frames and pinned-header behavior; asset bounds are computed at layout installation rather than every scroll tick. Post-install performance acceptance remains pending.
+
+A failed, unused iPhone iOS 27.3 device-symbol extraction occupied 13,779,124,224 allocated bytes. After verifying no open handles and its .copying_lock marker, only that reproducible directory was removed, restoring about 13 GiB. DerivedData, all source worktrees, iPad symbols and all App/backup snapshots were retained. NAS was unreachable, so no unverified cold snapshots were deleted. Xcode and Device Hub are resumed.
+
+The latest read-only iPad diagnostic now reports nativeBackupPaused/running=false. This run did not pause/restart the device App or start another backup; diagnostic completed=0 is a current-run counter, not evidence that persisted completed jobs were erased. Preserve the durable queue and inspect it before any installation there. Build/installation and functional verification results follow separately; reminder completion states are unchanged. No full-CI pass is claimed.

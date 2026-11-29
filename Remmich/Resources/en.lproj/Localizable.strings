@@ -1786,3 +1786,4 @@
 "Connect to Immich before starting backup. Saved progress is retained." = "Connect to Immich before starting backup. Saved progress is retained.";
 "Prepare the full Photos library queue before starting backup. Saved progress is retained." = "Prepare the full Photos library queue before starting backup. Saved progress is retained.";
 "The backup account or settings changed. Reload the queue and start again. Saved progress is retained." = "The backup account or settings changed. Reload the queue and start again. Saved progress is retained.";
+"The video's Photos source is not confirmed yet. Please retry." = "The video's Photos source is not confirmed yet. Please retry.";

@@ -452,6 +452,18 @@ import UIKit
         }
     }
 
+    @Test func strictConfirmedServerOnlyVideoReachesTheImmichPlaybackPath() async throws {
+        let fixture = try await routingFixture(video: true, strictPhotoSourcePolicy: true, hasAssociation: false)
+        defer { fixture.close() }
+        let item = try await fixture.media.localPhotoPlayerItem(assetID: fixture.assetID, revision: routingRevision)
+        #expect(item == nil)
+        #expect(fixture.matches.permitsImmichFallback(assetID: fixture.assetID, revision: routingRevision))
+        #expect(fixture.reader.videoReads == 0)
+        let configuration = try fixture.media.videoStreamConfiguration(assetID: fixture.assetID)
+        #expect(configuration.url.path.hasSuffix("/video/playback"))
+        #expect(fixture.loader.requests.isEmpty)
+    }
+
     /// 普通视频helper返回实际Photos item并记录设备来源，不创建远端视频/图片字节请求。
     @Test func confirmedLocalVideoReturnsCurrentPlayerItem() async throws {
         let fixture = try await routingFixture(video: true)
@@ -600,7 +612,7 @@ private final nonisolated class RoutingOriginChanges: Sendable {
     } else {
         LocalPhotoDisplayAssociationStore(directory: root.appendingPathComponent("display-matches"))
     }
-    let evidenceServer = hasAssociation ? nil : RoutingEmptyEvidenceServer(ownerID: session.userID)
+    let evidenceServer = hasAssociation ? nil : RoutingEmptyEvidenceServer(ownerID: session.userID, type: video ? "VIDEO" : "IMAGE")
     if let evidenceServer {
         RoutingEvidenceProtocol.install(evidenceServer, host: endpoint.host!)
     }
@@ -1029,13 +1041,15 @@ private actor RoutingSourceFactPersistence: LocalPhotoDisplayAssociationPersisti
 /// Host-scoped URLProtocol feeds the real management client; it never accepts another fixture's host.
 private final nonisolated class RoutingEmptyEvidenceServer: Sendable {
     let ownerID: String
+    let type: String
     private let recorded = Mutex<[String]>([])
     var requests: [String] {
         recorded.withLock { $0 }
     }
 
-    init(ownerID: String) {
+    init(ownerID: String, type: String = "IMAGE") {
         self.ownerID = ownerID
+        self.type = type
     }
 
     func response(_ request: URLRequest) throws -> Data {
@@ -1044,7 +1058,7 @@ private final nonisolated class RoutingEmptyEvidenceServer: Sendable {
         let assetPath = "/prefix/api/assets/" + routingAssetID
         if path == assetPath {
             recorded.withLock { $0.append("asset") }
-            return try JSONSerialization.data(withJSONObject: ["id": routingAssetID, "ownerId": ownerID, "type": "IMAGE",
+            return try JSONSerialization.data(withJSONObject: ["id": routingAssetID, "ownerId": ownerID, "type": type,
                                                                "isTrashed": false, "isOffline": false, "isEdited": false,
                                                                "checksum": Data(repeating: 0xAA, count: 20).base64EncodedString(),
                                                                "createdAt": "1970-01-01T00:03:20Z", "fileCreatedAt": "1970-01-01T00:03:20Z", "updatedAt": "1970-01-01T00:05:00Z"])

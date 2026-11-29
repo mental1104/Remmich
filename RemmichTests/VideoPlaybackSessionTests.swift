@@ -3,6 +3,12 @@ import Testing
 @testable import Remmich
 
 struct VideoPlaybackSessionTests {
+    @Test func pendingPhotosSourceIsRetryableWithoutClaimingVideoIsMissing() {
+        #expect(VideoPlaybackSession.normalizedFailure(for: LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed) == .photoSourcePending)
+        #expect(VideoPlaybackSession.normalizedFailure(for: LocalPhotoDisplayEvidencePending.rejectedDisplayIdentity) == .photoSourcePending)
+        #expect(VideoPlaybackFailure.photoSourcePending.allowsRetry)
+    }
+
     @Test func bufferedSecondsUsesTheRangeContainingThePlayhead() {
         let first = CMTimeRange(
             start: CMTime(seconds: 0, preferredTimescale: 600),

@@ -833,10 +833,14 @@ struct PhotosRangeAssetsView: View {
                     interaction: pinchInteraction,
                     onPinch: handlePinch
                 )
-                .accessibilityAction(named: layoutAccessibilityActionName) {
-                    let magnification = assetLayout == .square ? 0.6 : 1.5
-                    guard let gesture = PhotosPinchGesture(magnification: magnification) else { return }
-                    handlePinch(gesture)
+                .accessibilityActions {
+                    if onPinch != nil {
+                        Button(layoutAccessibilityActionName) {
+                            let magnification = assetLayout == .square ? 0.6 : 1.5
+                            guard let gesture = PhotosPinchGesture(magnification: magnification) else { return }
+                            handlePinch(gesture)
+                        }
+                    }
                 }
                 .ignoresSafeArea(.container, edges: libraryTimelineClearance == nil ? [.horizontal, .bottom] : [])
                 .onChange(of: assetLayout) {

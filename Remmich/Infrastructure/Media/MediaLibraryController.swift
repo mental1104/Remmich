@@ -810,7 +810,9 @@ final class MediaLibraryController {
         }
         try validate()
         guard let association else {
-            if localMediaMatches.requiresConfirmedPhotoSource {
+            if localMediaMatches.requiresConfirmedPhotoSource,
+               !localMediaMatches.permitsImmichFallback(assetID: assetID, revision: revision)
+            {
                 throw LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed
             }
             return nil

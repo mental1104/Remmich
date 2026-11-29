@@ -554,6 +554,7 @@ final class LibraryIndexController {
                 status = indexPaused ? .paused : .upToDate
                 applyThumbnailWarmingProgress(cachedProgress)
                 restoreCacheStatus(cachedProgress)
+                saveDisplaySummary()
             }
             Self.logger.info(
                 "Library bootstrap derivatives and projection ready thumbnails=\(thumbnails.count) cachedBytes=\(cachedProgress.cachedBytes) metadataBytes=\(restoredStorageReport.metadataBytes) stageMs=\(Self.elapsedMilliseconds(since: snapshotLoadedAt)) totalMs=\(Self.elapsedMilliseconds(since: bootstrapStartedAt))"
@@ -977,6 +978,7 @@ final class LibraryIndexController {
         lastSuccessfulSyncAt = nil
         do {
             await transfers?.invalidate(namespace: scope.cacheNamespace)
+            preferences.removeObject(forKey: LibraryIndexSummaryCache.key(namespace: scope.cacheNamespace))
             preferences.removeObject(forKey: "library-transfer-cache-intent-\(scope.cacheNamespace)")
             preferences.removeObject(forKey: "library-transfer-place-intent-\(scope.cacheNamespace)")
             try await thumbnailCache.removeAccount(namespace: scope.cacheNamespace)
@@ -1005,6 +1007,7 @@ final class LibraryIndexController {
 
     func deleteStoredAccount(namespace: String) async {
         guard !isDeletingStoredAccount else { return }
+        preferences.removeObject(forKey: LibraryIndexSummaryCache.key(namespace: namespace))
         albumIndex.removePreferences(namespace: namespace)
         collections.removePreferences(namespace: namespace)
         preferences.removeObject(forKey: "library-index-last-success-\(namespace)")
@@ -1170,6 +1173,13 @@ final class LibraryIndexController {
         clearSession()
         backgroundRefreshOnly = refreshOnly
         scope = nextScope
+        if let summary = LibraryIndexSummaryCache.load(from: preferences, namespace: nextScope.cacheNamespace) {
+            indexedAssetCount = summary.indexed
+            indexedPhotoCount = summary.photos
+            indexedVideoCount = summary.videos
+            expectedAssetCount = summary.expected
+            lastUpdatedAt = summary.updatedAt
+        }
         albumIndex.configure(scope: nextScope)
         collections.configure(scope: nextScope)
         let settings = AccountCachePreferences.load(from: preferences, scope: nextScope)
@@ -1887,6 +1897,13 @@ final class LibraryIndexController {
         "library-index-last-success-\(scope.cacheNamespace)"
     }
 
+    private func saveDisplaySummary() {
+        guard let scope else { return }
+        LibraryIndexSummaryCache(indexed: indexedAssetCount, photos: indexedPhotoCount, videos: indexedVideoCount,
+                                 expected: expectedAssetCount, updatedAt: lastUpdatedAt)
+            .save(to: preferences, namespace: scope.cacheNamespace)
+    }
+
     private func recordCacheSync(at date: Date, scope expectedScope: MediaAccountScope) async {
         guard scope == expectedScope else { return }
         thumbnailWarmingLastUpdatedAt = date
@@ -1924,6 +1941,7 @@ final class LibraryIndexController {
         indexedVideoCount = result.indexedVideoCount
         expectedAssetCount = result.expectedAssetCount
         lastPublishedAt = now
+        saveDisplaySummary()
     }
 
     private func publish(_ progress: LibraryIndexProgress, expectedRunID: UInt64) {

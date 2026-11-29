@@ -1061,7 +1061,7 @@ struct PhotosView: View {
             // Keep the row's scroll clearance while compact chrome hides it,
             // so showing the row does not move the timeline underneath it.
             let bottomClearance = max(libraryTimelineClearance?.bottom ?? 0, isPhone ? barHeight : 0)
-            let reservesMemoryLane = semanticScale.isAssets
+            let reservesMemoryLane = tabDestination == .library && semanticScale.isAssets
                 && navigationPath.isEmpty
                 && store.memoryLaneState == .loaded
                 && !store.memories.isEmpty
@@ -1365,8 +1365,7 @@ struct PhotosView: View {
             media: media,
             tabBarTop: tabBarTop,
             libraryTimelineClearance: libraryTimelineClearance,
-            assetLayout: presentation.preferences.assetLayout,
-            onPinch: pinchLibraryRange,
+            assetLayout: .square,
             visibilityChanged: updateVisibility,
             viewportChanged: updateViewport,
             transitionNamespace: viewerNamespace,
@@ -2082,7 +2081,7 @@ struct PhotosView: View {
     }
 
     private var memoryMaterialVisible: Bool {
-        !compactChrome
+        tabDestination == .library && !compactChrome
             && navigationPath.isEmpty
             && store.memoryLaneState == .loaded
             && !store.memories.isEmpty

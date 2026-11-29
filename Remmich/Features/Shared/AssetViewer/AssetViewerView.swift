@@ -3064,6 +3064,8 @@ struct AssetViewerView: View {
             "Audio playback could not be started."
         case .firstFrameTimedOut:
             "The first video frame did not become ready."
+        case .photoSourcePending:
+            "The video's Photos source is not confirmed yet. Please retry."
         case .unknown:
             "This video is currently unavailable."
         }

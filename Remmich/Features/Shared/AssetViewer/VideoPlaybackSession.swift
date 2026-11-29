@@ -56,13 +56,14 @@ nonisolated enum VideoPlaybackFailure: Equatable, Sendable {
     case invalidRange
     case audioSession
     case firstFrameTimedOut
+    case photoSourcePending
     case unknown
 
     var allowsRetry: Bool {
         switch self {
         case let .network(retryable):
             retryable
-        case .playbackServiceReset, .invalidRange, .audioSession, .firstFrameTimedOut:
+        case .playbackServiceReset, .invalidRange, .audioSession, .firstFrameTimedOut, .photoSourcePending:
             true
         case .authentication, .unavailable, .unsupportedMedia, .unknown:
             false
@@ -760,6 +761,11 @@ final class VideoPlaybackSession {
     nonisolated static func normalizedFailure(
         for error: any Error
     ) -> VideoPlaybackFailure? {
+        // A pending Photos identity is not evidence that the video is unavailable.
+        // Keep Photos as the source of truth; offer retry without silently changing source.
+        if error is LocalPhotoDisplayEvidencePending {
+            return .photoSourcePending
+        }
         if let streamError = error as? AuthenticatedVideoStreamError {
             return switch streamError {
             case .unauthorized: .authentication
