@@ -2530,8 +2530,7 @@ struct AssetViewerView: View {
             startLocation: dismissalDragStartLocation,
             viewportSize: viewportSize
         )
-        if isMemoryViewer,
-           !nativeDismissalController.isActive,
+        if !nativeDismissalController.isActive,
            asset.mediaKind != .video,
            let transitionImage = dismissalTransitionImage(
                for: asset,
@@ -2546,7 +2545,7 @@ struct AssetViewerView: View {
                 imageRect: imageRect,
                 viewportSize: viewportSize,
                 anchor: anchor,
-                backdropColor: .clear
+                backdropColor: isMemoryViewer ? .clear : .systemBackground
             )
             var transaction = Transaction()
             transaction.disablesAnimations = true
