@@ -10,7 +10,7 @@ import Testing
         let fixture = try ReconciliationFixture(ids: ids)
         defer { fixture.cleanup() }
         fixture.remote.events = try [reconciliationMarker(fixture.assetID, cloud: "cloud-" + ids[0])]
-            + (ids.dropFirst().map { try reconciliationOrigin(fixture.assetID, cloud: "cloud-" + $0) })
+            + (ids.map { try reconciliationOrigin(fixture.assetID, cloud: "cloud-" + $0) })
         try await #require(fixture.worker.run(scope: fixture.scope, remote: fixture.remote, validateContext: {})).value
         let rows = try await fixture.store.localWork(localIDs: ids, scope: fixture.scope)
         #expect(rows.count == 64 && rows.allSatisfy { $0.result == .matched })
