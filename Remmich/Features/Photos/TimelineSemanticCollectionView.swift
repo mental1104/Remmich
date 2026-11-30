@@ -789,6 +789,29 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         guard view.bounds.width > 0, view.bounds.height > 0 else { return }
         let changed = lastSize != view.bounds.size
         guard changed else { return }
+        // Chrome can change only the viewport height. A tall timeline's item
+        // geometry still has the same width/column layout; rebuilding 90k frames
+        // here stalls both scrolling and viewer presentation.
+        let nextSize = view.bounds.size
+        let minimumHeight = max(collection.bounds.height, nextSize.height) - collection.contentInset.bottom
+        if lastSize.width == nextSize.width,
+           (lastSize.width < lastSize.height) == (nextSize.width < nextSize.height),
+           let projection, projection.height > minimumHeight
+        {
+            let latest = isAtLatest
+            let offset = collection.contentOffset.y
+            isInstalling = true
+            collection.frame = view.bounds
+            lastSize = nextSize
+            let bottom = max(-collection.contentInset.top, layout.height - nextSize.height + collection.contentInset.bottom)
+            collection.contentOffset.y = latest ? bottom : min(bottom, max(-collection.contentInset.top, offset))
+            lastOffset = collection.contentOffset.y
+            completeProjections = completeProjections.filter { $0.value.projection.height > minimumHeight }
+            layout.invalidateLayout()
+            isInstalling = false
+            updateVisibleHeaderAppearances()
+            return
+        }
         cancelLatestScroll()
         let focus = focusedItem(at: CGPoint(x: collection.bounds.midX, y: collection.bounds.midY))
         let focusY = focus.map { $0.frame.midY - collection.contentOffset.y }
@@ -944,8 +967,12 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         let needsScale = scale != value.scale
         scale = value.scale
         let bottomInsetChanged = abs(collection.contentInset.bottom - value.bottomClearance) > 0.5
+        let largestMinimumHeight = max(0, collection.bounds.height - min(collection.contentInset.bottom, value.bottomClearance))
+        let bottomAlignmentChanged = bottomInsetChanged && (projection?.height ?? 0) <= largestMinimumHeight
         if bottomInsetChanged {
-            completeProjections.removeAll()
+            // Only a short, bottom-aligned projection depends on this clearance.
+            // Full-library geometry must survive compact-tab-bar changes.
+            completeProjections = completeProjections.filter { $0.value.projection.height > largestMinimumHeight }
         }
         let topInsetChanged = abs(collection.contentInset.top - value.topClearance) > 0.5
         let pinnedInset = value.pinnedHeaderTopClearance ?? value.topClearance
@@ -967,6 +994,11 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
             bottom: value.bottomClearance + TimelineSemanticProjection.bottomPadding,
             right: 0
         )
+        if bottomInsetChanged, !bottomAlignmentChanged {
+            let bottom = max(-value.topClearance, layout.height - collection.bounds.height + value.bottomClearance)
+            collection.contentOffset.y = latest ? bottom : min(bottom, max(-value.topClearance, oldOffsetY))
+            lastOffset = collection.contentOffset.y
+        }
         if (topInsetChanged || pinnedInsetChanged) && !bottomInsetChanged {
             collection.contentOffset.y = wasAtTop && !latest ? -value.topClearance : oldOffsetY
             lastOffset = collection.contentOffset.y
@@ -1022,7 +1054,7 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
                     settleLatestScroll(distance: needsCatalog || needsScale ? collection.bounds.height : oldBottomGap, velocity: velocity)
                 }
             }
-        } else if needsCatalog || needsScale || needsScenes || projectionMissing || bottomInsetChanged {
+        } else if needsCatalog || needsScale || needsScenes || projectionMissing || bottomAlignmentChanged {
             let focus = oldFocusID.flatMap { value.catalog.assetIndexes[$0] } ?? max(0, value.catalog.assets.count - 1)
             if lastSize.width > 0 {
                 install(makeProjection(scale: scale, focus: focus, range: needsCatalog || needsScale || needsScenes || projectionMissing ? nil : projection?.nodeRange),
