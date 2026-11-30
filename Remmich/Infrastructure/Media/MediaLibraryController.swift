@@ -129,7 +129,8 @@ final class MediaLibraryController {
                                           actualPhotosReaderCalls: actualPhotosReaderCalls,
                                           localMatchingEnabled: localMediaMatches.enabled,
                                           photosAuthorization: authorization,
-                                          associationCount: localMediaMatches.metadataMatches + localMediaMatches.checksumMatches)
+                                          associationCount: localMediaMatches.metadataMatches + localMediaMatches.checksumMatches,
+                                          preloading: thumbnailPreloader.statistics)
         }
 
         private nonisolated struct ThumbnailRouteSnapshot: Encodable, Equatable, Sendable {
@@ -145,6 +146,7 @@ final class MediaLibraryController {
             let localMatchingEnabled: Bool
             let photosAuthorization: String
             let associationCount: Int
+            let preloading: IncrementalThumbnailPreloader<MediaRequestDescriptor>.Statistics
         }
     #endif
 
@@ -217,14 +219,11 @@ final class MediaLibraryController {
     @ObservationIgnored private var pendingViewerOriginals: [String: TimelineAssetSummary] = [:]
     @ObservationIgnored private var viewerMotionCleanup: Task<Void, Never>?
     private var residencyLoadTask: Task<Void, Never>?
-    @ObservationIgnored private var timelinePreloadPipeline: ImagePipeline?
-    @ObservationIgnored private weak var timelinePreloadOwner: ImagePipeline?
+    @ObservationIgnored private let thumbnailPreloader = IncrementalThumbnailPreloader<MediaRequestDescriptor>()
     private var lastTimelinePlan = TimelineResidencyPlan.empty
     private var lastTimelineTargetPixels: MediaPixelSize?
     private var residencyScopeGeneration = 0
     private var residencyPreloadGeneration = 0
-    private var activeResidencyPreloadGeneration: Int?
-    private var cumulativePreloadCancellationCount = 0
     private var startupTraceStartedAt: Date?
     @ObservationIgnored private var openingPhotosSignal: AsyncStream<Void>.Continuation?
     private(set) var awaitsFirstVisibleStartupPhoto = false
@@ -1540,84 +1539,45 @@ final class MediaLibraryController {
         thumbnailInventoryRevision &+= 1
     }
 
-    private func thumbnailPreloadPipeline(for owner: ImagePipeline) -> ImagePipeline {
-        if timelinePreloadOwner === owner, let timelinePreloadPipeline {
-            return timelinePreloadPipeline
-        }
-        timelinePreloadPipeline?.invalidate()
-        var configuration = owner.configuration
-        configuration.dataLoadingQueue = .init(maxConcurrentOperationCount: 2)
-        configuration.imageDecodingQueue = .init(maxConcurrentOperationCount: 1)
-        let pipeline = ImagePipeline(configuration: configuration)
-        timelinePreloadOwner = owner
-        timelinePreloadPipeline = pipeline
-        return pipeline
-    }
-
-    func updateTimelineResidency(
-        _ plan: TimelineResidencyPlan,
-        targetPixels: MediaPixelSize
-    ) {
+    func updateTimelineResidency(_ plan: TimelineResidencyPlan, targetPixels: MediaPixelSize) {
         lastTimelinePlan = plan
         lastTimelineTargetPixels = targetPixels
-        if activeResidencyPreloadGeneration != nil {
-            cumulativePreloadCancellationCount += 1
-            let cancellationCount = cumulativePreloadCancellationCount
-            Self.logger.info(
-                "Timeline preload superseded totalCancellations=\(cancellationCount)"
-            )
-        }
         residencyLoadTask?.cancel()
         residencyPreloadGeneration += 1
-        let preloadGeneration = residencyPreloadGeneration
-        activeResidencyPreloadGeneration = preloadGeneration
-
-        let assets = Self.preloadAssets(in: plan)
-        let warmDescriptors = Self.sourceWarmupAssets(in: plan)
-            .map { Self.thumbnailDescriptor(for: $0, targetPixels: targetPixels) }
-        let pipeline = pipeline.map { thumbnailPreloadPipeline(for: $0) }
-        let residency = timelineResidency
+        let generation = residencyPreloadGeneration
         let scopeGeneration = residencyScopeGeneration
-        let expectedScope = scope
-        let startedAt = Date()
+        let residency = timelineResidency
+        let warm = Self.sourceWarmupAssets(in: plan).map { Self.thumbnailDescriptor(for: $0, targetPixels: targetPixels) }
         residencyLoadTask = Task { [weak self] in
             await residency.updatePlan(plan, scopeGeneration: scopeGeneration)
-            guard let self, !Task.isCancelled, scope == expectedScope,
-                  activeResidencyPreloadGeneration == preloadGeneration, residencyScopeGeneration == scopeGeneration else { return }
-            // Read only bounded persisted source metadata before creating speculative media
-            // requests. Real Photos/current-source validation still runs for every image.
-            try? await localMediaMatches.warmDisplaySources(Array(warmDescriptors), using: management)
-            guard !Task.isCancelled, scope == expectedScope,
-                  activeResidencyPreloadGeneration == preloadGeneration, residencyScopeGeneration == scopeGeneration else { return }
-            let work = assets.compactMap { asset -> (MediaRequestDescriptor, ImageRequest)? in
-                let descriptor = Self.thumbnailDescriptor(for: asset, targetPixels: targetPixels)
-                guard let request = imageRequest(for: descriptor, priority: .low, isSpeculative: true) else { return nil }
-                return (descriptor, request)
-            }
-            Self.logger.info(
-                "Timeline preload started generation=\(preloadGeneration) requested=\(work.count) targetWidth=\(targetPixels.width) targetHeight=\(targetPixels.height)"
-            )
-            let summary: PreloadSummary = if let pipeline, !Task.isCancelled {
-                await Self.preload(
-                    work,
-                    pipeline: pipeline,
-                    residency: residency,
-                    scopeGeneration: scopeGeneration
-                )
-            } else {
-                .cancelled(requested: work.count)
-            }
-            guard activeResidencyPreloadGeneration == preloadGeneration
-            else { return }
-            let residencyEntries = await residency.count
-            let residencyDecodedBytes = await residency.byteCount
-            activeResidencyPreloadGeneration = nil
-            residencyLoadTask = nil
-            let cancellationCount = cumulativePreloadCancellationCount
-            Self.logger.info(
-                "Timeline preload finished generation=\(preloadGeneration) requested=\(summary.requested) memoryHits=\(summary.memoryHits) diskHits=\(summary.diskHits) managedFileLoads=\(summary.managedFileLoads) networkLoads=\(summary.networkLoads) failures=\(summary.failures) cancelled=\(summary.cancelled) residencyEntries=\(residencyEntries) residencyDecodedBytes=\(residencyDecodedBytes) elapsedMs=\(Self.elapsedMilliseconds(since: startedAt)) totalCancellations=\(cancellationCount)"
-            )
+            guard !Task.isCancelled, let self, residencyPreloadGeneration == generation else { return }
+            try? await localMediaMatches.warmDisplaySources(warm, using: management)
         }
+        guard let pipeline, let scope else { thumbnailPreloader.cancelAll(); return }
+        let keys = Self.preloadAssets(in: plan).map { Self.thumbnailDescriptor(for: $0, targetPixels: targetPixels) }
+        // At most two speculative consumers share the visible pipeline's six loading
+        // slots. Nuke coalesces equal current-source requests and raises visible priority.
+        thumbnailPreloader.update(keys, operation: { [weak self] descriptor in
+            guard let self, !Task.isCancelled, self.scope == scope, self.pipeline === pipeline,
+                  residencyScopeGeneration == scopeGeneration else { return false }
+            do {
+                try await localMediaMatches.warmDisplaySources([descriptor], using: management)
+                try Task.checkCancellation()
+                guard self.scope == scope, self.pipeline === pipeline,
+                      residencyScopeGeneration == scopeGeneration,
+                      let request = imageRequest(for: descriptor, priority: .low, isSpeculative: true) else { return false }
+                let response = try await pipeline.imageTask(with: request).response
+                try Task.checkCancellation()
+                guard self.scope == scope, self.pipeline === pipeline,
+                      residencyScopeGeneration == scopeGeneration else { return false }
+                await residency.retain(response.container, for: descriptor, scopeGeneration: scopeGeneration)
+                return true
+            } catch { return false }
+        }, changed: { [weak self] in
+            #if DEBUG
+                self?.scheduleThumbnailRouteSave()
+            #endif
+        })
     }
 
     func retainTimelineThumbnail(
@@ -1781,6 +1741,7 @@ final class MediaLibraryController {
     }
 
     func handleMemoryPressure() {
+        thumbnailPreloader.cancelAll()
         Self.logger.notice("Memory warning received; purging decoded media caches")
         pipeline?.cache.removeAll(caches: .memory)
         prefetcher?.stopPrefetching()
@@ -1791,6 +1752,7 @@ final class MediaLibraryController {
     }
 
     func handleBackgroundTransition() {
+        thumbnailPreloader.cancelAll()
         localMediaMatches.suspendFullLibraryMatching()
         localMediaMatches.pauseCompletedAssociationRecovery()
         photoBackups.automaticConditionsChanged(using: management, scope: scope, active: false)
@@ -1813,8 +1775,7 @@ final class MediaLibraryController {
     }
 
     func clearAll() {
-        timelinePreloadPipeline?.invalidate()
-        timelinePreloadPipeline = nil; timelinePreloadOwner = nil
+        thumbnailPreloader.cancelAll()
         localPhotoFallbackPipeline?.invalidate()
         localPhotoFallbackPipeline = nil; localPhotoFallbackOwner = nil
         management.configure(session: nil, endpoint: nil)
@@ -1848,7 +1809,6 @@ final class MediaLibraryController {
         activeAPIURL = nil
         lastTimelinePlan = .empty
         lastTimelineTargetPixels = nil
-        activeResidencyPreloadGeneration = nil
         timelinePresentationStartedAt = nil
         didLogFirstTimelineThumbnail = false
         warmedThumbnailURLs.removeAll()
@@ -2038,76 +1998,6 @@ final class MediaLibraryController {
             .map(\.self)
     }
 
-    private nonisolated static func preload(
-        _ work: [(MediaRequestDescriptor, ImageRequest)],
-        pipeline: ImagePipeline,
-        residency: TimelineThumbnailResidency,
-        scopeGeneration: Int
-    ) async -> PreloadSummary {
-        await withTaskGroup(of: PreloadOutcome.self, returning: PreloadSummary.self) { group in
-            var iterator = work.makeIterator()
-            var summary = PreloadSummary(requested: work.count)
-            for _ in 0 ..< 2 {
-                guard let item = iterator.next() else { break }
-                group.addTask {
-                    await load(
-                        item,
-                        pipeline: pipeline,
-                        residency: residency,
-                        scopeGeneration: scopeGeneration
-                    )
-                }
-            }
-            while let outcome = await group.next() {
-                summary.record(outcome)
-                guard !Task.isCancelled else {
-                    group.cancelAll()
-                    continue
-                }
-                if let item = iterator.next() {
-                    group.addTask {
-                        await load(
-                            item,
-                            pipeline: pipeline,
-                            residency: residency,
-                            scopeGeneration: scopeGeneration
-                        )
-                    }
-                }
-            }
-            if Task.isCancelled {
-                group.cancelAll()
-            }
-            summary.cancelled += max(0, summary.requested - summary.completed)
-            return summary
-        }
-    }
-
-    private nonisolated static func load(
-        _ item: (MediaRequestDescriptor, ImageRequest),
-        pipeline: ImagePipeline,
-        residency: TimelineThumbnailResidency,
-        scopeGeneration: Int
-    ) async -> PreloadOutcome {
-        guard !Task.isCancelled else { return .cancelled }
-        do {
-            let response = try await pipeline.imageTask(with: item.1).response
-            guard !Task.isCancelled else { return .cancelled }
-            await residency.retain(
-                response.container,
-                for: item.0,
-                scopeGeneration: scopeGeneration
-            )
-            return switch response.cacheType {
-            case .memory: .memory
-            case .disk: .disk
-            case nil: item.1.url == nil ? .managedFile : .network
-            }
-        } catch {
-            return Task.isCancelled ? .cancelled : .failed
-        }
-    }
-
     private nonisolated static func elapsedMilliseconds(since start: Date) -> Int {
         Int(Date().timeIntervalSince(start) * 1000)
     }
@@ -2128,46 +2018,6 @@ final class MediaLibraryController {
         let name: String
         let startedAt: Date
         var requestedAssetID: String?
-    }
-
-    private nonisolated enum PreloadOutcome: Sendable {
-        case memory
-        case disk
-        case managedFile
-        case network
-        case failed
-        case cancelled
-    }
-
-    private nonisolated struct PreloadSummary: Sendable {
-        let requested: Int
-        var memoryHits = 0
-        var diskHits = 0
-        var managedFileLoads = 0
-        var networkLoads = 0
-        var failures = 0
-        var cancelled = 0
-
-        static func cancelled(requested: Int) -> Self {
-            var value = Self(requested: requested)
-            value.cancelled = requested
-            return value
-        }
-
-        var completed: Int {
-            memoryHits + diskHits + managedFileLoads + networkLoads + failures + cancelled
-        }
-
-        mutating func record(_ outcome: PreloadOutcome) {
-            switch outcome {
-            case .memory: memoryHits += 1
-            case .disk: diskHits += 1
-            case .managedFile: managedFileLoads += 1
-            case .network: networkLoads += 1
-            case .failed: failures += 1
-            case .cancelled: cancelled += 1
-            }
-        }
     }
 }
 
