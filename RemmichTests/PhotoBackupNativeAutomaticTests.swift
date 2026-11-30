@@ -8,6 +8,22 @@ import Testing
 /// Real Controller/Coordinator/SQLite/Worker/client; synthetic Photos, files and private HTTP only.
 @Suite("Native foreground original backup")
 @MainActor struct PhotoBackupNativeAutomaticTests {
+    @Test(.timeLimit(.minutes(1)))
+    func idleNativeCyclesDoNotFeedTheirOwnManagementRevisionBackIntoTheScheduler() async throws {
+        try await withNativeAutomatic(enabled: true) { f in
+            let before = f.manager.revision
+            let payloads = try await f.journal().jobs.map(nativeAutomaticPayload)
+            await f.activate()?.value
+            #expect(f.manager.revision == before)
+            #expect(!f.controller.running)
+            await f.request()?.value
+            #expect(f.manager.revision == before)
+            #expect(!f.controller.running)
+            #expect(f.exporter.observations.isEmpty && f.server.counts == [0, 0, 0, 0])
+            #expect(try await f.journal().jobs.map(nativeAutomaticPayload) == payloads)
+        }
+    }
+
     @Test
     func nativeHistoryDeltaRetainsUnchangedWorkAndReceiptsWithoutAnInventoryRead() async throws {
         try await withNativeAutomatic(enabled: true) { f in

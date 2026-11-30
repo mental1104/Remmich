@@ -140,6 +140,8 @@ import Photos
     @ObservationIgnored private var nativeInventoryMode = "none"
     @ObservationIgnored private var nativeBaselineReason = "none"
     @ObservationIgnored private var nativeChangedCount = 0
+    @ObservationIgnored private var nativeAutomaticCycleCount = 0
+    @ObservationIgnored private var nativeIdleCycleCount = 0
     @ObservationIgnored private var automaticTask: Task<Void, Never>?
     @ObservationIgnored private weak var automaticManager: LibraryManagementController?
     @ObservationIgnored private var automaticManagerGeneration: UUID?
@@ -867,11 +869,18 @@ import Photos
         }
         let owner = manager.generation
         running = true
+        if mode.isNativeAutomatic {
+            nativeAutomaticCycleCount += 1
+        }
         completed = 0; duplicates = 0; failed = 0; processed = 0; skipped = 0; review = 0
         statusMessage = "正在准备备份队列，可随时暂停。"
         continuityMessage = "正在读取并核对已保存的任务。"
         writeDiagnostics(phase: "preparingBackup", force: true)
         task = Task {
+            // An idle automatic cycle must not emit the management revision which
+            // AppShell feeds back into automaticLibraryChanged. Preserve refreshes
+            // on errors or actual original work, including uncertain remote writes.
+            var shouldPublishChanges = true
             let screenLease = PhotoLibraryIdleTimerLease(timer: ApplicationPhotoReconciliationIdleTimer.shared)
             screenLease.acquire()
             defer { screenLease.release() }
@@ -885,7 +894,9 @@ import Photos
                 if manager.generation == owner, completed > 0 || duplicates > 0 {
                     localMatches?.originalBackupEvidenceDidChange(using: manager)
                 }
-                manager.publishChanges(ifGeneration: owner)
+                if shouldPublishChanges {
+                    manager.publishChanges(ifGeneration: owner)
+                }
                 if usesNativeLibrarySource, nativeForegroundBackupEnabled, automaticTask == nil, !Task.isCancelled {
                     requestAutomaticWork()
                 }
@@ -989,6 +1000,12 @@ import Photos
                     self.queue.restore(journal.jobs, scope: scope)
                     self.total = journal.jobs.count { $0.stage == .queued }
                     self.preparingNativeSources = false
+                    if mode.isNativeAutomatic, self.total == 0 {
+                        self.nativeIdleCycleCount += 1
+                        // There is no original work to admit. In particular, do not
+                        // retire/restart display matching merely to preflight zero jobs.
+                        return PhotoBackupRunResult()
+                    }
                     let cloud = journal.allowCloud
                     self.writeDiagnostics(phase: "preflighting", force: true)
                     // management占用整个执行周期，防止多个窗口同时通过同一写通道执行队列。
@@ -1026,6 +1043,9 @@ import Photos
                     }
                 }
                 try Self.validate(manager, owner: owner, scope: scope)
+                if mode.isNativeAutomatic {
+                    shouldPublishChanges = result.completed > 0 || result.failed > 0
+                }
                 let current = try await store.loadPhotoBackups(scope: scope)
                 try Self.validate(manager, owner: owner, scope: scope)
                 apply(current, scope: scope, restoreConfiguration: !mode.isNativeAutomatic && (!mode.onlyUnattempted || !requiresSelectionScan))
@@ -1222,6 +1242,12 @@ import Photos
             diagnosticValues["nativeInventoryMode"] = nativeInventoryMode
             diagnosticValues["nativeBaselineReason"] = nativeBaselineReason
             diagnosticValues["nativeChangedCount"] = nativeChangedCount
+            diagnosticValues["nativeAutomaticCycleCount"] = nativeAutomaticCycleCount
+            diagnosticValues["nativeIdleCycleCount"] = nativeIdleCycleCount
+            diagnosticValues["savedQueueTotal"] = queue.total
+            diagnosticValues["savedQueueCompleted"] = queue.completed
+            diagnosticValues["savedQueuePending"] = queue.pending
+            diagnosticValues["savedQueueFailed"] = queue.failed
             diagnosticValues["startReason"] = startReason; diagnosticValues["startGates"] = startGates
             if let data = try? JSONSerialization.data(withJSONObject: diagnosticValues, options: [.sortedKeys]) {
                 try? data.write(to: diagnosticsURL, options: .atomic)
