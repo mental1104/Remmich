@@ -719,6 +719,7 @@ struct AssetViewerView: View {
             }
             .onChange(of: showsInfo) { _, shown in
                 if !shown {
+                    infoScrollDismissalBlocked = false
                     interactiveMapFrame = nil
                 }
             }
@@ -1845,7 +1846,7 @@ struct AssetViewerView: View {
                             .foregroundStyle(favorite.value(for: asset) ? Color.red : Color.primary)
                             .frame(width: controlHitSize, height: controlHitSize)
                         }
-                        .disabled(favorite.busy || media.management.busy || !favorite.canChange(asset, manager: media.management, local: media.savedPhotosLibrary))
+                        .disabled(favorite.busy || !favorite.canChange(asset, manager: media.management, local: media.savedPhotosLibrary))
                         .accessibilityLabel(L10n.string(favorite.value(for: asset) ? "Unfavorite" : "Favorite"))
                         .accessibilityValue(favorite.value(for: asset) ? "On" : "Off")
                         .accessibilityIdentifier("asset-viewer-favorite")

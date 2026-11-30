@@ -436,6 +436,7 @@ final class LivePhotoRoutingAcceptanceUITests: XCTestCase {
         if info.exists, info.isHittable {
             info.tap()
             try stopForSystemOrAppAlert(in: app)
+            expandLoadingDetailsIfAvailable(in: app)
             _ = app.descendants(matching: .any).matching(identifier: "asset-viewer-load-original").firstMatch.waitForExistence(timeout: 3)
             recordDetailSummary("live-details-info-state", app: app)
         }
@@ -483,6 +484,7 @@ final class LivePhotoRoutingAcceptanceUITests: XCTestCase {
         guard panel.waitForExistence(timeout: 3) else {
             throw XCTSkip("Info did not expose its known panel; original state remains unknown.")
         }
+        expandLoadingDetailsIfAvailable(in: app)
         let originals = panel.descendants(matching: .any).matching(identifier: "asset-viewer-load-original")
         let loaded = originals.matching(NSPredicate(format: "label IN %@", ["Original loaded", "Original Loaded", "原片已载入"])).firstMatch
         let failed = panel.descendants(matching: .any).matching(identifier: "asset-viewer-full-resolution-error")
@@ -819,6 +821,14 @@ final class LivePhotoRoutingAcceptanceUITests: XCTestCase {
             lines.append("\(identifier).exists=\(app.descendants(matching: .any).matching(identifier: identifier).firstMatch.exists)")
         }
         attachAnonymous(lines, name: name)
+    }
+
+    @MainActor private func expandLoadingDetailsIfAvailable(in app: XCUIApplication) {
+        guard !app.descendants(matching: .any).matching(identifier: "asset-viewer-load-original").firstMatch.exists else { return }
+        let disclosure = app.buttons.matching(identifier: "asset-viewer-loading-details").firstMatch
+        if disclosure.exists, disclosure.isHittable {
+            disclosure.tap()
+        }
     }
 
     @MainActor private func recordDetailSummary(_ name: String, app: XCUIApplication) {

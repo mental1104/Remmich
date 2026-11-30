@@ -80,6 +80,26 @@ final class LibraryManagementController {
         }
     }
 
+    /// 收藏只写isFavorite，不等待长时间原片上传的busy锁；每次await后仍验证账号/端点代际。
+    func updateFavorite(_ id: String, expectedOwner: String, value: Bool) async throws {
+        guard let client else { throw LibraryWriteError.unavailable }
+        let owner = generation
+        let fresh = try await client.asset(id)
+        try Task.checkCancellation()
+        guard generation == owner, fresh.id == id, fresh.ownerId == expectedOwner, fresh.ownerId == client.userID,
+              !fresh.isTrashed, ["timeline", "archive"].contains(fresh.visibility) else { throw LibraryWriteError.unavailable }
+        if fresh.isFavorite != value {
+            try await client.update(id, favorite: value)
+            try Task.checkCancellation()
+            guard generation == owner else { throw LibraryWriteError.changedAccount }
+            let verified = try await client.asset(id)
+            try Task.checkCancellation()
+            guard generation == owner, verified.id == id, verified.ownerId == expectedOwner, !verified.isTrashed,
+                  ["timeline", "archive"].contains(verified.visibility), verified.isFavorite == value else { throw LibraryWriteError.unavailable }
+        }
+        publishChanges(ifGeneration: owner)
+    }
+
     /// 伙伴时间线写入已确认或结果未知时仅请求重新读取；代际不符不把旧账号意图发给当前索引。
     func publishPartnerTimelineChange(ifGeneration owner: UUID) {
         guard owner == generation else { return }

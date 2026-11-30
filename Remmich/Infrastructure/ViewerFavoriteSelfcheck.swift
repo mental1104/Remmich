@@ -26,6 +26,21 @@
             checks["likeVerified"] = controller.value(for: asset) && FavoriteFixtureProtocol.snapshot().favorite
             await controller.toggle(asset, manager: manager, local: nil)
             checks["unlikeVerified"] = !controller.value(for: asset) && !FavoriteFixtureProtocol.snapshot().favorite
+            let gate = AsyncStream<Void>.makeStream()
+            let holding = Task { try await manager.perform(publishChange: false) { _ in
+                for await _ in gate.stream {
+                    break
+                }
+                return true
+            } }
+            while !manager.busy {
+                await Task.yield()
+            }
+            await controller.toggle(asset, manager: manager, local: nil)
+            checks["favoriteDoesNotWaitForBackup"] = manager.busy && controller.value(for: asset) && FavoriteFixtureProtocol.snapshot().favorite
+            gate.continuation.finish()
+            _ = try await holding.value
+            await controller.toggle(asset, manager: manager, local: nil)
             FavoriteFixtureProtocol.mode(.reject)
             await controller.toggle(asset, manager: manager, local: nil)
             checks["httpFailureDoesNotFakeSuccess"] = controller.error != nil && !controller.value(for: asset)

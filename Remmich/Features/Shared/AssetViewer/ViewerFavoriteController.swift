@@ -43,7 +43,7 @@ final class ViewerFavoriteController {
     }
 
     func toggle(_ asset: TimelineAssetSummary, manager: LibraryManagementController, local: SavedPhotosLibrary?) async {
-        guard !busy, !manager.busy, canChange(asset, manager: manager, local: local) else { return }
+        guard !busy, canChange(asset, manager: manager, local: local) else { return }
         let owner = context, generation = manager.generation, request = UUID()
         let desired = !value(for: asset)
         requests[asset.id] = request; busy = true; error = nil
@@ -56,29 +56,13 @@ final class ViewerFavoriteController {
             if let local {
                 try await local.setFavorite(timelineID: asset.id, value: desired)
             } else {
-                let changed = try await manager.perform(publishChange: false) { client in
-                    let fresh = try await client.asset(asset.id)
-                    guard fresh.id == asset.id, fresh.ownerId == asset.ownerID, fresh.ownerId == client.userID,
-                          !fresh.isTrashed, ["timeline", "archive"].contains(fresh.visibility) else { throw LibraryWriteError.unavailable }
-                    if fresh.isFavorite == desired {
-                        return false
-                    }
-                    try Task.checkCancellation()
-                    try await client.update(asset.id, favorite: desired)
-                    let verified = try await client.asset(asset.id)
-                    guard verified.id == asset.id, verified.ownerId == fresh.ownerId, !verified.isTrashed,
-                          verified.isFavorite == desired else { throw LibraryWriteError.unavailable }
-                    return true
-                }
-                if changed {
-                    manager.publishChanges(ifGeneration: generation)
-                }
+                try await manager.updateFavorite(asset.id, expectedOwner: asset.ownerID, value: desired)
             }
             guard !Task.isCancelled, owner == context, generation == manager.generation, requests[asset.id] == request else { return }
             values[asset.id] = desired
         } catch {
             guard owner == context, generation == manager.generation, !Task.isCancelled else { return }
-            error = "Couldn’t update favorite. Try again."
+            self.error = "Couldn’t update favorite. Try again."
         }
     }
 }

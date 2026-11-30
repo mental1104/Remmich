@@ -330,6 +330,7 @@ struct AssetViewerInfoView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .tint(.secondary)
+                        .accessibilityIdentifier("asset-viewer-loading-details")
                     }
                     Spacer(minLength: 8)
                     Text(typeBadge(for: detail))
