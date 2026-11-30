@@ -63,6 +63,9 @@
                                                                                                 startLocation: CGPoint(x: 100, y: 100), mediaRect: rect, showsInfo: true) == .infoPanel
             checks["infoScrollKeepsOwnership"] = AssetViewerVerticalDragRouting.resolve(lockedRoute: nil, translationHeight: 80,
                                                                                         startLocation: CGPoint(x: 100, y: 500), mediaRect: rect, showsInfo: true, infoScrollDismissalBlocked: true) == .infoScroll
+            checks["shortDownwardDragDoesNotExit"] = !AssetViewerDismissalGeometry.shouldComplete(translationHeight: 27, predictedEndTranslationHeight: 200)
+            checks["intentionalDownwardFlickExits"] = AssetViewerDismissalGeometry.shouldComplete(translationHeight: 48, predictedEndTranslationHeight: 220)
+            checks["longDownwardDragExits"] = AssetViewerDismissalGeometry.shouldComplete(translationHeight: 100, predictedEndTranslationHeight: 100)
             return checks
         }
     }

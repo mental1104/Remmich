@@ -11,8 +11,15 @@
             }
         }
 
+        private nonisolated struct Work: Encodable, Sendable {
+            var count = 0
+            var totalSeconds = 0.0
+            var maximumSeconds = 0.0
+        }
+
         private nonisolated struct Report: Encodable, Sendable {
             let sampleCount: Int
+            let work: [String: Work]
             let frameIntervalP50, frameIntervalP95, frameIntervalMax: Double
             let intervalsOver2ExpectedFrames: Int
             let duration: Double
@@ -26,6 +33,7 @@
         private var eligible: (@MainActor () -> Bool)?
         private var displayLink: CADisplayLink?
         private var intervals: [Double] = []
+        private var work: [String: Work] = [:]
         private var firstTimestamp: CFTimeInterval?
         private var lastTimestamp: CFTimeInterval?
         private var overTwoFrames = 0
@@ -44,6 +52,16 @@
             let link = CADisplayLink(target: target, selector: #selector(Target.tick(_:)))
             displayLink = link
             link.add(to: .main, forMode: .common)
+        }
+
+        /// 只累计实际滚动期间的固定阶段，不记录媒体身份；嵌套耗时不相加解释为总延迟。
+        func recordWork(_ name: String, seconds: TimeInterval) {
+            guard displayLink != nil, seconds.isFinite, seconds >= 0 else { return }
+            var current = work[name, default: Work()]
+            current.count += 1
+            current.totalSeconds += seconds
+            current.maximumSeconds = max(current.maximumSeconds, seconds)
+            work[name] = current
         }
 
         private func sample(_ link: CADisplayLink) {
@@ -76,6 +94,7 @@
             eligible = nil
             defer {
                 intervals.removeAll(keepingCapacity: true)
+                work.removeAll(keepingCapacity: true)
                 firstTimestamp = nil; lastTimestamp = nil; overTwoFrames = 0
             }
             guard !intervals.isEmpty, let firstTimestamp, let lastTimestamp else { return }
@@ -83,7 +102,7 @@
             func percentile(_ fraction: Double) -> Double {
                 sorted[min(sorted.count - 1, max(0, Int((Double(sorted.count - 1) * fraction).rounded(.up))))]
             }
-            let report = Report(sampleCount: sorted.count, frameIntervalP50: percentile(0.5),
+            let report = Report(sampleCount: sorted.count, work: work, frameIntervalP50: percentile(0.5),
                                 frameIntervalP95: percentile(0.95), frameIntervalMax: sorted[sorted.count - 1],
                                 intervalsOver2ExpectedFrames: overTwoFrames, duration: max(0, lastTimestamp - firstTimestamp),
                                 sampleRecordedAt: Date(), sampleLimitReached: sorted.count == limit)

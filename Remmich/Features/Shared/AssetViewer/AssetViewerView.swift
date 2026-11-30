@@ -2228,7 +2228,8 @@ struct AssetViewerView: View {
                 predictedEndTranslationHeight: AssetViewerDismissalGeometry.dismissalDistance(
                     translationHeight: predictedEndTranslation.height,
                     allowsUpward: isMemoryViewer
-                )
+                ),
+                allowsLightDismissal: isMemoryViewer
             ) {
                 completeDragDismissal(
                     viewportSize: viewportSize,
@@ -3612,9 +3613,15 @@ nonisolated enum AssetViewerDismissalGeometry {
 
     static func shouldComplete(
         translationHeight: CGFloat,
-        predictedEndTranslationHeight: CGFloat
+        predictedEndTranslationHeight: CGFloat,
+        allowsLightDismissal: Bool = false
     ) -> Bool {
-        translationHeight >= 18 || predictedEndTranslationHeight >= 60
+        // 给轻拉后松手保留可取消区；只有足够距离或明确向下甩动才退出。
+        guard translationHeight.isFinite, predictedEndTranslationHeight.isFinite else { return false }
+        if allowsLightDismissal {
+            return translationHeight >= 18 || predictedEndTranslationHeight >= 60
+        }
+        return translationHeight >= 80 || (translationHeight >= 44 && predictedEndTranslationHeight >= 180)
     }
 }
 

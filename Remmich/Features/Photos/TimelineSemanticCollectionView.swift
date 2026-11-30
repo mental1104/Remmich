@@ -835,6 +835,10 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     func updateFromSwiftUI(_ value: TimelineSemanticCollectionView) {
+        #if DEBUG
+            let workStartedAt = CACurrentMediaTime()
+            defer { scrollPerformanceDiagnostics.recordWork("GridUpdate", seconds: CACurrentMediaTime() - workStartedAt) }
+        #endif
         isUpdatingSwiftUI = true
         defer { isUpdatingSwiftUI = false }
         update(value)
@@ -1091,6 +1095,10 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     private func makeProjection(scale: TimelineSemanticScale, focus: Int, range: Range<Int>? = nil) -> TimelineSemanticProjection {
+        #if DEBUG
+            let workStartedAt = CACurrentMediaTime()
+            defer { scrollPerformanceDiagnostics.recordWork("ProjectionBuild", seconds: CACurrentMediaTime() - workStartedAt) }
+        #endif
         let interval = Self.signposter.beginInterval("ProjectionBuild", id: Self.signposter.makeSignpostID())
         defer { Self.signposter.endInterval("ProjectionBuild", interval) }
         let complete = completeProjection(at: scale)
@@ -1103,6 +1111,10 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     private func completeProjection(at scale: TimelineSemanticScale) -> TimelineSemanticProjection {
+        #if DEBUG
+            let workStartedAt = CACurrentMediaTime()
+            defer { scrollPerformanceDiagnostics.recordWork("CompleteProjection", seconds: CACurrentMediaTime() - workStartedAt) }
+        #endif
         if let cached = completeProjections[scale] {
             return cached.projection
         }
@@ -1140,6 +1152,10 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     private func install(_ next: TimelineSemanticProjection, focusing focus: Int, viewportY: CGFloat?, latest: Bool,
                          refreshContents: Bool = false, alignTop: Bool = false)
     {
+        #if DEBUG
+            let workStartedAt = CACurrentMediaTime()
+            defer { scrollPerformanceDiagnostics.recordWork("CollectionInstall", seconds: CACurrentMediaTime() - workStartedAt) }
+        #endif
         if !next.scale.isAssets {
             captureRootReturnOrigin()
         }
@@ -1173,6 +1189,9 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
             let ids = next.items.map(\.id)
             snapshot.appendItems(ids)
             let applyInterval = Self.signposter.beginInterval("SnapshotApply", id: Self.signposter.makeSignpostID())
+            #if DEBUG
+                let applyIntervalStartedAt = CACurrentMediaTime()
+            #endif
             if replaceScaleBehindTransition {
                 // The transition surface already owns the visible pixels. A
                 // full scale change replaces its item identities, so avoid
@@ -1182,19 +1201,34 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
                 dataSource.apply(snapshot, animatingDifferences: false)
             }
             Self.signposter.endInterval("SnapshotApply", applyInterval)
+            #if DEBUG
+                scrollPerformanceDiagnostics.recordWork("SnapshotApply", seconds: CACurrentMediaTime() - applyIntervalStartedAt)
+            #endif
             let layoutInterval = Self.signposter.beginInterval("CollectionLayout", id: Self.signposter.makeSignpostID())
+            #if DEBUG
+                let layoutIntervalStartedAt = CACurrentMediaTime()
+            #endif
             layout.invalidateLayout()
             collection.contentOffset = CGPoint(x: 0, y: y)
             collection.layoutIfNeeded()
             Self.signposter.endInterval("CollectionLayout", layoutInterval)
+            #if DEBUG
+                scrollPerformanceDiagnostics.recordWork("CollectionLayout", seconds: CACurrentMediaTime() - layoutIntervalStartedAt)
+            #endif
             if !replaceScaleBehindTransition, oldScale != next.scale || refreshContents {
                 let configureInterval = Self.signposter.beginInterval("VisibleCellConfigure", id: Self.signposter.makeSignpostID())
+                #if DEBUG
+                    let configureIntervalStartedAt = CACurrentMediaTime()
+                #endif
                 for path in collection.indexPathsForVisibleItems {
                     if let id = dataSource.itemIdentifier(for: path), oldIDs.contains(id) {
                         configure(path)
                     }
                 }
                 Self.signposter.endInterval("VisibleCellConfigure", configureInterval)
+                #if DEBUG
+                    scrollPerformanceDiagnostics.recordWork("VisibleCellConfigure", seconds: CACurrentMediaTime() - configureIntervalStartedAt)
+                #endif
             }
         }
         lastOffset = y
@@ -1216,6 +1250,10 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     private func configure(_ path: IndexPath, cell supplied: TimelineSemanticCollectionCell? = nil) {
+        #if DEBUG
+            let workStartedAt = CACurrentMediaTime()
+            defer { scrollPerformanceDiagnostics.recordWork("CellConfigure", seconds: CACurrentMediaTime() - workStartedAt) }
+        #endif
         guard let input, let catalog, let projection, projection.items.indices.contains(path.item),
               let cell = supplied ?? collection.cellForItem(at: path) as? TimelineSemanticCollectionCell else { return }
         let item = projection.items[path.item]
@@ -2353,6 +2391,10 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        #if DEBUG
+            let workStartedAt = CACurrentMediaTime()
+            defer { scrollPerformanceDiagnostics.recordWork("ScrollCallback", seconds: CACurrentMediaTime() - workStartedAt) }
+        #endif
         guard !isInstalling, gesture == nil, animator == nil, input?.isActive == true else { return }
         let now = CACurrentMediaTime()
         if let previous = scrollSampleTimestamp, now > previous {
@@ -2448,6 +2490,10 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     private func publishViewport() {
+        #if DEBUG
+            let workStartedAt = CACurrentMediaTime()
+            defer { scrollPerformanceDiagnostics.recordWork("ViewportPublish", seconds: CACurrentMediaTime() - workStartedAt) }
+        #endif
         guard let input, input.isActive, let catalog, let projection, collection != nil,
               gesture == nil, animator == nil, transitionSurface == nil, !isInstalling else { return }
         let visibleItems = collection.indexPathsForVisibleItems.compactMap { path -> TimelineSemanticProjection.Item? in

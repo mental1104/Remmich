@@ -1736,6 +1736,8 @@ struct RemmichTests {
             viewportHeight: viewport.height
         ) - 0.82) < 0.000_001)
 
+        #expect(!AssetViewerDismissalGeometry.shouldComplete(translationHeight: 27, predictedEndTranslationHeight: 200))
+        #expect(AssetViewerDismissalGeometry.shouldComplete(translationHeight: 20, predictedEndTranslationHeight: 20, allowsLightDismissal: true))
         let anchor = AssetViewerDismissalGeometry.anchor(
             startLocation: start,
             viewportSize: viewport
@@ -1747,12 +1749,12 @@ struct RemmichTests {
             predictedEndTranslationHeight: 40
         ))
         #expect(AssetViewerDismissalGeometry.shouldComplete(
-            translationHeight: 20,
-            predictedEndTranslationHeight: 20
+            translationHeight: 100,
+            predictedEndTranslationHeight: 100
         ))
         #expect(AssetViewerDismissalGeometry.shouldComplete(
-            translationHeight: 16,
-            predictedEndTranslationHeight: 80
+            translationHeight: 48,
+            predictedEndTranslationHeight: 220
         ))
     }
 
