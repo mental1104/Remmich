@@ -112,6 +112,7 @@ struct ViewerVideoControllerHost: UIViewControllerRepresentable {
                 options: [.initial, .new]
             ) { [weak self] controller, _ in
                 Task { @MainActor [weak self] in
+                    self?.session?.noteDisplayReady(controller.isReadyForDisplay, item: controller.player?.currentItem)
                     self?.readyForDisplayChanged(controller.isReadyForDisplay)
                     #if DEBUG
                         LiveDeviceAcceptanceProbe.current?.videoDisplayReady(controller.isReadyForDisplay)

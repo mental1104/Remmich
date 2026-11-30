@@ -107,6 +107,9 @@ final class VideoPlaybackSession {
     private var periodicTimeObserver: Any?
     private var metadataTask: Task<Void, Never>?
     private var transportRecoveryTask: Task<Void, Never>?
+    private var firstFrameWatchdog: Task<Void, Never>?
+    private var displayedVideoFrame = false
+    private var endedBeforeFirstFrame = false
     private weak var preparationMedia: MediaLibraryController?
     private var preparationScope: MediaAccountScope?
     private var preparationAccountGeneration = UUID()
@@ -259,6 +262,9 @@ final class VideoPlaybackSession {
             if !autoplay {
                 phase = .paused
             }
+            if selectedNativeHLS, autoplay {
+                watchNativeHLSFirstFrame(generation: preparationGeneration)
+            }
             try await startPlayback(generation: preparationGeneration)
         } catch is CancellationError {
             return
@@ -337,6 +343,8 @@ final class VideoPlaybackSession {
     }
 
     func pause() {
+        firstFrameWatchdog?.cancel()
+        firstFrameWatchdog = nil
         guard !isClosed, !phase.isFailed else { return }
         intendedPlayback = false
         audioActivationTask?.cancel()
@@ -624,6 +632,7 @@ final class VideoPlaybackSession {
 
     private func handlePlaybackEnded(generation: Int) {
         guard accepts(generation: generation) else { return }
+        endedBeforeFirstFrame = selectedNativeHLS && !displayedVideoFrame
         intendedPlayback = false
         saveCurrentPosition()
         releaseAudioSessionUnlessPictureInPicture()
@@ -800,22 +809,50 @@ final class VideoPlaybackSession {
         fail(failure, generation: generation)
     }
 
+    /// 来自当前播放器控制器的解码显示状态；成功后撤销有界首帧检测，不以播放时钟冒充画面。
+    func noteDisplayReady(_ ready: Bool, item: AVPlayerItem?) {
+        guard item === playerItem, ready else { return }
+        displayedVideoFrame = true
+        firstFrameWatchdog?.cancel()
+        firstFrameWatchdog = nil
+    }
+
+    /// HLS可以既不报错也不出画面；八秒后仅为仍停在起点、未显示首帧的远端项目尝试一次原有字节流回退。
+    private func watchNativeHLSFirstFrame(generation expected: Int) {
+        firstFrameWatchdog?.cancel()
+        firstFrameWatchdog = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            guard let self, accepts(generation: expected), phase != .suspended, phase != .paused || endedBeforeFirstFrame,
+                  !phase.isFailed, Self.canRecoverHLSStartupStall(position: timelineState.positionSeconds, hasFrame: displayedVideoFrame) else { return }
+            #if DEBUG
+                LiveDeviceAcceptanceProbe.current?.videoTransportSelected("nativeHLSFirstFrameStalled")
+            #endif
+            _ = recoverNativeHLSTransport(NSError(domain: "RemmichHLSStartup", code: 1), generation: expected, startupStall: true)
+        }
+    }
+
+    nonisolated static func canRecoverHLSStartupStall(position: Double, hasFrame: Bool) -> Bool {
+        !hasFrame && position.isFinite && position >= 0 && position < 0.5
+    }
+
     /// A broken HLS initialization segment does not prove the original is unplayable.
     /// Retry once through authenticated, bounded byte reads. Photos source selection is
     /// performed again by prepareItem; a known Photos object can never reach this fallback.
-    private func recoverNativeHLSTransport(_ error: any Error, generation expectedGeneration: Int) -> Bool {
+    private func recoverNativeHLSTransport(_ error: any Error, generation expectedGeneration: Int, startupStall: Bool = false) -> Bool {
         guard accepts(generation: expectedGeneration) else { return false }
         // KVO and FailedToPlayToEnd can report the same failed item before replacement.
         if transportRecoveryTask != nil {
             return true
         }
         guard selectedNativeHLS, !attemptedOriginalRecovery,
-              transportRecoveryTask == nil, timelineState.positionSeconds == 0,
-              Self.canRecoverHLSFormatFailure(error), let media = preparationMedia,
+              transportRecoveryTask == nil,
+              startupStall ? Self.canRecoverHLSStartupStall(position: timelineState.positionSeconds, hasFrame: displayedVideoFrame) : timelineState.positionSeconds == 0,
+              startupStall || Self.canRecoverHLSFormatFailure(error), let media = preparationMedia,
               media.scope == preparationScope, media.management.generation == preparationAccountGeneration,
               let revision, media.localMediaMatches.permitsImmichFallback(assetID: assetID, revision: revision)
         else { return false }
         attemptedOriginalRecovery = true
+        let resumePlayback = startupStall ? true : intendedPlayback
         phase = .preparing
         player.pause()
         let scope = preparationScope, accountGeneration = preparationAccountGeneration
@@ -825,7 +862,7 @@ final class VideoPlaybackSession {
                   phase != .suspended, !phase.isFailed,
                   media.scope == scope, media.management.generation == accountGeneration else { return }
             transportRecoveryTask = nil
-            await prepareItem(using: media, autoplay: intendedPlayback, originalTransport: true)
+            await prepareItem(using: media, autoplay: resumePlayback, originalTransport: true)
         }
         return true
     }
@@ -861,6 +898,10 @@ final class VideoPlaybackSession {
     }
 
     private func resetItem() {
+        firstFrameWatchdog?.cancel()
+        firstFrameWatchdog = nil
+        displayedVideoFrame = false
+        endedBeforeFirstFrame = false
         transportRecoveryTask?.cancel()
         transportRecoveryTask = nil
         selectedNativeHLS = false
