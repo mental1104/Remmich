@@ -73,7 +73,14 @@ nonisolated struct PhotoBackupExportError: Error, Sendable {
                 let motionCount = resources.count { $0.type == .pairedVideo }
                 let alternateCount = resources.count { $0.type == .alternatePhoto }
                 let current = source(for: asset) == job.source
-                let shape = prefix + "|types=" + types + "|primary=\(primaryCount)|motion=\(motionCount)|alternate=\(alternateCount)|current=\(current)"
+                let formats = resources.filter { $0.type == .photo || $0.type == .alternatePhoto }.map { resource in
+                    let descriptor = PhotoBackupOriginalImage(kind: resource.type == .photo ? .photo : .alternatePhoto,
+                                                              uniformTypeIdentifier: resource.uniformTypeIdentifier,
+                                                              originalFilename: resource.originalFilename,
+                                                              pixelWidth: resource.pixelWidth, pixelHeight: resource.pixelHeight)
+                    return "\(resource.type.rawValue):\(descriptor.format?.rawValue ?? "other"):\(resource.uniformTypeIdentifier):positivePixels=\(resource.pixelWidth > 0 && resource.pixelHeight > 0):named=\(!resource.originalFilename.isEmpty)"
+                }.sorted().joined(separator: ",")
+                let shape = prefix + "|types=" + types + "|primary=\(primaryCount)|motion=\(motionCount)|alternate=\(alternateCount)|current=\(current)|adjusted=\(asset.hasAdjustments)|adjustmentTime=\(asset.adjustmentTimestamp != nil)|formats=" + formats
                 counts[shape, default: 0] += 1
             }
             try Task.checkCancellation()
