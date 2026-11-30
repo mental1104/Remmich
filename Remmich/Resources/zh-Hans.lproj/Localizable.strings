@@ -1794,3 +1794,7 @@
 
 "Saved Server Metadata Rows" = "已保存的完整服务端元数据行";
 "Metadata Rows Read This Refresh" = "本次刷新已读取行数";
+
+"Accepted Server Metadata Events" = "已接受的服务端元数据事件";
+
+"Refreshing the server identity dictionary for %lld Photos items. No originals or uploads." = "正在更新 %lld 项系统照片的服务端身份字典；不读取原片或上传。";

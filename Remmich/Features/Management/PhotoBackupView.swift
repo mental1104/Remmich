@@ -295,7 +295,7 @@ struct PhotoBackupView: View {
                         ProgressView("Preparing Photo Identities")
                     }
                     if reconciler.acceptedMetadataRows > 0 {
-                        LabeledContent("Saved Server Metadata Rows") { Text(reconciler.acceptedMetadataRows, format: .number) }
+                        LabeledContent("Accepted Server Metadata Events") { Text(reconciler.acceptedMetadataRows, format: .number) }
                             .accessibilityIdentifier("photo-sync-saved-metadata-rows")
                     }
                     LabeledContent("Metadata Rows Read This Refresh") { Text(progress.rawMetadataRows, format: .number) }

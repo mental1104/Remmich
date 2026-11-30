@@ -83,6 +83,36 @@ nonisolated struct LocalMediaMetadataStreamDecoder {
         }
     }
 
+    /// 只供经过SQLite完整快照校验的转换使用，不构造网络ACK或放宽原始流的EOF约束。
+    mutating func appendPersisted(_ rows: [LocalPhotoDisplayMetadataRow]) throws {
+        for row in rows {
+            guard let value = try JSONSerialization.jsonObject(with: row.value) as? [String: Any] else { throw LocalMediaMetadataStreamError.invalidResponse }
+            try appendRecord(assetID: row.assetID, key: row.key, value: value)
+        }
+    }
+
+    mutating func finishPersisted() throws -> [LocalMediaRemoteMetadataRecord] {
+        completed = true
+        return try finish()
+    }
+
+    /// 保留官方候选歧义及跨来源去重的原有语义；不把展示标记升级成原片完成证明。
+    private mutating func appendRecord(assetID: UUID, key: String, value: [String: Any]) throws {
+        if key.hasPrefix(PhotoBackupOrigin.keyPrefix) {
+            let origin = try JSONDecoder().decode(PhotoBackupOrigin.self, from: JSONSerialization.data(withJSONObject: value))
+            try origin.validate()
+            guard key == PhotoBackupOrigin.metadataKey(for: origin.metadata.cloudId) else { throw LocalMediaMetadataStreamError.invalidResponse }
+            guard cloudIDs?.contains(origin.metadata.cloudId) ?? true else { return }
+            guard records.count + backupRecords.count < 200_000 else { throw LocalMediaMetadataStreamError.limitExceeded }
+            try backupRecords.append(.init(assetID: assetID, value: JSONEncoder().encode(origin.metadata)))
+            return
+        }
+        guard key == "mobile-app", let cloudID = value["iCloudId"] as? String, cloudIDs?.contains(cloudID) ?? true else { return }
+        guard records.count + backupRecords.count < 200_000 else { throw LocalMediaMetadataStreamError.limitExceeded }
+        // 不按asset或cloud ID去重：多个候选必须留给领域匹配器明确判为歧义。
+        try records.append(.init(assetID: assetID, value: JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])))
+    }
+
     /// data为一条完整UTF8 JSON行；只接受实际请求的实体，未知协议/错误内容不静默变成空匹配。
     private mutating func consume(_ data: Data) throws {
         guard !completed,
@@ -104,19 +134,7 @@ nonisolated struct LocalMediaMetadataStreamDecoder {
             guard let id = payload["assetId"] as? String, let assetID = UUID(uuidString: id),
                   let key = payload["key"] as? String,
                   let value = payload["value"] as? [String: Any] else { throw LocalMediaMetadataStreamError.invalidResponse }
-            if key.hasPrefix(PhotoBackupOrigin.keyPrefix) {
-                let origin = try JSONDecoder().decode(PhotoBackupOrigin.self, from: JSONSerialization.data(withJSONObject: value))
-                try origin.validate()
-                guard key == PhotoBackupOrigin.metadataKey(for: origin.metadata.cloudId) else { throw LocalMediaMetadataStreamError.invalidResponse }
-                guard cloudIDs?.contains(origin.metadata.cloudId) ?? true else { return }
-                guard records.count + backupRecords.count < 200_000 else { throw LocalMediaMetadataStreamError.limitExceeded }
-                try backupRecords.append(.init(assetID: assetID, value: JSONEncoder().encode(origin.metadata)))
-                return
-            }
-            guard key == "mobile-app", let cloudID = value["iCloudId"] as? String, cloudIDs?.contains(cloudID) ?? true else { return }
-            guard records.count + backupRecords.count < 200_000 else { throw LocalMediaMetadataStreamError.limitExceeded }
-            // 不按asset或cloud ID去重：多个候选必须留给领域匹配器明确判为歧义。
-            try records.append(.init(assetID: assetID, value: JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])))
+            try appendRecord(assetID: assetID, key: key, value: value)
         default:
             throw LocalMediaMetadataStreamError.invalidResponse
         }

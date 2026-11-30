@@ -27,6 +27,8 @@ nonisolated struct LocalPhotoDisplayStreamReceipt: Codable, Equatable, Sendable 
     let recognizedEventCount: Int
     let ignoredMetadataEventCount: Int
     let batchCount: Int
+    /// 原协议实体的最后ACK；仅完整EOF接受后可提交，兼容旧本地receipt缺少此字段。
+    var entityAcks: [String]? = nil
 }
 
 /// HTTP状态沿用LibraryWriteError.http，传输错误保留URLError；此类型只表示覆盖/协议边界。
@@ -50,6 +52,7 @@ nonisolated struct LocalPhotoDisplayIdentityStreamDecoder {
     private var receivedBytes = 0
     private var line: [UInt8] = []
     private var completeAck: String?
+    private var entityAcks: [String: String] = [:]
     private(set) var rawRowCount = 0
     private(set) var recognizedEventCount = 0
     private(set) var ignoredMetadataEventCount = 0
@@ -96,7 +99,7 @@ nonisolated struct LocalPhotoDisplayIdentityStreamDecoder {
     func finish(batchCount: Int) throws -> LocalPhotoDisplayStreamReceipt {
         guard let completeAck, line.isEmpty, batchCount >= 0 else { throw LocalPhotoDisplayIdentityStreamError.incomplete }
         return .init(completeAck: completeAck, rawRowCount: rawRowCount, recognizedEventCount: recognizedEventCount,
-                     ignoredMetadataEventCount: ignoredMetadataEventCount, batchCount: batchCount)
+                     ignoredMetadataEventCount: ignoredMetadataEventCount, batchCount: batchCount, entityAcks: entityAcks.values.sorted())
     }
 
     private mutating func consume(_ data: Data) throws -> LocalPhotoDisplayIdentityEvent? {
@@ -117,6 +120,7 @@ nonisolated struct LocalPhotoDisplayIdentityStreamDecoder {
             completeAck = ack
             return nil
         case "AssetMetadataV1", "AssetMetadataDeleteV1":
+            entityAcks[type] = ack
             guard let id = payload["assetId"] as? String, let assetID = UUID(uuidString: id),
                   let key = payload["key"] as? String, !key.isEmpty else { throw LocalPhotoDisplayIdentityStreamError.invalidFrame }
             let value: Data?

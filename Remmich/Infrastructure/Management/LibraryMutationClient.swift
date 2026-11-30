@@ -178,6 +178,30 @@ final nonisolated class LibraryMutationClient: Sendable {
     let userID: String
     private let token: String
     private let session: URLSession
+    private let identitySyncScope: MediaAccountScope?
+    private let identitySyncDirectory: URL?
+    /// Debug真机通过隔离故障检查后才启用；正常发行版本默认启用同一实现。
+    static var incrementalMetadataEnabled: Bool {
+        #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-remmich-enable-metadata-incremental") {
+                UserDefaults.standard.set(true, forKey: "remmich.incremental-metadata-v1")
+            }
+            return UserDefaults.standard.bool(forKey: "remmich.incremental-metadata-v1")
+        #else
+            true
+        #endif
+    }
+
+    private let metadataSyncPermit = LocalMediaSavePermit()
+    var metadataSessionProof: String {
+        SHA256.hash(data: Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 取消/换号后禁止继续提交本地字典或远端metadata ACK。
+    func requireMetadataSyncCurrent() throws {
+        try Task.checkCancellation()
+        guard try metadataSyncPermit.writeIfCurrent({}) else { throw CancellationError() }
+    }
 
     final class NoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
         func urlSession(_: URLSession, task _: URLSessionTask, willPerformHTTPRedirection _: HTTPURLResponse,
@@ -187,10 +211,14 @@ final nonisolated class LibraryMutationClient: Sendable {
         }
     }
 
-    init(apiURL: URL, token: String, userID: String, configuration: URLSessionConfiguration = .ephemeral) {
+    init(apiURL: URL, token: String, userID: String, configuration: URLSessionConfiguration = .ephemeral,
+         identitySyncScope: MediaAccountScope? = nil)
+    {
         self.apiURL = apiURL
         self.token = token
         self.userID = userID
+        self.identitySyncScope = (metadataIncrementalEnabled ?? Self.incrementalMetadataEnabled) ? identitySyncScope : nil
+        identitySyncDirectory = identitySyncDirectory
         configuration.httpShouldSetCookies = false
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -198,6 +226,7 @@ final nonisolated class LibraryMutationClient: Sendable {
     }
 
     func cancel() {
+        metadataSyncPermit.invalidate()
         session.invalidateAndCancel()
     }
 
@@ -420,7 +449,7 @@ final nonisolated class LibraryMutationClient: Sendable {
         try Task.checkCancellation()
     }
 
-    /// cloudIDs为本机已读到的完整Photos标识；读取官方及本客户端来源元数据，不请求媒体、不reset也不提交ack。
+    /// cloudIDs限定本机Photos候选；增量开启后先更新完整本地字典并确认ACK，始终不请求媒体或reset。
     /// 返回完整流中的未验证候选；现有metadata检查点、SyncReset、HTTP/协议失败均抛错，不返回部分结果。
     @concurrent func localMediaMetadata(cloudIDs: Set<String>) async throws -> [LocalMediaRemoteMetadataRecord] {
         guard !cloudIDs.isEmpty else { return [] }
@@ -448,6 +477,15 @@ final nonisolated class LibraryMutationClient: Sendable {
         let acknowledgements = try await send("GET", ["sync", "ack"], expectedStatus: 200)
         try LocalPhotoDisplayIdentityStreamDecoder.requireUncheckpointedMetadata(acknowledgements)
         try Task.checkCancellation()
+        return try await readPhotoIdentityStream(onBatch: onBatch, onProgress: onProgress)
+    }
+
+    /// 协调器已验证基线/会话ACK后才调用；原始流仍必须通过正常EOF及完整结束标记。
+    @concurrent func readPhotoIdentityStream(
+        onBatch: @Sendable ([LocalPhotoDisplayIdentityEvent]) async throws -> Void,
+        onProgress: @Sendable (Int, Int) async throws -> Void
+    ) async throws -> LocalPhotoDisplayStreamReceipt {
+        try requireMetadataSyncCurrent()
         struct Body: Encodable { let types: [String] }
         var streamRequest = try request("POST", ["sync", "stream"])
         streamRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -503,7 +541,55 @@ final nonisolated class LibraryMutationClient: Sendable {
         return receipt
     }
 
+    /// 生产展示与备份共用同一完整字典；未注入账户作用域的旧适配器继续保留只读全量行为。
+    @concurrent func readPhotoDisplaySnapshot(store: any LocalPhotoDisplayReconciliationStoring, scope: MediaAccountScope,
+                                              permit: LocalMediaSavePermit,
+                                              onProgress: @escaping @Sendable (Int, Int) async throws -> Void) async throws -> LocalPhotoDisplayMetadataSnapshot
+    {
+        guard identitySyncScope == scope, let concrete = store as? LocalPhotoDisplayReconciliationStore else {
+            return try await readFullPhotoDisplaySnapshot(store: store, scope: scope, permit: permit, onProgress: onProgress)
+        }
+        return try await LocalPhotoMetadataSyncCoordinator.shared.snapshot(client: self, scope: scope, store: concrete,
+                                                                           permit: permit, progress: onProgress)
+    }
+
+    /// 只返回当前官方会话的两个metadata检查点；其他实体不修改、不重置。
+    @concurrent func metadataAcknowledgements() async throws -> [String] {
+        try requireMetadataSyncCurrent()
+        struct Ack: Decodable { let type: String; let ack: String }
+        let data = try await send("GET", ["sync", "ack"], expectedStatus: 200)
+        let values = try JSONDecoder().decode([Ack].self, from: data).filter { ["AssetMetadataV1", "AssetMetadataDeleteV1"].contains($0.type) }
+        guard values.count <= 2, Set(values.map(\.type)).count == values.count,
+              values.allSatisfy({ $0.ack.hasPrefix($0.type + "|") && $0.ack.utf8.count > $0.type.utf8.count + 1 && $0.ack.utf8.count <= 512 }) else { throw LocalPhotoDisplayIdentityStreamError.invalidAckResponse }
+        try requireMetadataSyncCurrent()
+        return values.map(\.ack).sorted()
+    }
+
+    /// acks仅来自已完整提交字典的持久outbox；绝不提交SyncReset/其他实体的确认。
+    @concurrent func sendMetadataAcknowledgements(_ acks: [String]) async throws {
+        try requireMetadataSyncCurrent()
+        guard !acks.isEmpty else { return }
+        guard acks.count <= 2,
+              Set(acks.map { $0.components(separatedBy: "|")[0] }).count == acks.count,
+              acks.allSatisfy({ ack in
+                  let prefix = ack.components(separatedBy: "|")[0]
+                  return ["AssetMetadataV1", "AssetMetadataDeleteV1"].contains(prefix) && ack.utf8.count > prefix.utf8.count + 1 && ack.utf8.count <= 512
+              }) else { throw LocalPhotoDisplayIdentityStreamError.invalidAckResponse }
+        struct Body: Encodable { let acks: [String] }
+        _ = try await send("POST", ["sync", "ack"], body: JSONEncoder().encode(Body(acks: acks)), expectedStatus: 204)
+        try requireMetadataSyncCurrent()
+    }
+
     @concurrent private func readLocalMediaMetadata(cloudIDs: Set<String>?) async throws -> [LocalMediaRemoteMetadataRecord] {
+        if let scope = identitySyncScope {
+            let store = LocalPhotoDisplayReconciliationStore(directory: identitySyncDirectory)
+            let accepted = try await LocalPhotoMetadataSyncCoordinator.shared.snapshot(client: self, scope: scope, store: store,
+                                                                                       permit: metadataSyncPermit, progress: { _, _ in })
+            try requireMetadataSyncCurrent()
+            let records = try await store.legacyMetadataRecords(snapshotID: accepted.id, cloudIDs: cloudIDs, scope: scope)
+            try requireMetadataSyncCurrent()
+            return records
+        }
         var decoder = try LocalMediaMetadataStreamDecoder(cloudIDs: cloudIDs)
         let acknowledgements = try await send("GET", ["sync", "ack"], expectedStatus: 200)
         try LocalMediaMetadataStreamDecoder.requireFullMetadataSnapshot(acknowledgements)

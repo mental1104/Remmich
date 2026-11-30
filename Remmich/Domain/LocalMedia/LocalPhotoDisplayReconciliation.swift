@@ -16,6 +16,8 @@ nonisolated struct LocalPhotoDisplayMetadataSnapshot: Equatable, Sendable {
     /// Hash of the complete, sorted current metadata dictionary, independent of stream order.
     let evidenceVersion: String
     let receipt: LocalPhotoDisplayStreamReceipt
+    /// 已原子接受的累计事件数量；本轮增量receipt仍保留真实流计数。
+    var acceptedEventCount: Int?
 }
 
 nonisolated struct LocalPhotoDisplayLocalWork: Codable, Equatable, Sendable {

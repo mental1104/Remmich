@@ -6,7 +6,7 @@
     /// Opt-in self-inspection of this App's own normal views and media session only.
     /// No UI-event injection, system automation, fixture account or HTTP control endpoint.
     @MainActor final class LiveDeviceAcceptanceProbe {
-        enum Scenario: String { case cache, home, day, video, details, cohort }
+        enum Scenario: String { case cache, home, day, video, details, cohort, metadata }
         static let current: LiveDeviceAcceptanceProbe? = {
             let args = ProcessInfo.processInfo.arguments
             guard let flag = args.firstIndex(of: "-remmich-live-acceptance"), args.indices.contains(flag + 1),
@@ -312,6 +312,29 @@
                     completeAfterLayout(passed: cold == records.count && media.probeGridOriginalReadCount == originalBefore)
                 } catch {
                     observations["failure"] = "cohortIdentityOrCacheCheckFailed"
+                    finish(passed: false)
+                }
+            }
+        }
+
+        /// 临时SQLite与隔离URLProtocol验证生产增量状态机；不触及真实会话检查点或照片。
+        func startMetadataSelfcheck() {
+            guard scenario == .metadata, claimNavigation(.metadata) else { return }
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    let checks = try await MetadataIncrementalSelfcheck.run()
+                    observations["isolatedMetadataChecks"] = checks
+                    observations["realServerAckWritten"] = false
+                    completeAfterLayout(passed: checks.values.allSatisfy(\.self))
+                } catch {
+                    if let failure = error as? MetadataIncrementalSelfcheck.Failure {
+                        observations["isolatedMetadataChecks"] = failure.checks
+                        observations["selfcheckErrorDomain"] = failure.domain
+                        observations["selfcheckErrorCode"] = failure.code
+                    }
+                    observations["failure"] = "isolatedMetadataInvariantFailed"
+                    observations["realServerAckWritten"] = false
                     finish(passed: false)
                 }
             }

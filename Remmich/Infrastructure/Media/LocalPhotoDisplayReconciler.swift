@@ -8,10 +8,36 @@ nonisolated protocol LocalPhotoDisplayReconciliationRemote: Sendable {
     func streamPhotoDisplayIdentities(onBatch: @Sendable ([LocalPhotoDisplayIdentityEvent]) async throws -> Void) async throws -> LocalPhotoDisplayStreamReceipt
     func streamPhotoDisplayIdentities(onBatch: @Sendable ([LocalPhotoDisplayIdentityEvent]) async throws -> Void,
                                       onProgress: @Sendable (Int, Int) async throws -> Void) async throws -> LocalPhotoDisplayStreamReceipt
+    func readPhotoDisplaySnapshot(store: any LocalPhotoDisplayReconciliationStoring, scope: MediaAccountScope,
+                                  permit: LocalMediaSavePermit,
+                                  onProgress: @escaping @Sendable (Int, Int) async throws -> Void) async throws -> LocalPhotoDisplayMetadataSnapshot
     func localMediaAssets(_ ids: [UUID]) async throws -> [LocalMediaRemoteAsset]
 }
 
 extension LocalPhotoDisplayReconciliationRemote {
+    /// 旧适配器保持完整流契约，不提交ACK；只有生产客户端统一字典实现启用增量。
+    func readPhotoDisplaySnapshot(store: any LocalPhotoDisplayReconciliationStoring, scope: MediaAccountScope,
+                                  permit: LocalMediaSavePermit,
+                                  onProgress: @escaping @Sendable (Int, Int) async throws -> Void) async throws -> LocalPhotoDisplayMetadataSnapshot
+    {
+        try await readFullPhotoDisplaySnapshot(store: store, scope: scope, permit: permit, onProgress: onProgress)
+    }
+
+    func readFullPhotoDisplaySnapshot(store: any LocalPhotoDisplayReconciliationStoring, scope: MediaAccountScope,
+                                      permit: LocalMediaSavePermit,
+                                      onProgress: @escaping @Sendable (Int, Int) async throws -> Void) async throws -> LocalPhotoDisplayMetadataSnapshot
+    {
+        let id = try await store.beginMetadataReplay(scope: scope, permit: permit)
+        let receipt = try await streamPhotoDisplayIdentities(onBatch: { events in
+            guard try await store.stageMetadata(events, snapshotID: id, scope: scope, permit: permit) else { throw CancellationError() }
+        }, onProgress: { raw, recognized in
+            guard try await store.recordMetadataProgress(rawRowCount: raw, recognizedEventCount: recognized,
+                                                         snapshotID: id, scope: scope, permit: permit) else { throw CancellationError() }
+            try await onProgress(raw, recognized)
+        })
+        return try await store.completeMetadataSnapshot(snapshotID: id, receipt: receipt, scope: scope, permit: permit)
+    }
+
     func streamPhotoDisplayIdentities(onBatch: @Sendable ([LocalPhotoDisplayIdentityEvent]) async throws -> Void,
                                       onProgress: @Sendable (Int, Int) async throws -> Void) async throws -> LocalPhotoDisplayStreamReceipt
     {
@@ -49,6 +75,7 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
 
     /// Last fully accepted dictionary, independent of the current refresh's byte/row counters.
     private(set) var acceptedMetadataRows = 0
+    private(set) var metadataAcknowledgementPending = false
     private(set) var running = false
     private(set) var state = LocalPhotoDisplayReconcilerState.idle
     private var statusMessage: String.LocalizationValue = "Waiting to reconcile Photos identities."
@@ -135,7 +162,7 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
                     try check(validateContext)
                     screenLease.acquire()
                     progress = try await store.progress(scope: scope)
-                    acceptedMetadataRows = try await store.metadataSnapshot(scope: scope)?.receipt.rawRowCount ?? 0
+                    acceptedMetadataRows = try await store.metadataSnapshot(scope: scope).map { $0.acceptedEventCount ?? $0.receipt.rawRowCount } ?? 0
                     try check(validateContext)
                     writeDiagnostics(force: true)
                     let previousCheckpoint = try await store.checkpoint(scope: scope)
@@ -161,11 +188,12 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
                                      processedLocal: progress.processedLocal, matchedLocal: progress.matchedLocal,
                                      unmatchedLocal: progress.unmatchedLocal, pendingLocal: progress.pendingLocal,
                                      associationCount: progress.associationCount)
-                    statusMessage = "Preparing the complete server identity dictionary for \(ids.count) Photos items. No originals or uploads."
+                    statusMessage = "Refreshing the server identity dictionary for \(ids.count) Photos items. No originals or uploads."
                     writeDiagnostics(force: true)
                     let snapshot = try await readSnapshot(scope: scope, remote: remote, permit: writePermit, validate: checkBatch)
                     try checkBatch()
-                    acceptedMetadataRows = snapshot.receipt.rawRowCount
+                    acceptedMetadataRows = snapshot.acceptedEventCount ?? snapshot.receipt.rawRowCount
+                    metadataAcknowledgementPending = snapshot.pendingServerAcknowledgement
                     await onSnapshotAccepted?()
                     try checkBatch()
                     let sameInventory = previousCheckpoint.map {
@@ -301,7 +329,7 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
     func restoreSavedProgress(scope: MediaAccountScope) async throws {
         let saved = try await store.progress(scope: scope)
         try Task.checkCancellation()
-        acceptedMetadataRows = try await store.metadataSnapshot(scope: scope)?.receipt.rawRowCount ?? 0
+        acceptedMetadataRows = try await store.metadataSnapshot(scope: scope).map { $0.acceptedEventCount ?? $0.receipt.rawRowCount } ?? 0
         try Task.checkCancellation()
         progress = saved
         writeDiagnostics(force: true)
@@ -333,19 +361,13 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
                               permit: LocalMediaSavePermit, validate: @escaping @MainActor @Sendable () throws -> Void) async throws -> LocalPhotoDisplayMetadataSnapshot
     {
         try await readWithRetry(validate: validate) { [store] in
-            let snapshotID = try await store.beginMetadataReplay(scope: scope, permit: permit)
-            let receipt = try await remote.streamPhotoDisplayIdentities(onBatch: { events in
-                guard events.count <= 64 else { throw LocalPhotoDisplayReconciliationError.invalidBatch }
-                guard try await store.stageMetadata(events, snapshotID: snapshotID, scope: scope, permit: permit) else { throw CancellationError() }
-            }, onProgress: { [weak self] raw, recognized in
-                guard try await store.recordMetadataProgress(rawRowCount: raw, recognizedEventCount: recognized,
-                                                             snapshotID: snapshotID, scope: scope, permit: permit) else { throw CancellationError() }
+            let snapshot = try await remote.readPhotoDisplaySnapshot(store: store, scope: scope, permit: permit) { [weak self] raw, recognized in
                 if let self {
                     await recordStreamProgress(raw: raw, recognized: recognized)
                 }
-            })
+            }
             try validate()
-            return try await store.completeMetadataSnapshot(snapshotID: snapshotID, receipt: receipt, scope: scope, permit: permit)
+            return snapshot
         }
     }
 
@@ -367,7 +389,7 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
                 "version": 1, "recordedAt": now, "phase": progress.phase.rawValue, "state": state.rawValue,
                 "running": running, "total": progress.totalLocal, "processed": progress.processedLocal,
                 "matched": progress.matchedLocal, "unmatched": progress.unmatchedLocal, "pending": progress.pendingLocal,
-                "rawMetadataRows": progress.rawMetadataRows, "acceptedMetadataRows": acceptedMetadataRows,
+                "rawMetadataRows": progress.rawMetadataRows, "acceptedMetadataRows": acceptedMetadataRows, "metadataAcknowledgementPending": metadataAcknowledgementPending,
                 "associationCount": progress.associationCount,
                 "todoTotal": todoTotal, "checkedThisRun": checkedThisRun,
                 "sourceChangeEvents": ["readerBatchUnstable": readerBatchUnstable,

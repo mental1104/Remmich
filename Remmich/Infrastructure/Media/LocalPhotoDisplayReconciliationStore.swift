@@ -25,6 +25,52 @@ actor LocalPhotoDisplayReconciliationStore: LocalPhotoDisplayReconciliationStori
         return id
     }
 
+    /// 在已接受完整字典上建立独立增量暂存代际；取消/截流不会修改当前字典。
+    func beginMetadataDelta(base: UUID, scope: MediaAccountScope, permit: LocalMediaSavePermit) throws -> UUID {
+        let db = try database(scope, permit: permit), id = UUID()
+        guard try permit.writeIfCurrent({
+            try db.transaction {
+                guard try db.text("SELECT value FROM meta WHERE key='active'") == base.uuidString else { throw CancellationError() }
+                try db.execute("DELETE FROM snapshots WHERE completed=0")
+                try db.execute("INSERT INTO snapshots(id,completed,event_count) VALUES(?,0,0)", [.text(id.uuidString)])
+                try db.execute("INSERT INTO metadata_rows(snapshot_id,asset_id,key,value,cloud_id) SELECT ?,asset_id,key,value,cloud_id FROM metadata_rows WHERE snapshot_id=?", [.text(id.uuidString), .text(base.uuidString)])
+                try db.execute("INSERT INTO metadata_assets(snapshot_id,asset_id,evidence_hash) SELECT ?,asset_id,evidence_hash FROM metadata_assets WHERE snapshot_id=?", [.text(id.uuidString), .text(base.uuidString)])
+                try db.set("replay", id.uuidString)
+            }
+        }) else { throw CancellationError() }
+        return id
+    }
+
+    /// 游标只绑定当前已接受字典与会话摘要；没有此证明时绝不能把服务端增量当完整字典。
+    func metadataSyncCursor(scope: MediaAccountScope) throws -> LocalPhotoMetadataSyncCursor? {
+        guard let text = try database(scope).text("SELECT value FROM meta WHERE key='sync_cursor'") else { return nil }
+        return try JSONDecoder().decode(LocalPhotoMetadataSyncCursor.self, from: Data(text.utf8))
+    }
+
+    /// 为旧备份入口提供完整已接受字典的候选；分批转换、同一SQLite事务与snapshot校验防止读到半代际。
+    func legacyMetadataRecords(snapshotID: UUID, cloudIDs: Set<String>?, scope: MediaAccountScope) throws -> [LocalMediaRemoteMetadataRecord] {
+        let db = try database(scope)
+        var decoder = try LocalMediaMetadataStreamDecoder(cloudIDs: cloudIDs)
+        try db.transaction {
+            guard try db.text("SELECT value FROM meta WHERE key='active'") == snapshotID.uuidString else { throw CancellationError() }
+            var offset = 0
+            while true {
+                try Task.checkCancellation()
+                let rows = try db.query("SELECT asset_id,key,value FROM metadata_rows WHERE snapshot_id=? ORDER BY asset_id,key LIMIT 4096 OFFSET ?", [.text(snapshotID.uuidString), .integer(offset)]) { row in
+                    guard let id = UUID(uuidString: row.string(0)) else { throw LocalPhotoDisplayReconciliationError.invalidDatabase }
+                    return LocalPhotoDisplayMetadataRow(assetID: id, key: row.string(1), value: row.data(2))
+                }
+                try decoder.appendPersisted(rows)
+                offset += rows.count
+                guard offset <= 1_000_000 else { throw LocalPhotoDisplayReconciliationError.limitExceeded }
+                if rows.count < 4096 {
+                    break
+                }
+            }
+        }
+        return try decoder.finishPersisted()
+    }
+
     func stageMetadata(_ events: [LocalPhotoDisplayIdentityEvent], snapshotID: UUID, scope: MediaAccountScope,
                        permit: LocalMediaSavePermit) throws -> Bool
     {
@@ -81,6 +127,14 @@ actor LocalPhotoDisplayReconciliationStore: LocalPhotoDisplayReconciliationStori
     func completeMetadataSnapshot(snapshotID: UUID, receipt: LocalPhotoDisplayStreamReceipt,
                                   scope: MediaAccountScope, permit: LocalMediaSavePermit) throws -> LocalPhotoDisplayMetadataSnapshot
     {
+        try completeMetadataSnapshot(snapshotID: snapshotID, receipt: receipt, scope: scope, permit: permit, cursor: nil, delta: false)
+    }
+
+    /// 完整EOF、字典代际、累计计数和待确认ACK在同一事务发布；网络确认只能发生在返回以后。
+    func completeMetadataSnapshot(snapshotID: UUID, receipt: LocalPhotoDisplayStreamReceipt,
+                                  scope: MediaAccountScope, permit: LocalMediaSavePermit,
+                                  cursor: LocalPhotoMetadataSyncCursor?, delta: Bool) throws -> LocalPhotoDisplayMetadataSnapshot
+    {
         try Task.checkCancellation()
         let db = try database(scope, permit: permit)
         try requireReplay(snapshotID, db)
@@ -108,13 +162,24 @@ actor LocalPhotoDisplayReconciliationStore: LocalPhotoDisplayReconciliationStori
                 // Any identity declaration (including malformed values) revokes the fact.
                 try db.execute("UPDATE source_facts SET snapshot_id=? WHERE snapshot_id=(SELECT value FROM meta WHERE key='active') AND NOT EXISTS(SELECT 1 FROM metadata_rows m WHERE m.snapshot_id=? AND m.asset_id=source_facts.remote_id) AND NOT EXISTS(SELECT 1 FROM alias_links a WHERE a.remote_id=source_facts.remote_id) AND NOT EXISTS(SELECT 1 FROM display_links d WHERE d.remote_id=source_facts.remote_id)", [.text(snapshotID.uuidString), .text(snapshotID.uuidString)])
                 try db.execute("UPDATE snapshots SET completed=1,evidence_version=?,receipt=? WHERE id=?", [.text(version), .blob(encoded), .text(snapshotID.uuidString)])
+                let previousCount = try db.text("SELECT value FROM meta WHERE key='accepted_events'").flatMap(Int.init)
+                    ?? self.snapshot(db)?.receipt.rawRowCount ?? 0
+                let count = delta ? previousCount + max(0, receipt.rawRowCount - 1) : receipt.rawRowCount
+                try db.set("accepted_events", String(count))
+                if let cursor {
+                    guard cursor.snapshotID == snapshotID else { throw LocalPhotoDisplayReconciliationError.invalidState }
+                    try db.set("sync_cursor", String(decoding: JSONEncoder().encode(cursor), as: UTF8.self))
+                } else {
+                    try db.execute("DELETE FROM meta WHERE key='sync_cursor'")
+                }
                 try db.set("active", snapshotID.uuidString)
                 try db.execute("DELETE FROM meta WHERE key='replay'")
                 try db.execute("DELETE FROM snapshots WHERE id<>?", [.text(snapshotID.uuidString)])
                 try Task.checkCancellation()
             }
         }) else { throw CancellationError() }
-        return .init(id: snapshotID, evidenceVersion: version, receipt: receipt)
+        guard let accepted = try snapshot(db) else { throw LocalPhotoDisplayReconciliationError.invalidState }
+        return accepted
     }
 
     func metadataSnapshot(scope: MediaAccountScope) throws -> LocalPhotoDisplayMetadataSnapshot? {
@@ -437,9 +502,10 @@ actor LocalPhotoDisplayReconciliationStore: LocalPhotoDisplayReconciliationStori
     }
 
     private func snapshot(_ db: DisplayReconciliationDatabase) throws -> LocalPhotoDisplayMetadataSnapshot? {
-        try db.query("SELECT id,evidence_version,receipt FROM snapshots WHERE completed=1 AND id=(SELECT value FROM meta WHERE key='active')") { row in
+        let acceptedCount = try db.text("SELECT value FROM meta WHERE key='accepted_events'").flatMap(Int.init)
+        return try db.query("SELECT id,evidence_version,receipt FROM snapshots WHERE completed=1 AND id=(SELECT value FROM meta WHERE key='active')") { row in
             guard let id = UUID(uuidString: row.string(0)) else { throw LocalPhotoDisplayReconciliationError.invalidDatabase }
-            return try LocalPhotoDisplayMetadataSnapshot(id: id, evidenceVersion: row.string(1), receipt: JSONDecoder().decode(LocalPhotoDisplayStreamReceipt.self, from: row.data(2)))
+            return try LocalPhotoDisplayMetadataSnapshot(id: id, evidenceVersion: row.string(1), receipt: JSONDecoder().decode(LocalPhotoDisplayStreamReceipt.self, from: row.data(2)), acceptedEventCount: acceptedCount)
         }.first
     }
 

@@ -45,9 +45,9 @@ final class LibraryManagementController {
         client = if let session, let endpoint {
             if let configurationFactory {
                 LibraryMutationClient(apiURL: endpoint, token: session.accessToken, userID: session.userID,
-                                      configuration: configurationFactory())
+                                      configuration: configurationFactory(), identitySyncScope: MediaAccountScope(session: session))
             } else {
-                LibraryMutationClient(apiURL: endpoint, token: session.accessToken, userID: session.userID)
+                LibraryMutationClient(apiURL: endpoint, token: session.accessToken, userID: session.userID, identitySyncScope: MediaAccountScope(session: session))
             }
         } else {
             nil

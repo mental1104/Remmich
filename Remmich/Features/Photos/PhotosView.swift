@@ -779,7 +779,9 @@ struct PhotosView: View {
                 #if DEBUG
                     guard isTabContentActivated, let probe = LiveDeviceAcceptanceProbe.current,
                           let assets = semanticCatalog?.assets, !assets.isEmpty else { return }
-                    if probe.scenario == .cohort, tabDestination == .photos {
+                    if probe.scenario == .metadata, tabDestination == .photos {
+                        probe.startMetadataSelfcheck()
+                    } else if probe.scenario == .cohort, tabDestination == .photos {
                         probe.startCohort(media: media)
                     } else if probe.scenario == .video, probe.wantsServerOnlyVideo, tabDestination == .videos {
                         if let asset = await probe.serverOnlyVideoCandidate(media: media), probe.claimNavigation(.video) {

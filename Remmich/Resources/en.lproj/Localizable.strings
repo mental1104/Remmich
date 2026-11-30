@@ -1794,3 +1794,7 @@
 
 "Saved Server Metadata Rows" = "Saved Server Metadata Rows";
 "Metadata Rows Read This Refresh" = "Metadata Rows Read This Refresh";
+
+"Accepted Server Metadata Events" = "Accepted Server Metadata Events";
+
+"Refreshing the server identity dictionary for %lld Photos items. No originals or uploads." = "Refreshing the server identity dictionary for %lld Photos items. No originals or uploads.";
