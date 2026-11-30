@@ -178,7 +178,7 @@ final class VideoPlaybackSession {
                 local = try await savedVideoItem(in: library)
                 selectedOrigin = .devicePhotos
             } else if let revision {
-                if let item = try await media.localPhotoPlayerItem(assetID: assetID, revision: revision) {
+                if let item = try await preferredPhotoPlayerItem(using: media, revision: revision, generation: preparationGeneration) {
                     local = item
                     selectedOrigin = .devicePhotos
                 } else {
@@ -249,6 +249,33 @@ final class VideoPlaybackSession {
             return
         } catch {
             fail(error, generation: preparationGeneration)
+        }
+    }
+
+    /// A cold source-index restore is not an unavailable video. Stay in preparing while
+    /// this account's source policy changes, then retry the normal validated reader.
+    /// No timer-driven HTTP loop or substitution of known Photos media is permitted.
+    private func preferredPhotoPlayerItem(using media: MediaLibraryController, revision: Date,
+                                          generation expectedGeneration: Int) async throws -> AVPlayerItem?
+    {
+        let scope = media.scope
+        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+        while true {
+            try Task.checkCancellation()
+            guard accepts(generation: expectedGeneration), media.scope == scope else { throw CancellationError() }
+            let sourceRevision = media.localMediaMatches.revision
+            do {
+                return try await media.localPhotoPlayerItem(assetID: assetID, revision: revision)
+            } catch let issue as LocalPhotoDisplayEvidencePending where issue == .photoSourceNotConfirmed {
+                // Retry only on a real source-state change, not every polling interval.
+                while media.localMediaMatches.revision == sourceRevision {
+                    try Task.checkCancellation()
+                    guard accepts(generation: expectedGeneration), media.scope == scope else { throw CancellationError() }
+                    guard ContinuousClock.now < deadline else { throw issue }
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                guard ContinuousClock.now < deadline else { throw issue }
+            }
         }
     }
 
