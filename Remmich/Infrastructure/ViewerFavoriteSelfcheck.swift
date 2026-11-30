@@ -1,4 +1,5 @@
 #if DEBUG
+    import CoreGraphics
     import Foundation
     import Synchronization
 
