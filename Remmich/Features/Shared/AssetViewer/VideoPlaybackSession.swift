@@ -769,6 +769,17 @@ final class VideoPlaybackSession {
         #if DEBUG
             if accepts(generation: generation) {
                 LiveDeviceAcceptanceProbe.current?.videoError(error, stage: "playback")
+                if let events = playerItem?.errorLog()?.events {
+                    LiveDeviceAcceptanceProbe.current?.videoStreamErrors(events.map { event in
+                        // Do not expose the event URI, server address or free-form comment.
+                        let comment = (event.errorComment ?? "").lowercased()
+                        return ["code": event.errorStatusCode, "domain": event.errorDomain,
+                                "playlist": comment.contains("playlist"),
+                                "parse": comment.contains("pars"), "format": comment.contains("format"),
+                                "unauthorized": comment.contains("401") || comment.contains("403"),
+                                "segment": comment.contains("segment"), "codec": comment.contains("codec")]
+                    })
+                }
             }
         #endif
         guard let failure = Self.normalizedFailure(for: error) else { return }

@@ -322,6 +322,12 @@
             write(state: "waitingForVideoSource")
         }
 
+        func videoStreamErrors(_ events: [[String: Any]]) {
+            guard scenario == .video, !finished else { return }
+            observations["streamErrorCategories"] = events
+            write(state: "observingVideoFailure")
+        }
+
         func videoError(_ error: any Error, stage: String) {
             guard scenario == .video, !finished else { return }
             var chain: [[String: Any]] = []
