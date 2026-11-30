@@ -1,3 +1,9 @@
+## 2026-11-30: Isolated server upload-conflict fix ready; production unchanged
+
+- The related NAS server fix is pushed as mental1104/immich ef25b80efa72167e173ee711516ff78caebb3f0f on codex/fix-remmich-upload-path-conflict. It skips owner/library-scoped stale path-key reservations, recognizes current checksum index names only to recheck actual content, and prevents delayed rollback cleanup from deleting a later request's file. No official API/SDK changes or database migration were added.
+- Validation passed 163 upload-service unit cases and four real isolated PostgreSQL cases; three production files transpiled and compiled-runtime synthetic publication passed. Baseline and patched entry points retain the same existing archiver/ZipArchive dependency type error; no full type/lint/plugin or production deployment pass is claimed. See docs/backup-upload-conflict-20261130.md for evidence and remaining boundaries.
+- No further client executable change/install was needed. Production image and real media/database remained unchanged; the iPad's preserved queue remains stopped and its current 33 unresolved candidates have not been declared complete.
+
 ## 2026-11-30: Preserve original resource groups and resume interrupted native backup
 
 - Photos display kind no longer discards actual original resources. Legacy ordinary-photo jobs with an original paired video retain both components without changing their job/source identity. Strict RAW+JPEG pairs accept an unknown nonnegative RAW dimension while still requiring a valid JPEG, exactly two supported originals and no edits. Original groups are persisted before upload, cannot be downgraded on retry, and require independent receipts/fresh verification for every component. Recovery only admits current, previously attempted, unwritten native failures with existing foreground consent; imported history remains excluded.
