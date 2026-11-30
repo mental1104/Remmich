@@ -844,13 +844,25 @@ final class VideoPlaybackSession {
         if transportRecoveryTask != nil {
             return true
         }
+        #if DEBUG
+            LiveDeviceAcceptanceProbe.current?.videoSourceGate([
+                "recoveryNativeHLS": selectedNativeHLS,
+                "recoveryAlreadyAttempted": attemptedOriginalRecovery,
+                "recoveryHasMedia": preparationMedia != nil,
+                "recoveryAccountCurrent": preparationMedia.map { $0.scope == preparationScope && $0.management.generation == preparationAccountGeneration } ?? false,
+                "recoveryHasRevision": revision != nil,
+                "recoveryCachedFallbackAllowed": preparationMedia.flatMap { media in revision.map { media.localMediaMatches.permitsImmichFallback(assetID: assetID, revision: $0) } } ?? false,
+            ])
+        #endif
         guard selectedNativeHLS, !attemptedOriginalRecovery,
               transportRecoveryTask == nil,
               startupStall ? Self.canRecoverHLSStartupStall(position: timelineState.positionSeconds, hasFrame: displayedVideoFrame) : timelineState.positionSeconds == 0,
               startupStall || Self.canRecoverHLSFormatFailure(error), let media = preparationMedia,
               media.scope == preparationScope, media.management.generation == preparationAccountGeneration,
-              let revision, media.localMediaMatches.permitsImmichFallback(assetID: assetID, revision: revision)
+              revision != nil
         else { return false }
+        // 字典刷新可能已撤销旧的fallback租约。重新走prepareItem内的当前来源核验，
+        // 不把暂时缺少旧租约视作永远不可重试，也不跳过新出现的Photos身份。
         attemptedOriginalRecovery = true
         let resumePlayback = startupStall ? true : intendedPlayback
         phase = .preparing
