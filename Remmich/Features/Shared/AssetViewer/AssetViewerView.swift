@@ -1427,6 +1427,11 @@ struct AssetViewerView: View {
                             if selectedAssetSupportsLivePhoto {
                                 livePhotoSoundButton
                                     .transition(.opacity)
+                            } else if supportsFreshStillRefresh {
+                                glassCircleButton(systemImage: "arrow.clockwise", label: "刷新照片",
+                                                  identifier: "asset-viewer-refresh",
+                                                  action: { refreshFromServer(afterEdit: false) })
+                                    .disabled(viewerRefresh.busy)
                             }
                         }
                         .frame(width: controlHitSize, height: controlHitSize)
@@ -1468,7 +1473,7 @@ struct AssetViewerView: View {
                     .accessibilityHidden(infoProgress >= 0.5)
                 }
 
-                if supportsFreshStillRefresh {
+                if supportsFreshStillRefresh, !showsInfo, viewerRefresh.busy || viewerRefresh.message != nil {
                     refreshStatus
                         .padding(.horizontal, 16)
                 }
