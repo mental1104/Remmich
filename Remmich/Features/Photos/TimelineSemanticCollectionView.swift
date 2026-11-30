@@ -937,8 +937,9 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         suspendedProjectionInput = nil
         let sceneChanged = previous?.effectiveScenePlan?.revision != value.effectiveScenePlan?.revision
             || previous?.assetSelectionActive != value.assetSelectionActive
-        if sceneChanged, value.isActive, projection != nil, revision == value.revision,
-           scale == value.scale, lastSize.width > 0
+        if sceneChanged, value.isActive, previous?.isActive == true, !resumingProjection,
+           previous?.assetSelectionActive == value.assetSelectionActive,
+           projection != nil, revision == value.revision, scale == value.scale, lastSize.width > 0
         {
             let key = SceneGeometryKey(revision: value.revision, scene: value.effectiveScenePlan?.revision,
                                        scale: value.scale, size: lastSize,
@@ -966,7 +967,9 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
                 }
                 return
             }
-        } else if !sceneChanged || revision != value.revision || scale != value.scale {
+        } else {
+            // Visibility/selection/catalog transitions keep their immediate lifecycle
+            // contract. An old preparation cannot replace a returning grid's input.
             sceneGeometryTask?.cancel(); sceneGeometryTask = nil
             sceneGeometryKey = nil; preparedSceneGeometry = nil; pendingSceneInput = nil
         }
