@@ -54,6 +54,7 @@
             let cancel: () -> Void
             let infoSwipe: (CGFloat, CGFloat) -> Bool
             let infoVisible: () -> Bool
+            let infoContentReady: () -> Bool
             let close: () -> Void
         }
 
@@ -171,7 +172,8 @@
                         if iteration == 0, !fastReopen {
                             captureDetailStage("browse")
                             guard actions.infoSwipe(-22, -120) else { throw CancellationError() }
-                            try await detailWait { actions.infoVisible() }
+                            try await detailWait { actions.infoVisible() && actions.infoContentReady() }
+                            observations["infoContentLoaded"] = true
                             try await Task.sleep(for: .milliseconds(500))
                             captureDetailStage("info")
                             observations["swipeUpShowsInfo"] = true

@@ -553,6 +553,7 @@ struct AssetViewerView: View {
                                 return showsInfo
                             },
                             infoVisible: { showsInfo },
+                            infoContentReady: { selectedAssetDetail != nil },
                             close: { completeDragDismissal(viewportSize: fullRect.size, viewportOrigin: fullFrame.origin, mediaRect: selectedMediaRect) }
                         ))
                     #endif
