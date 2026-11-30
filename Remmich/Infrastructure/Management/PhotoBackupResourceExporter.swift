@@ -180,6 +180,38 @@ nonisolated struct PhotoBackupExportError: Error, Sendable {
         return result
     }
 
+    /// Interrupted native work is resumed only for an unchanged, currently authorized
+    /// source. This reads metadata, never originals; the Worker still reexports/deduplicates.
+    @concurrent static func currentInterruptedSources(_ jobs: [PhotoBackupJob]) async throws -> Set<PhotoBackupSource> {
+        let permission = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard permission == .authorized || permission == .limited else { throw PhotoBackupExportError(reason: .permission) }
+        var result = Set<PhotoBackupSource>()
+        for job in jobs where job.stage == .paused && job.failure == .interrupted && job.attempts > 0 {
+            try Task.checkCancellation()
+            guard let modified = job.source.modifiedAt, modified.timeIntervalSince1970.isFinite,
+                  let asset = PHAsset.fetchAssets(withLocalIdentifiers: [job.source.localID], options: LocalPhotoExplicitAssetQuery.options()).firstObject,
+                  asset.modificationDate == modified else { continue }
+            if job.source.kind == .rawJPEG {
+                guard source(for: asset) == job.source else { continue }
+            } else {
+                let kind: PhotoBackupSource.Kind = asset.mediaType == .video ? .video : asset.mediaSubtypes.contains(.photoLive) ? .livePhoto : .photo
+                guard asset.mediaType == .image || asset.mediaType == .video, kind == job.source.kind else { continue }
+                if let pair = job.originalImagePair {
+                    guard (try? rawJPEGSource(for: asset)) == pair else { continue }
+                }
+                if job.requiresMotion {
+                    let resources = PHAssetResource.assetResources(for: asset)
+                    guard resources.count(where: { $0.type == .photo }) == 1,
+                          resources.count(where: { $0.type == .pairedVideo }) == 1 else { continue }
+                }
+            }
+            result.insert(job.source)
+        }
+        try Task.checkCancellation()
+        guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == permission else { throw PhotoBackupExportError(reason: .permission) }
+        return result
+    }
+
     /// 扫描只读取公开资源描述；仅明确无调整双原图升级source类型，其他复杂形状仍走原有明确拒绝路径。
     nonisolated static func source(for asset: PHAsset) -> PhotoBackupSource {
         let pair: PhotoBackupRawJPEGSource? = if asset.mediaType == .image, !asset.mediaSubtypes.contains(.photoLive),

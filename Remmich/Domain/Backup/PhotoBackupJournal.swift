@@ -593,6 +593,26 @@ nonisolated struct PhotoBackupJournal: Codable, Sendable {
         return ids
     }
 
+    /// Existing native foreground consent covers continuation after lifecycle interruption,
+    /// not new permission or failed/history/cancelled jobs. Current originals are rechecked
+    /// through the ordinary preflight/Worker; saved partial receipts never imply success.
+    mutating func resumeInterruptedNativeWork(_ current: Set<PhotoBackupSource>) throws -> Set<UUID> {
+        try validate(namespace: namespace)
+        guard version == 5, scanSource == .nativeLibrary, nativeForegroundBackupEnabled == true,
+              !jobs.contains(where: \.stage.isInFlight) else { throw PhotoBackupStateError.invalidTransition }
+        let unfinished = Dictionary(grouping: jobs.filter { $0.stage != .completed && $0.stage != .existing }, by: { $0.source.localID })
+        var ids = Set<UUID>()
+        for index in jobs.indices {
+            let job = jobs[index]
+            guard job.stage == .paused, job.failure == .interrupted, job.attempts > 0,
+                  current.contains(job.source), unfinished[job.source.localID]?.count == 1 else { continue }
+            jobs[index].queueForVerification()
+            ids.insert(job.id)
+        }
+        try validate(namespace: namespace)
+        return ids
+    }
+
     /// Organization selection is configuration only in native mode; it never narrows the backup inventory or changes tasks.
     mutating func saveOrganizationSelection(included: Set<String>, excluded: Set<String>) throws {
         try validate(namespace: namespace)

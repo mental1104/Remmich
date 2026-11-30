@@ -43,6 +43,23 @@ struct PhotoBackupOriginalGroupTests {
         #expect(!cold.requiresMotion && !cold.requiresImagePair && cold.hasOriginalPairedVideo == nil && cold.originalImagePair == nil)
     }
 
+    @Test func interruptedNativeContinuationRetainsReceiptsAndRequiresSavedConsent() throws {
+        let source = PhotoBackupSource(localID: "synthetic-interrupted", modifiedAt: Date(timeIntervalSince1970: 100), kind: .livePhoto)
+        var journal = PhotoBackupJournal(namespace: "synthetic-namespace")
+        try journal.applyLibraryScan(.plan([.init(source: source, capturedAt: nil)]), allowCloud: true)
+        try journal.setNativeForegroundBackupEnabled(true)
+        let id = try #require(journal.jobs.first?.id), motion = UUID()
+        try journal.update(id) { job in
+            try job.begin(); try job.exported(); try job.recordMotion(motion); job.pause()
+        }
+        #expect(try journal.resumeInterruptedNativeWork([source]) == [id])
+        #expect(journal.jobs.first?.motionAssetID == motion && journal.jobs.first?.attempts == 1 && journal.jobs.first?.stage == .queued)
+        try journal.update(id) { job in try job.begin(); job.pause() }
+        try journal.setNativeForegroundBackupEnabled(false)
+        #expect(throws: PhotoBackupStateError.self) { try journal.resumeInterruptedNativeWork([source]) }
+        #expect(journal.jobs.first?.stage == .paused && journal.jobs.first?.motionAssetID == motion)
+    }
+
     @Test func completedRecoveredPairDoesNotCreateANewTaskAfterClassifierUpgrade() throws {
         let source = PhotoBackupSource(localID: "synthetic-upgrade", modifiedAt: Date(timeIntervalSince1970: 100), kind: .photo)
         let pair = try Self.pair()

@@ -143,6 +143,7 @@ import Photos
     @ObservationIgnored private var nativeAutomaticCycleCount = 0
     @ObservationIgnored private var nativeIdleCycleCount = 0
     @ObservationIgnored private var originalPairRecoveryCount = 0
+    @ObservationIgnored private var nativeInterruptedRecoveryCount = 0
     #if DEBUG
         @ObservationIgnored private var resourceInspectionOwner: UUID?
     #endif
@@ -974,6 +975,15 @@ import Photos
                                 }
                                 originalPairVerificationIDs = try journal.recheckUnwrittenOriginalPairs(eligible)
                                 self.originalPairRecoveryCount += originalPairVerificationIDs.count
+                                let interrupted = try await PhotoKitBackupResourceExporter.currentInterruptedSources(journal.jobs)
+                                try validateNative()
+                                let currentInterrupted = interrupted.filter { source in
+                                    guard let current = currentByID[source.localID] else { return false }
+                                    return current.modifiedAt == source.modifiedAt
+                                }
+                                let resumed = try journal.resumeInterruptedNativeWork(currentInterrupted)
+                                originalPairVerificationIDs.formUnion(resumed)
+                                self.nativeInterruptedRecoveryCount += resumed.count
                             }
                         } else if case .verification = mode {
                             try journal.applyLibraryScan(scan, allowCloud: journal.allowCloud, deferredSources: deferred)
@@ -1264,6 +1274,10 @@ import Photos
             diagnosticValues["nativeAutomaticCycleCount"] = nativeAutomaticCycleCount
             diagnosticValues["nativeIdleCycleCount"] = nativeIdleCycleCount
             diagnosticValues["originalPairRecoveryCount"] = originalPairRecoveryCount
+            diagnosticValues["nativeInterruptedRecoveryCount"] = nativeInterruptedRecoveryCount
+            diagnosticValues["completedOriginalMotionGroups"] = jobs.count { $0.stage == .completed && $0.hasOriginalPairedVideo == true }
+            diagnosticValues["completedOriginalImageGroups"] = jobs.count { $0.stage == .completed && $0.originalImagePair != nil }
+            diagnosticValues["savedInterruptedTasks"] = jobs.count { $0.stage == .paused && $0.failure == .interrupted }
             diagnosticValues["savedQueueTotal"] = queue.total
             diagnosticValues["savedQueueCompleted"] = queue.completed
             diagnosticValues["savedQueuePending"] = queue.pending
