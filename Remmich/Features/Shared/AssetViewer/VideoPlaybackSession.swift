@@ -109,7 +109,7 @@ final class VideoPlaybackSession {
     private var transportRecoveryTask: Task<Void, Never>?
     private weak var preparationMedia: MediaLibraryController?
     private var preparationScope: MediaAccountScope?
-    private var preparationAccountGeneration = 0
+    private var preparationAccountGeneration = UUID()
     private var selectedNativeHLS = false
     private var attemptedOriginalRecovery = false
     private var audioActivationTask: Task<Void, Never>?
@@ -793,7 +793,9 @@ final class VideoPlaybackSession {
                 }
             }
         #endif
-        if recoverNativeHLSTransport(error, generation: generation) { return }
+        if recoverNativeHLSTransport(error, generation: generation) {
+            return
+        }
         guard let failure = Self.normalizedFailure(for: error) else { return }
         fail(failure, generation: generation)
     }
@@ -802,7 +804,10 @@ final class VideoPlaybackSession {
     /// Retry once through authenticated, bounded byte reads. Photos source selection is
     /// performed again by prepareItem; a known Photos object can never reach this fallback.
     private func recoverNativeHLSTransport(_ error: any Error, generation expectedGeneration: Int) -> Bool {
-        guard accepts(generation: expectedGeneration), selectedNativeHLS, !attemptedOriginalRecovery,
+        guard accepts(generation: expectedGeneration) else { return false }
+        // KVO and FailedToPlayToEnd can report the same failed item before replacement.
+        if transportRecoveryTask != nil { return true }
+        guard selectedNativeHLS, !attemptedOriginalRecovery,
               transportRecoveryTask == nil, timelineState.positionSeconds == 0,
               Self.canRecoverHLSFormatFailure(error), let media = preparationMedia,
               media.scope == preparationScope, media.management.generation == preparationAccountGeneration,
@@ -827,7 +832,9 @@ final class VideoPlaybackSession {
         var current: NSError? = error as NSError
         for _ in 0 ..< 5 {
             guard let value = current else { return false }
-            if value.domain == "CoreMediaErrorDomain", [1718449215, -12318, -12889].contains(value.code) { return true }
+            if value.domain == "CoreMediaErrorDomain", [1_718_449_215, -12318, -12889].contains(value.code) {
+                return true
+            }
             current = value.userInfo[NSUnderlyingErrorKey] as? NSError
         }
         return false
