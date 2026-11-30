@@ -26,8 +26,8 @@ actor LocalPhotoMetadataSyncCoordinator {
                   progress: @escaping @Sendable (Int, Int) async throws -> Void) async throws -> LocalPhotoDisplayMetadataSnapshot
     {
         let namespace = scope.cacheNamespace
-        let key = client.metadataSessionProof + "|" + client.apiURL.absoluteString
-        if let existing = operations[namespace] {
+        let key = client.metadataSessionProof + "|" + client.metadataChannelID.uuidString
+        while let existing = operations[namespace] {
             do {
                 let result = try await withTaskCancellationHandler {
                     try await existing.task.value

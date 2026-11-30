@@ -165,17 +165,17 @@
                         var frames: [[String: Any]] = []
                         if value.acks.isEmpty {
                             value.fullStreams += 1
-                            frames = try [Self.upsert(a, "fixture-a", "u0"), Self.upsert(b, "fixture-b", "u1"),
-                                          ["type": "AssetMetadataV1", "ack": "AssetMetadataV1|u2", "data": ["assetId": b.uuidString, "key": "unrelated", "value": ["value": "synthetic"]]]]
+                            frames = try [Self.upsert(Self.a, "fixture-a", "u0"), Self.upsert(Self.b, "fixture-b", "u1"),
+                                          ["type": "AssetMetadataV1", "ack": "AssetMetadataV1|u2", "data": ["assetId": Self.b.uuidString, "key": "unrelated", "value": ["value": "synthetic"]]]]
                         } else {
                             switch value.next {
                             case .empty: break
                             case .delta:
-                                frames = try [["type": "AssetMetadataDeleteV1", "ack": "AssetMetadataDeleteV1|d1", "data": ["assetId": a.uuidString, "key": "mobile-app"]],
-                                              Self.upsert(b, "fixture-b2", "u3"), Self.upsert(c, "fixture-c", "u4")]
-                            case .truncated: frames = try [Self.upsert(e, "fixture-e", "u5")]
+                                frames = try [["type": "AssetMetadataDeleteV1", "ack": "AssetMetadataDeleteV1|d1", "data": ["assetId": Self.a.uuidString, "key": "mobile-app"]],
+                                              Self.upsert(Self.b, "fixture-b2", "u3"), Self.upsert(Self.c, "fixture-c", "u4")]
+                            case .truncated: frames = try [Self.upsert(Self.e, "fixture-e", "u5")]
                             case .appendWithLostAck:
-                                frames = try [Self.upsert(e, "fixture-e", "u5")]; value.loseAck = true; value.expectedRows = 3
+                                frames = try [Self.upsert(Self.e, "fixture-e", "u5")]; value.loseAck = true; value.expectedRows = 3
                             }
                         }
                         let truncated = value.next == .truncated
