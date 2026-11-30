@@ -1798,3 +1798,11 @@
 "Accepted Server Metadata Events" = "已接受的服务端元数据事件";
 
 "Refreshing the server identity dictionary for %lld Photos items. No originals or uploads." = "正在更新 %lld 项系统照片的服务端身份字典；不读取原片或上传。";
+
+"Unfavorite" = "取消喜欢";
+
+"Couldn’t update favorite" = "无法更新喜欢状态";
+
+"Couldn’t update favorite. Try again." = "喜欢状态尚未确认，请稍后重试。";
+
+"Image loading details" = "图像加载详情";

@@ -415,6 +415,25 @@ final class SavedPhotosLibrary: NSObject {
     }
 }
 
+extension SavedPhotosLibrary {
+    func canFavorite(timelineID: String) -> Bool {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        return (status == .authorized || status == .limited) && item(timelineID: timelineID)?.asset.canPerform(.properties) == true
+    }
+
+    /// 只由查看器爱心的明确点击调用；不导出图片、不改变原片或同步上传队列。
+    func setFavorite(timelineID: String, value: Bool) async throws {
+        guard canFavorite(timelineID: timelineID), let saved = item(timelineID: timelineID) else { throw SavedPhotosMediaError.unavailable }
+        let asset = saved.asset
+        try await PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest(for: asset).isFavorite = value }
+        let identifier = asset.localIdentifier
+        let verified = await Task.detached {
+            PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject?.isFavorite == value
+        }.value
+        guard verified else { throw SavedPhotosMediaError.unavailable }
+    }
+}
+
 extension SavedPhotosLibrary: PHPhotoLibraryChangeObserver {
     nonisolated func photoLibraryDidChange(_: PHChange) {
         Task { @MainActor [weak self] in

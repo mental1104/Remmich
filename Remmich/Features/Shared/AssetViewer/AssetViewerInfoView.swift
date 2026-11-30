@@ -309,23 +309,27 @@ struct AssetViewerInfoView: View {
                                     .transition(.opacity)
                                     .accessibilityIdentifier("asset-viewer-video-playback-file")
                             }
-                            if let fullResolutionState {
-                                fullResolutionButton(for: fullResolutionState)
+                        }
+                        DisclosureGroup("Image loading details") {
+                            VStack(alignment: .leading, spacing: 6) {
+                                renderedImageMetadataRow
+                                if let mediaReadOrigin {
+                                    Text("Source: \(mediaReadOrigin.rawValue)")
+                                        .accessibilityIdentifier("asset-viewer-media-origin")
+                                }
+                                if let fullResolutionState {
+                                    fullResolutionButton(for: fullResolutionState)
+                                }
+                                if case let .failed(message)? = fullResolutionState {
+                                    Text(L10n.string(message)).foregroundStyle(.red)
+                                        .accessibilityIdentifier("asset-viewer-full-resolution-error")
+                                }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        renderedImageMetadataRow
-                        if let mediaReadOrigin {
-                            Text("Source: \(mediaReadOrigin.rawValue)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .accessibilityIdentifier("asset-viewer-media-origin")
-                        }
-                        if case let .failed(message)? = fullResolutionState {
-                            Text(L10n.string(message))
-                                .font(.caption2)
-                                .foregroundStyle(.red)
-                                .accessibilityIdentifier("asset-viewer-full-resolution-error")
-                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .tint(.secondary)
                     }
                     Spacer(minLength: 8)
                     Text(typeBadge(for: detail))

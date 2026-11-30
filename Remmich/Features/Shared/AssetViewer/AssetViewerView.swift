@@ -58,6 +58,7 @@ struct AssetViewerView: View {
     @State private var chromeVisible = true
     @State private var showsManagement = false
     @State private var viewerRefresh = AssetViewerRefreshController()
+    @State private var favorite = ViewerFavoriteController()
     @State private var showsInfo = false
     @State private var detailStates: [String: AssetViewerDetailState] = [:]
     @State private var selectedPlace: PlaceLocation?
@@ -547,6 +548,11 @@ struct AssetViewerView: View {
                                 return nativeDismissalController.isActive
                             },
                             cancel: { cancelDismissalInteraction() },
+                            infoSwipe: { translation, predicted in
+                                applyInfoSwipe(translation: translation, predicted: predicted)
+                                return showsInfo
+                            },
+                            infoVisible: { showsInfo },
                             close: { completeDragDismissal(viewportSize: fullRect.size, viewportOrigin: fullFrame.origin, mediaRect: selectedMediaRect) }
                         ))
                     #endif
@@ -595,6 +601,13 @@ struct AssetViewerView: View {
                     }
                 }
             }
+            .alert("Couldn’t update favorite", isPresented: Binding(get: { favorite.error != nil }, set: {
+                if !$0 {
+                    favorite.error = nil
+                }
+            })) {
+                Button("OK", role: .cancel) { favorite.error = nil }
+            } message: { Text(L10n.string(favorite.error ?? "")) }
     }
 
     /// 原有启动、视频、地点与详情任务保持修饰顺序和task身份；返回类型与主体/观察器分开推断。
@@ -622,6 +635,11 @@ struct AssetViewerView: View {
             .onChange(of: selectedAssetDetail) {
                 updateVideoNowPlayingTitle()
             }
+            .task(id: "\(session.selectedAssetID)|\(media.management.generation)|\(openingIsActive)") {
+                guard !openingIsActive, !isDismissing, let asset = session.selectedAsset else { return }
+                await favorite.refresh(asset, manager: media.management, local: media.savedPhotosLibrary)
+            }
+            .onChange(of: media.management.generation) { _, _ in favorite.reset() }
             .task(id: PlaceLoadRequest(assetID: session.selectedAssetID,
                                        coordinate: selectedPlaceCoordinate,
                                        revision: locations?.revision ?? 0,
@@ -1813,6 +1831,25 @@ struct AssetViewerView: View {
                 Spacer(minLength: 12)
 
                 HStack(spacing: 0) {
+                    if let asset = session.selectedAsset {
+                        Button {
+                            Task { await favorite.toggle(asset, manager: media.management, local: media.savedPhotosLibrary) }
+                        } label: {
+                            Group {
+                                if favorite.busy {
+                                    ProgressView()
+                                } else {
+                                    Image(systemName: favorite.value(for: asset) ? "heart.fill" : "heart")
+                                }
+                            }
+                            .foregroundStyle(favorite.value(for: asset) ? Color.red : Color.primary)
+                            .frame(width: controlHitSize, height: controlHitSize)
+                        }
+                        .disabled(favorite.busy || media.management.busy || !favorite.canChange(asset, manager: media.management, local: media.savedPhotosLibrary))
+                        .accessibilityLabel(L10n.string(favorite.value(for: asset) ? "Unfavorite" : "Favorite"))
+                        .accessibilityValue(favorite.value(for: asset) ? "On" : "Off")
+                        .accessibilityIdentifier("asset-viewer-favorite")
+                    }
                     Button {
                         setInfoVisible(!showsInfo)
                     } label: {
@@ -1823,26 +1860,31 @@ struct AssetViewerView: View {
                     .accessibilityValue(showsInfo ? "Shown" : "Hidden")
                     .accessibilityIdentifier("asset-viewer-info")
 
-                    if media.canDownloadAssets, let asset = session.selectedAsset {
-                        MediaDownloadButton(asset: asset, media: media) { saved in
-                            Image(systemName: saved ? "checkmark" : AssetViewerExportAction.download.systemImage)
-                                // Balance the arrow's lower visual weight against Info.
-                                .offset(y: saved ? 0 : -3)
-                                .frame(width: controlHitSize, height: controlHitSize)
+                    if media.management.client != nil {
+                        Button { showsManagement = true } label: {
+                            Image(systemName: "slider.horizontal.3").frame(width: controlHitSize, height: controlHitSize)
                         }
-                        .accessibilityIdentifier("asset-viewer-download")
+                        .accessibilityLabel(L10n.string("编辑与管理"))
+                        .accessibilityIdentifier("asset-viewer-manage")
                     }
                 }
                 .font(.title2.weight(.semibold))
                 .buttonStyle(.plain)
-                .frame(width: controlHitSize * (media.canDownloadAssets ? 2 : 1), height: controlVisualSize)
+                .frame(width: controlHitSize * (media.management.client != nil ? 3 : 2), height: controlVisualSize)
                 .glassEffect(.regular, in: Capsule())
 
                 Spacer(minLength: 12)
 
-                if media.management.client != nil {
-                    glassActionButton(systemImage: "slider.horizontal.3", label: "编辑与管理",
-                                      identifier: "asset-viewer-manage", enabled: true) { showsManagement = true }
+                if media.canDownloadAssets, let asset = session.selectedAsset {
+                    MediaDownloadButton(asset: asset, media: media) { saved in
+                        Image(systemName: saved ? "checkmark" : AssetViewerExportAction.download.systemImage)
+                            .font(.title2.weight(.semibold))
+                            .frame(width: controlHitSize, height: controlVisualSize)
+                            .glassEffect(.regular, in: Circle())
+                    }
+                    .accessibilityIdentifier("asset-viewer-download")
+                } else {
+                    Color.clear.frame(width: controlHitSize, height: controlVisualSize)
                 }
             }
         }
@@ -2014,7 +2056,7 @@ struct AssetViewerView: View {
                 guard !isDismissing, interactiveMapFrame?.offsetBy(dx: -viewportOrigin.x, dy: -viewportOrigin.y).contains(value.startLocation) != true else { return }
                 viewerDragAxis = AssetViewerDragAxis.resolve(value.translation, lockedAxis: viewerDragAxis)
                 guard viewerDragAxis == .vertical else { return }
-                if openingIsActive, !isMemoryViewer {
+                if openingIsActive, !isMemoryViewer, !showsInfo, value.translation.height > 0 {
                     guard openingDrag.isActive || (value.translation.height > abs(value.translation.width) * 1.2) else { return }
                     if !openingDrag.isActive, let asset = session.selectedAsset {
                         beginReturningTimelineTransition(for: asset)
@@ -2029,7 +2071,7 @@ struct AssetViewerView: View {
                     }
                     return
                 }
-                guard !openingIsActive,
+                guard !openingIsActive || openingInputReady,
                       !isDismissing,
                       zoomedAssetID == nil,
                       viewerDragAxis == .vertical
@@ -2108,7 +2150,7 @@ struct AssetViewerView: View {
                     }
                     return
                 }
-                guard !openingIsActive, !isDismissing, axis == .vertical else {
+                guard !openingIsActive || openingInputReady, !isDismissing, axis == .vertical else {
                     verticalDragRoute = nil
                     return
                 }
@@ -2161,17 +2203,12 @@ struct AssetViewerView: View {
                     resumeMemoryAutoRotation()
                     return
                 }
-                let crossesThreshold = abs(value.translation.height) >= 36
-                guard isVertical, crossesThreshold else {
+                guard isVertical else {
                     settleInfoGesture(visible: showsInfo)
                     return
                 }
 
-                if value.translation.height < 0 {
-                    settleInfoGesture(visible: true)
-                } else {
-                    settleInfoGesture(visible: false)
-                }
+                applyInfoSwipe(translation: value.translation.height, predicted: value.predictedEndTranslation.height)
             }
     }
 
@@ -3149,6 +3186,10 @@ struct AssetViewerView: View {
         }
     }
 
+    private func applyInfoSwipe(translation: CGFloat, predicted: CGFloat) {
+        settleInfoGesture(visible: AssetViewerInfoGesture.targetVisibility(shown: showsInfo, translation: translation, predicted: predicted))
+    }
+
     private var infoAnimation: Animation? {
         reduceMotion ? nil : .spring(duration: 0.38, bounce: 0.08)
     }
@@ -3561,6 +3602,9 @@ nonisolated enum AssetViewerVerticalDragRouting {
         if showsInfo, !mediaRect.contains(startLocation), infoScrollDismissalBlocked {
             return .infoScroll
         }
+        if showsInfo {
+            return .infoPanel
+        }
         guard translationHeight > 0
             || (allowsUpwardDismissal && translationHeight < 0)
         else { return .infoPanel }
@@ -3574,6 +3618,19 @@ nonisolated enum AssetViewerVerticalDragRoute: Equatable {
     case viewerDismissal
     case infoPanel
     case infoScroll
+}
+
+nonisolated enum AssetViewerInfoGesture {
+    static func targetVisibility(shown: Bool, translation: CGFloat, predicted: CGFloat) -> Bool {
+        guard translation.isFinite, predicted.isFinite else { return shown }
+        if translation <= -36 || (translation <= -16 && predicted <= -90) {
+            return true
+        }
+        if translation >= 36 || (translation >= 16 && predicted >= 90) {
+            return false
+        }
+        return shown
+    }
 }
 
 nonisolated enum AssetViewerMemoryInteractionGeometry {

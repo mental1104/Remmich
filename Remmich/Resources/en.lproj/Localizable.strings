@@ -1798,3 +1798,11 @@
 "Accepted Server Metadata Events" = "Accepted Server Metadata Events";
 
 "Refreshing the server identity dictionary for %lld Photos items. No originals or uploads." = "Refreshing the server identity dictionary for %lld Photos items. No originals or uploads.";
+
+"Unfavorite" = "Unfavorite";
+
+"Couldn’t update favorite" = "Couldn’t update favorite";
+
+"Couldn’t update favorite. Try again." = "Couldn’t update favorite. Try again.";
+
+"Image loading details" = "Image loading details";

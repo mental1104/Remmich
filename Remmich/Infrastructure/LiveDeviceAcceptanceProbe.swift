@@ -52,6 +52,8 @@
             let toggle: () -> Void
             let drag: (CGSize) -> Bool
             let cancel: () -> Void
+            let infoSwipe: (CGFloat, CGFloat) -> Bool
+            let infoVisible: () -> Bool
             let close: () -> Void
         }
 
@@ -149,6 +151,9 @@
                 do {
                     try await Task.sleep(for: .seconds(2))
                     let fastReopen = ProcessInfo.processInfo.arguments.contains("-remmich-detail-fast-reopen")
+                    let favoriteChecks = try await ViewerFavoriteSelfcheck.run()
+                    observations["favoriteChecks"] = favoriteChecks
+                    guard favoriteChecks.values.allSatisfy(\.self) else { throw CancellationError() }
                     let cycles = fastReopen ? 6 : 2
                     observations["fastReopenEnabled"] = fastReopen
                     observations["touchDeliveryTested"] = false
@@ -163,6 +168,18 @@
                         }
                         try await detailWait { detailActions != nil && detailActions?.id != previousViewer && detailOpeningDone && detailImageReady }
                         guard let actions = detailActions else { throw CancellationError() }
+                        if iteration == 0, !fastReopen {
+                            captureDetailStage("browse")
+                            guard actions.infoSwipe(-22, -120) else { throw CancellationError() }
+                            try await detailWait { actions.infoVisible() }
+                            try await Task.sleep(for: .milliseconds(500))
+                            captureDetailStage("info")
+                            observations["swipeUpShowsInfo"] = true
+                            guard !actions.infoSwipe(24, 120) else { throw CancellationError() }
+                            try await detailWait { !actions.infoVisible() }
+                            observations["swipeDownHidesInfo"] = true
+                            try await Task.sleep(for: .milliseconds(450))
+                        }
                         for _ in 0 ..< (fastReopen ? 0 : 2) {
                             let before = Date(); actions.toggle()
                             detailEvent("toggleChrome", duration: Date().timeIntervalSince(before) * 1000)
@@ -595,6 +612,19 @@
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
                 .filter { $0.activationState == .foregroundActive }
                 .flatMap(\.windows).first { $0.isKeyWindow && !$0.isHidden }
+        }
+
+        private func captureDetailStage(_ stage: String) {
+            guard let window = window(), ["browse", "info"].contains(stage) else { return }
+            let format = UIGraphicsImageRendererFormat(); format.scale = 1
+            let image = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            if let data = image.pngData() {
+                let name = "remmich-viewer-" + stage + ".png"
+                try? data.write(to: URL.cachesDirectory.appendingPathComponent(name), options: .atomic)
+                observations[stage + "Snapshot"] = "Library/Caches/" + name
+            }
         }
 
         private func finish(passed: Bool) {
