@@ -487,6 +487,30 @@ nonisolated struct PartnerTimelineIndexTests {
         #expect(failures.count == 1 && failure.stage == .selectedMonth && failure.reason == expectedReason)
     }
 
+    /// 摘要先于可重放成员更新时，使用同作用域fresh响应补齐新增媒体，不放宽完整性检查。
+    @Test func shortReplayedMonthIsRecheckedOnceBeforeDeferringNewAssets() async throws {
+        let fixture = try PartnerIndexFixture(); defer { fixture.cleanup() }
+        let original = try partnerIndexBuckets(partnerEnabled: false)
+        let source = PartnerIndexSource(scope: fixture.scope, buckets: original, enabled: false)
+        let store = SQLiteLibraryIndexStore(databaseURL: fixture.database)
+        let sync = LibraryIndexSynchronizer(source: source, store: store)
+        _ = try await sync.fullSyncAndVerify(scope: fixture.scope)
+        var changed = original
+        let newID = "20000000-0000-4000-8000-000000000099"
+        try changed[partnerIndexRecentMonth, default: []].append(partnerIndexAsset(newID, month: "2026-11"))
+        await source.replace(buckets: changed, enabled: false)
+        await source.overrideSummaryResponse(changed.map { .init(id: .init(rawValue: $0.key), assetCount: $0.value.count) })
+        await source.clearReads()
+        let result = try await sync.synchronizeRecent(scope: fixture.scope)
+        let after = try #require(try await store.snapshot(scope: fixture.scope))
+        #expect(after.assets.contains { $0.id == newID })
+        #expect(result.deferredBucketReadCount == 0)
+        let reads = await source.reads()
+        #expect(reads.count { $0 == "fresh-factory" } == 1)
+        #expect(reads.count { $0 == "fresh:\(partnerIndexRecentMonth)" } == 1)
+        #expect(!reads.contains("retire"))
+    }
+
     @Test func certifiedPartialCatalogAcceptsNewCompleteMonthsWithoutReplacingAShortMonth() async throws {
         let fixture = try PartnerIndexFixture(); defer { fixture.cleanup() }
         let original = try partnerIndexBatchedBuckets(partnerEnabled: false)

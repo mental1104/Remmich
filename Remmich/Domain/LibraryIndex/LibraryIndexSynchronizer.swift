@@ -167,7 +167,8 @@ actor LibraryIndexSynchronizer {
                 partnerPolicy = nil
             }
             let reader: any TimelineReading
-            if dateProjections.isEmpty, !forceFreshAllMonths, !needsFreshPartnerRead {
+            let usesOrdinaryReader = dateProjections.isEmpty && !forceFreshAllMonths && !needsFreshPartnerRead
+            if usesOrdinaryReader {
                 reader = source
             } else {
                 guard let provider = source as? any ManagementTimelineProviding else {
@@ -215,8 +216,23 @@ actor LibraryIndexSynchronizer {
             var verifiedBucketReadCount = 0
             for summary in selected {
                 try Task.checkCancellation()
-                let assets = try await reader.assets(in: summary.id, query: .init())
+                var assets = try await reader.assets(in: summary.id, query: .init())
                 try await validateContext?()
+                if usesOrdinaryReader, partnerPolicy != nil,
+                   assets.count < summary.assetCount,
+                   Set(assets.map { $0.id.lowercased() }).count == assets.count,
+                   assets.allSatisfy({ Self.belongsToMonth($0.captureLocalDate, bucket: summary.id) }),
+                   let provider = source as? any ManagementTimelineProviding
+                {
+                    // 普通队列可能重放较旧的月成员，但摘要已经更新。只对这个短响应绕过缓存复核一次。
+                    // fresh仍须满足同一摘要的数量/身份/月份和账号代际检查，不能拼入部分结果或循环重试。
+                    try Task.checkCancellation()
+                    let fresh = try await provider.managementTimelineReader()
+                    try await validateContext?()
+                    assets = try await fresh.assets(in: summary.id, query: .init())
+                    try Task.checkCancellation()
+                    try await validateContext?()
+                }
                 if forcedKeys.contains(summary.id.rawValue) || partnerPolicy != nil {
                     let uniqueIDCount = Set(assets.map { $0.id.lowercased() }).count
                     let wrongMonthCount = assets.count { !Self.belongsToMonth($0.captureLocalDate, bucket: summary.id) }
