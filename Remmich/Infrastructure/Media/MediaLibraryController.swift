@@ -574,7 +574,8 @@ final class MediaLibraryController {
         /// Explicit live probe: a cold pipeline with memory reads disabled and networking
         /// forbidden must still decode the real server-only thumbnail from disk.
         func probeServerOnlyThumbnailCache(_ descriptor: MediaRequestDescriptor) async -> Bool {
-            guard let scope, let owner = pipeline, let id = UUID(uuidString: descriptor.assetID),
+            guard let scope, let owner = pipeline, let disk = owner.configuration.dataCache as? DataCache,
+                  let id = UUID(uuidString: descriptor.assetID),
                   localMediaMatches.permitsImmichFallback(assetID: descriptor.assetID, revision: descriptor.updatedAt),
                   var request = makeImageRequest(for: descriptor, priority: .normal, useSavedPhotos: false,
                                                  useLocalPhotos: false, bypassConfirmedPhotoPolicy: true) else { return false }
@@ -583,13 +584,27 @@ final class MediaLibraryController {
                 let facts = try await LocalPhotoDisplayReconciliationStore().lookupSourceFacts(assetIDs: [id], scope: scope, access: permission)
                 guard facts.contains(where: { $0.displayRevision == descriptor.updatedAt }), self.scope == scope else { return false }
                 request.options.insert([.returnCacheDataDontLoad, .disableMemoryCacheReads])
+                // A second pipeline sharing the same DataCache can read an unflushed staging
+                // buffer. Use a new cache instance after the real writer has flushed off MainActor.
+                let coldDisk = try await Self.flushedIndependentThumbnailCache(disk)
+                guard self.scope == scope else { return false }
                 var configuration = owner.configuration
                 configuration.imageCache = nil
+                configuration.dataCache = coldDisk
                 let cold = ImagePipeline(configuration: configuration)
                 defer { cold.invalidate() }
                 let response = try await cold.imageTask(with: request).response
                 return self.scope == scope && response.cacheType == .disk && response.image.size.width > 0
             } catch { return false }
+        }
+
+        @concurrent private static func flushedIndependentThumbnailCache(_ disk: DataCache) async throws -> DataCache {
+            try Task.checkCancellation()
+            disk.flush()
+            try Task.checkCancellation()
+            let cold = try DataCache(path: disk.path, filenameGenerator: disk.filenameGenerator)
+            cold.sizeLimit = disk.sizeLimit
+            return cold
         }
     #endif
 

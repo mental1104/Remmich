@@ -373,7 +373,7 @@ import Testing
             try await #require(fixture.worker.run(scope: fixture.scope, remote: fixture.remote, validateContext: {})).value
             let bytes = try Data(contentsOf: fixture.directory.appendingPathComponent("diagnostics.json"))
             let value = try #require(try JSONSerialization.jsonObject(with: bytes) as? [String: Any])
-            let allowed = Set(["version", "recordedAt", "phase", "state", "running", "total", "processed", "matched", "unmatched", "pending", "rawMetadataRows", "associationCount", "lastError", "sourceChangeEvents", "todoTotal", "checkedThisRun"])
+            let allowed = Set(["version", "recordedAt", "phase", "state", "running", "total", "processed", "matched", "unmatched", "pending", "rawMetadataRows", "acceptedMetadataRows", "associationCount", "lastError", "sourceChangeEvents", "todoTotal", "checkedThisRun"])
             #expect(Set(value.keys).isSubset(of: allowed))
             #expect(value["state"] as? String == "completed" && value["running"] as? Bool == false)
             #expect(value["matched"] as? Int == 1 && value["processed"] as? Int == 1)
