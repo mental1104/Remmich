@@ -52,6 +52,8 @@
             let toggle: () -> Void
             let drag: (CGSize) -> Bool
             let cancel: () -> Void
+            let dragEnded: (CGSize, CGSize) -> Void
+            let interactionSettled: () -> Bool
             let infoSwipe: (CGFloat, CGFloat) -> Bool
             let infoVisible: () -> Bool
             let infoContentReady: () -> Bool
@@ -171,12 +173,20 @@
                         guard let actions = detailActions else { throw CancellationError() }
                         if iteration == 0, !fastReopen {
                             captureDetailStage("browse")
+                            _ = actions.drag(CGSize(width: 0, height: -24))
+                            actions.cancel()
+                            try await detailWait { actions.interactionSettled() && !actions.infoVisible() }
+                            observations["interruptedInfoRevealRestoresPhoto"] = true
                             guard actions.infoSwipe(-22, -120) else { throw CancellationError() }
                             try await detailWait { actions.infoVisible() && actions.infoContentReady() }
                             observations["infoContentLoaded"] = true
                             try await Task.sleep(for: .milliseconds(500))
                             captureDetailStage("info")
                             observations["swipeUpShowsInfo"] = true
+                            _ = actions.drag(CGSize(width: 0, height: 24))
+                            actions.cancel()
+                            try await detailWait { actions.interactionSettled() && actions.infoVisible() }
+                            observations["interruptedInfoCollapseKeepsInfo"] = true
                             guard !actions.infoSwipe(24, 120) else { throw CancellationError() }
                             try await detailWait { !actions.infoVisible() }
                             observations["swipeDownHidesInfo"] = true
@@ -199,13 +209,25 @@
                             }
                             observations["nativeDismissalSteps"] = nativeSteps
                             actions.cancel()
-                            try await Task.sleep(for: .milliseconds(450))
+                            try await detailWait { actions.interactionSettled() && !actions.infoVisible() }
+                            observations["interruptedDownwardDragRestoresPhoto"] = true
+                            // 手指退回起点再松开：真实onEnded取消分支，不直接调用cancel。
+                            _ = actions.drag(CGSize(width: 0, height: 48))
+                            _ = actions.drag(CGSize(width: 0, height: 8))
+                            actions.dragEnded(CGSize(width: 0, height: 8), CGSize(width: 0, height: 8))
+                            try await detailWait { actions.interactionSettled() && !actions.infoVisible() }
+                            observations["reversedDownwardDragCancelsOnRelease"] = true
                             for step in 1 ... 12 {
                                 _ = actions.drag(CGSize(width: Double(step), height: Double(step) * 14))
                                 try await Task.sleep(for: .milliseconds(16))
                             }
                         }
-                        let before = Date(); actions.close()
+                        let before = Date()
+                        if iteration == 0, !fastReopen {
+                            actions.dragEnded(CGSize(width: 12, height: 168), CGSize(width: 12, height: 220))
+                        } else {
+                            actions.close()
+                        }
                         detailEvent(!fastReopen && iteration == 0 ? "completePanReturn" : "backAction", duration: Date().timeIntervalSince(before) * 1000)
                         if fastReopen, iteration < cycles - 1 {
                             detailEvent("requestReopenWhileOldViewerRetires")

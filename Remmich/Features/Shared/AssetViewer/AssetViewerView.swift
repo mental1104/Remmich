@@ -543,13 +543,32 @@ struct AssetViewerView: View {
                             id: mediaViewerID,
                             toggle: { mediaTapped() },
                             drag: { translation in
-                                updateViewerDismissalDrag(translation: translation, startLocation: CGPoint(x: fullRect.midX, y: fullRect.midY),
-                                                          viewportSize: fullRect.size, viewerRect: viewerRect, mediaRect: selectedMediaRect)
+                                verticalDragChanged(translation: translation, startLocation: CGPoint(x: selectedMediaRect.midX, y: selectedMediaRect.midY),
+                                                    viewportSize: fullRect.size, viewportOrigin: fullFrame.origin,
+                                                    viewerRect: viewerRect, mediaRect: selectedMediaRect)
                                 return nativeDismissalController.isActive
                             },
-                            cancel: { cancelDismissalInteraction() },
+                            cancel: { cancelInterruptedVerticalGesture() },
+                            dragEnded: { translation, predicted in
+                                verticalDragEnded(translation: translation, predictedEndTranslation: predicted,
+                                                  startLocation: CGPoint(x: selectedMediaRect.midX, y: selectedMediaRect.midY),
+                                                  viewportSize: fullRect.size, viewportOrigin: fullFrame.origin,
+                                                  viewerRect: viewerRect, mediaRect: selectedMediaRect)
+                            },
+                            interactionSettled: {
+                                verticalDragRoute == nil && viewerDragAxis == nil && !openingDrag.isActive
+                                    && infoDragTranslation == 0 && !isDismissalInteractionActive
+                                    && !nativeDismissalController.isActive
+                            },
                             infoSwipe: { translation, predicted in
-                                applyInfoSwipe(translation: translation, predicted: predicted)
+                                let start = CGPoint(x: selectedMediaRect.midX, y: selectedMediaRect.midY)
+                                verticalDragChanged(translation: CGSize(width: 0, height: translation), startLocation: start,
+                                                    viewportSize: fullRect.size, viewportOrigin: fullFrame.origin,
+                                                    viewerRect: viewerRect, mediaRect: selectedMediaRect)
+                                verticalDragEnded(translation: CGSize(width: 0, height: translation),
+                                                  predictedEndTranslation: CGSize(width: 0, height: predicted), startLocation: start,
+                                                  viewportSize: fullRect.size, viewportOrigin: fullFrame.origin,
+                                                  viewerRect: viewerRect, mediaRect: selectedMediaRect)
                                 return showsInfo
                             },
                             infoVisible: { showsInfo },
@@ -736,8 +755,7 @@ struct AssetViewerView: View {
             }
             .onChange(of: verticalDragIsActive) { _, active in
                 if !active {
-                    viewerDragAxis = nil
-                    cancelOpeningDrag()
+                    cancelInterruptedVerticalGesture()
                 }
             }
     }
@@ -760,6 +778,7 @@ struct AssetViewerView: View {
             .onChange(of: scenePhase) { _, phase in
                 if phase != .active {
                     viewerRefresh.cancel()
+                    cancelInterruptedVerticalGesture()
                 }
                 guard !isDismissing else { return }
                 if phase == .active {
@@ -2060,163 +2079,191 @@ struct AssetViewerView: View {
         DragGesture(minimumDistance: 16)
             .updating($verticalDragIsActive) { _, active, _ in active = true }
             .onChanged { value in
-                guard !isDismissing, interactiveMapFrame?.offsetBy(dx: -viewportOrigin.x, dy: -viewportOrigin.y).contains(value.startLocation) != true else { return }
-                viewerDragAxis = AssetViewerDragAxis.resolve(value.translation, lockedAxis: viewerDragAxis)
-                guard viewerDragAxis == .vertical else { return }
-                if openingIsActive, !isMemoryViewer, !showsInfo, value.translation.height > 0 {
-                    guard openingDrag.isActive || (value.translation.height > abs(value.translation.width) * 1.2) else { return }
-                    if !openingDrag.isActive, let asset = session.selectedAsset {
-                        beginReturningTimelineTransition(for: asset)
-                    }
-                    var transaction = Transaction(animation: nil)
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) {
-                        openingDrag.update(value.translation)
-                        dismissalBackdropOpacity = AssetViewerDismissalGeometry.backgroundOpacity(
-                            translationHeight: max(0, value.translation.height), viewportHeight: viewportSize.height
-                        )
-                    }
-                    return
-                }
-                guard !openingIsActive || openingInputReady,
-                      !isDismissing,
-                      zoomedAssetID == nil,
-                      viewerDragAxis == .vertical
-                else { return }
-                if isMemoryViewer {
-                    pauseMemoryAutoRotation()
-                }
-                let dragRoute = AssetViewerVerticalDragRouting.resolve(
-                    lockedRoute: verticalDragRoute,
-                    translationHeight: value.translation.height,
-                    startLocation: value.startLocation,
-                    mediaRect: mediaRect,
-                    showsInfo: showsInfo,
-                    infoScrollDismissalBlocked: infoScrollDismissalBlocked,
-                    allowsUpwardDismissal: isMemoryViewer
-                )
-                if verticalDragRoute == nil {
-                    verticalDragRoute = dragRoute
-                }
-                guard dragRoute != .infoScroll else { return }
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
-                let drivesDismissal = dragRoute == .viewerDismissal
-                    && (value.translation.height > 0
-                        || (isMemoryViewer && value.translation.height < 0))
-                if drivesDismissal {
-                    updateViewerDismissalDrag(translation: value.translation, startLocation: value.startLocation,
-                                              viewportSize: viewportSize, viewerRect: viewerRect, mediaRect: mediaRect)
-                    return
-                }
-                if isMemoryViewer {
-                    let wasDismissing = isDismissalInteractionActive
-                    withTransaction(transaction) {
-                        dismissalDragTranslation = .zero
-                        dismissalViewerRect = nil
-                        dismissalBackdropOpacity = 1
-                        infoDragTranslation = 0
-                    }
-                    if wasDismissing {
-                        returningTimelineThumbnailChanged(nil)
-                    }
-                    return
-                }
-                let wasDismissing = isDismissalInteractionActive
-                withTransaction(transaction) {
-                    dismissalDragTranslation = .zero
-                    dismissalViewerRect = nil
-                    dismissalBackdropOpacity = 1
-                    infoDragTranslation = dragRoute == .infoPanel
-                        ? (showsInfo
-                            ? max(0, value.translation.height)
-                            : min(0, value.translation.height))
-                        : 0
-                }
-                if wasDismissing {
-                    returningLivePhotoBadgeChanged(nil)
-                    returningTimelineThumbnailChanged(nil)
-                }
+                verticalDragChanged(translation: value.translation, startLocation: value.startLocation,
+                                    viewportSize: viewportSize, viewportOrigin: viewportOrigin, viewerRect: viewerRect, mediaRect: mediaRect)
             }
             .onEnded { value in
-                let axis = viewerDragAxis ?? AssetViewerDragAxis.resolve(value.translation)
-                defer { viewerDragAxis = nil }
-                guard !isDismissing else { return }
-                guard interactiveMapFrame?.offsetBy(dx: -viewportOrigin.x, dy: -viewportOrigin.y).contains(value.startLocation) != true else {
-                    verticalDragRoute = nil
-                    return
-                }
-                if openingDrag.isActive {
-                    if axis == .vertical, value.translation.height > 0,
-                       AssetViewerDismissalGeometry.shouldComplete(translationHeight: value.translation.height,
-                                                                   predictedEndTranslationHeight: value.predictedEndTranslation.height)
-                    {
-                        completeOpeningDragDismissal()
-                    } else {
-                        cancelOpeningDrag()
-                    }
-                    return
-                }
-                guard !openingIsActive || openingInputReady, !isDismissing, axis == .vertical else {
-                    verticalDragRoute = nil
-                    return
-                }
-                let dragRoute = AssetViewerVerticalDragRouting.resolve(
-                    lockedRoute: verticalDragRoute,
-                    translationHeight: value.translation.height,
-                    startLocation: value.startLocation,
-                    mediaRect: mediaRect,
-                    showsInfo: showsInfo,
-                    infoScrollDismissalBlocked: infoScrollDismissalBlocked,
-                    allowsUpwardDismissal: isMemoryViewer
-                )
-                verticalDragRoute = nil
-                guard dragRoute != .infoScroll else { return }
-                guard zoomedAssetID == nil else {
-                    cancelDismissalInteraction()
-                    settleInfoGesture(visible: showsInfo)
-                    return
-                }
-                let isVertical = axis == .vertical
-                let drivesDismissal = isVertical
-                    && dragRoute == .viewerDismissal
-                    && (value.translation.height > 0
-                        || (isMemoryViewer && value.translation.height < 0))
-                if drivesDismissal {
-                    infoDragTranslation = 0
-                    if AssetViewerDismissalGeometry.shouldComplete(
-                        translationHeight: AssetViewerDismissalGeometry.dismissalDistance(
-                            translationHeight: value.translation.height,
-                            allowsUpward: isMemoryViewer
-                        ),
-                        predictedEndTranslationHeight: AssetViewerDismissalGeometry.dismissalDistance(
-                            translationHeight: value.predictedEndTranslation.height,
-                            allowsUpward: isMemoryViewer
-                        )
-                    ) {
-                        completeDragDismissal(
-                            viewportSize: viewportSize,
-                            viewportOrigin: viewportOrigin,
-                            mediaRect: mediaRect
-                        )
-                    } else {
-                        cancelDismissalInteraction()
-                    }
-                    return
-                }
-
-                cancelDismissalInteraction()
-                if isMemoryViewer {
-                    resumeMemoryAutoRotation()
-                    return
-                }
-                guard isVertical else {
-                    settleInfoGesture(visible: showsInfo)
-                    return
-                }
-
-                applyInfoSwipe(translation: value.translation.height, predicted: value.predictedEndTranslation.height)
+                verticalDragEnded(translation: value.translation, predictedEndTranslation: value.predictedEndTranslation,
+                                  startLocation: value.startLocation, viewportSize: viewportSize, viewportOrigin: viewportOrigin,
+                                  viewerRect: viewerRect, mediaRect: mediaRect)
             }
+    }
+
+    /// 普通触摸与真机检查走同一套路由/结束处理；检查不替代系统触摸投递验收。
+    private func verticalDragChanged(translation: CGSize, startLocation: CGPoint, viewportSize: CGSize,
+                                     viewportOrigin: CGPoint, viewerRect: CGRect, mediaRect: CGRect)
+    {
+        guard !isDismissing, interactiveMapFrame?.offsetBy(dx: -viewportOrigin.x, dy: -viewportOrigin.y).contains(startLocation) != true else { return }
+        viewerDragAxis = AssetViewerDragAxis.resolve(translation, lockedAxis: viewerDragAxis)
+        guard viewerDragAxis == .vertical else { return }
+        if openingIsActive, !isMemoryViewer, !showsInfo, translation.height > 0 {
+            guard openingDrag.isActive || (translation.height > abs(translation.width) * 1.2) else { return }
+            if !openingDrag.isActive, let asset = session.selectedAsset {
+                beginReturningTimelineTransition(for: asset)
+            }
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                openingDrag.update(translation)
+                dismissalBackdropOpacity = AssetViewerDismissalGeometry.backgroundOpacity(
+                    translationHeight: max(0, translation.height), viewportHeight: viewportSize.height
+                )
+            }
+            return
+        }
+        guard !openingIsActive || openingInputReady,
+              !isDismissing,
+              zoomedAssetID == nil,
+              viewerDragAxis == .vertical
+        else { return }
+        if isMemoryViewer {
+            pauseMemoryAutoRotation()
+        }
+        let dragRoute = AssetViewerVerticalDragRouting.resolve(
+            lockedRoute: verticalDragRoute,
+            translationHeight: translation.height,
+            startLocation: startLocation,
+            mediaRect: mediaRect,
+            showsInfo: showsInfo,
+            infoScrollDismissalBlocked: infoScrollDismissalBlocked,
+            allowsUpwardDismissal: isMemoryViewer
+        )
+        if verticalDragRoute == nil {
+            verticalDragRoute = dragRoute
+        }
+        guard dragRoute != .infoScroll else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        let drivesDismissal = dragRoute == .viewerDismissal
+            && (translation.height > 0
+                || (isMemoryViewer && translation.height < 0))
+        if drivesDismissal {
+            updateViewerDismissalDrag(translation: translation, startLocation: startLocation,
+                                      viewportSize: viewportSize, viewerRect: viewerRect, mediaRect: mediaRect)
+            return
+        }
+        if isMemoryViewer {
+            let wasDismissing = isDismissalInteractionActive
+            withTransaction(transaction) {
+                dismissalDragTranslation = .zero
+                dismissalViewerRect = nil
+                dismissalBackdropOpacity = 1
+                infoDragTranslation = 0
+            }
+            if wasDismissing {
+                returningTimelineThumbnailChanged(nil)
+            }
+            return
+        }
+        let wasDismissing = isDismissalInteractionActive
+        withTransaction(transaction) {
+            dismissalDragTranslation = .zero
+            dismissalViewerRect = nil
+            dismissalBackdropOpacity = 1
+            infoDragTranslation = dragRoute == .infoPanel
+                ? (showsInfo
+                    ? max(0, translation.height)
+                    : min(0, translation.height))
+                : 0
+        }
+        if wasDismissing {
+            returningLivePhotoBadgeChanged(nil)
+            returningTimelineThumbnailChanged(nil)
+        }
+    }
+
+    private func verticalDragEnded(translation: CGSize, predictedEndTranslation: CGSize, startLocation: CGPoint,
+                                   viewportSize: CGSize, viewportOrigin: CGPoint, viewerRect _: CGRect, mediaRect: CGRect)
+    {
+        let axis = viewerDragAxis ?? AssetViewerDragAxis.resolve(translation)
+        defer { viewerDragAxis = nil; verticalDragRoute = nil }
+        guard !isDismissing else { return }
+        guard interactiveMapFrame?.offsetBy(dx: -viewportOrigin.x, dy: -viewportOrigin.y).contains(startLocation) != true else {
+            verticalDragRoute = nil
+            return
+        }
+        if openingDrag.isActive {
+            if axis == .vertical, translation.height > 0,
+               AssetViewerDismissalGeometry.shouldComplete(translationHeight: translation.height,
+                                                           predictedEndTranslationHeight: predictedEndTranslation.height)
+            {
+                completeOpeningDragDismissal()
+            } else {
+                cancelOpeningDrag()
+            }
+            return
+        }
+        guard !openingIsActive || openingInputReady, !isDismissing, axis == .vertical else {
+            verticalDragRoute = nil
+            return
+        }
+        let dragRoute = AssetViewerVerticalDragRouting.resolve(
+            lockedRoute: verticalDragRoute,
+            translationHeight: translation.height,
+            startLocation: startLocation,
+            mediaRect: mediaRect,
+            showsInfo: showsInfo,
+            infoScrollDismissalBlocked: infoScrollDismissalBlocked,
+            allowsUpwardDismissal: isMemoryViewer
+        )
+        verticalDragRoute = nil
+        guard dragRoute != .infoScroll else { return }
+        guard zoomedAssetID == nil else {
+            cancelDismissalInteraction()
+            settleInfoGesture(visible: showsInfo)
+            return
+        }
+        let isVertical = axis == .vertical
+        let drivesDismissal = isVertical
+            && dragRoute == .viewerDismissal
+            && (translation.height > 0
+                || (isMemoryViewer && translation.height < 0))
+        if drivesDismissal {
+            infoDragTranslation = 0
+            if AssetViewerDismissalGeometry.shouldComplete(
+                translationHeight: AssetViewerDismissalGeometry.dismissalDistance(
+                    translationHeight: translation.height,
+                    allowsUpward: isMemoryViewer
+                ),
+                predictedEndTranslationHeight: AssetViewerDismissalGeometry.dismissalDistance(
+                    translationHeight: predictedEndTranslation.height,
+                    allowsUpward: isMemoryViewer
+                )
+            ) {
+                completeDragDismissal(
+                    viewportSize: viewportSize,
+                    viewportOrigin: viewportOrigin,
+                    mediaRect: mediaRect
+                )
+            } else {
+                cancelDismissalInteraction()
+            }
+            return
+        }
+
+        cancelDismissalInteraction()
+        if isMemoryViewer {
+            resumeMemoryAutoRotation()
+            return
+        }
+        guard isVertical else {
+            settleInfoGesture(visible: showsInfo)
+            return
+        }
+
+        applyInfoSwipe(translation: translation.height, predicted: predictedEndTranslation.height)
+    }
+
+    /// 手势被系统/其它识别器中断时不保证收到onEnded。正常结束先释放route，避免重复取消回弹或返回动画。
+    private func cancelInterruptedVerticalGesture() {
+        viewerDragAxis = nil
+        let interruptedRoute = verticalDragRoute
+        verticalDragRoute = nil
+        guard !isDismissing else { return }
+        cancelOpeningDrag()
+        guard interruptedRoute != nil else { return }
+        cancelDismissalInteraction()
+        settleInfoGesture(visible: showsInfo)
     }
 
     private func memoryOutsideDismissalLayer(
