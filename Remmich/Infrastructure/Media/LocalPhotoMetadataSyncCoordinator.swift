@@ -2,6 +2,7 @@ import Foundation
 
 /// 已接受字典的会话绑定检查点；不保存凭据，不参与备份完成判定。
 nonisolated struct LocalPhotoMetadataSyncCursor: Codable, Equatable, Sendable {
+    var dictionaryVersion = 1
     let snapshotID: UUID
     let sessionProof: String
     let previousAcks: [String]
@@ -68,7 +69,7 @@ actor LocalPhotoMetadataSyncCoordinator {
         let cursor = try await store.metadataSyncCursor(scope: scope)
         var remote = try await client.metadataAcknowledgements()
         let delta: Bool
-        if let cursor, cursor.sessionProof == client.metadataSessionProof,
+        if let cursor, cursor.dictionaryVersion == 1, cursor.sessionProof == client.metadataSessionProof,
            cursor.snapshotID == before?.id
         {
             guard remote == cursor.appliedAcks || remote == cursor.previousAcks else { throw LocalPhotoDisplayIdentityStreamError.metadataCheckpointExists }

@@ -219,7 +219,7 @@ final nonisolated class LibraryMutationClient: Sendable {
         self.token = token
         self.userID = userID
         self.identitySyncScope = (metadataIncrementalEnabled ?? Self.incrementalMetadataEnabled) ? identitySyncScope : nil
-        identitySyncDirectory = identitySyncDirectory
+        self.identitySyncDirectory = identitySyncDirectory
         configuration.httpShouldSetCookies = false
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
