@@ -11,6 +11,7 @@ final class TimelineSemanticRuntime {
     weak var controller: TimelineSemanticCollectionController?
     var preparedOpeningCatalog: TimelineSemanticCatalog?
     var lastVisitedAssetID: String?
+    var thumbnailPreheatPlan: TimelineResidencyPlan?
     fileprivate var browsingAnchor: TimelineRootReturnAnchor?
 
     func dismissalTarget(assetID: String, aspectRatio: Double) -> AssetViewerDismissalTarget? {
@@ -2594,6 +2595,26 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         lastVisibleIDs = ids
         lastPublishedTarget = target
         lastPublishedScale = scale
+        if scale.isAssets {
+            let bounds = collection.bounds
+            let direction: CGFloat = scrollVelocity < 0 ? -1 : 1
+            let ahead = bounds.offsetBy(dx: 0, dy: direction * bounds.height)
+                .union(bounds.offsetBy(dx: 0, dy: direction * bounds.height * 2))
+            let behind = bounds.offsetBy(dx: 0, dy: -direction * bounds.height)
+            let nearby = projection.items.filter {
+                !$0.isHeader && !ids.contains($0.id) && ($0.frame.intersects(ahead) || $0.frame.intersects(behind))
+            }.sorted {
+                func distance(_ item: TimelineSemanticProjection.Item) -> CGFloat {
+                    let delta = item.frame.midY - bounds.midY
+                    return abs(delta) + (delta * direction < 0 ? bounds.height * 2 : 0)
+                }
+                return distance($0) < distance($1)
+            }.prefix(144)
+            input.runtime.thumbnailPreheatPlan = .init(newestAssets: [], viewportAssets: assets,
+                                                       prefetchAssets: nearby.map { catalog.assets[representativeIndex($0)] })
+        } else {
+            input.runtime.thumbnailPreheatPlan = nil
+        }
         input.visibleAssetsChanged(assets, target, scale)
     }
 

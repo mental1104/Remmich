@@ -256,10 +256,36 @@ private struct NativeGridThumbnail: UIViewRepresentable {
         task?.cancel(); task = nil
     }
 
+    private var isScrolling: Bool {
+        var parent = superview
+        while let current = parent {
+            if let scroll = current as? UIScrollView {
+                return scroll.isTracking || scroll.isDragging || scroll.isDecelerating
+            }
+            parent = current.superview
+        }
+        return false
+    }
+
     private func start() {
         guard window != nil, task == nil, !finished, let value = configuration, let request = value.request else { return }
         let owner = UUID(); generation = owner
         retryButton.isHidden = true
+        // A prepared memory hit needs no asynchronous image task or placeholder frame.
+        // Defer only the bookkeeping callback to avoid publishing during SwiftUI updates.
+        if !request.options.contains(.disableMemoryCacheReads),
+           let image = value.pipeline.cache.cachedImage(for: request, caches: [.memory]), !image.isPreview
+        {
+            finished = true
+            imageView.image = image.image
+            let response = ImageResponse(container: image, request: request, cacheType: .memory)
+            task = Task { [weak self] in
+                guard !Task.isCancelled, let self, generation == owner else { return }
+                task = nil
+                value.didLoad(response, isScrolling)
+            }
+            return
+        }
         task = Task { [weak self] in
             do {
                 let response = try await value.pipeline.imageTask(with: request).response
@@ -267,16 +293,7 @@ private struct NativeGridThumbnail: UIViewRepresentable {
                 guard let self, generation == owner else { return }
                 task = nil; finished = true
                 imageView.image = response.image
-                var parent = superview
-                var scrolling = false
-                while let current = parent {
-                    if let scroll = current as? UIScrollView {
-                        scrolling = scroll.isTracking || scroll.isDragging || scroll.isDecelerating
-                        break
-                    }
-                    parent = current.superview
-                }
-                value.didLoad(response, scrolling)
+                value.didLoad(response, isScrolling)
             } catch {
                 guard !Task.isCancelled, let self, generation == owner else { return }
                 task = nil

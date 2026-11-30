@@ -1161,7 +1161,7 @@ struct PhotosView: View {
                                 scheduleScenes()
                             }
                             let plan = renderedScale.isAssets
-                                ? store.residencyPlan(visibleAssetIDs: Set(assets.map(\.id)))
+                                ? (semanticRuntime.thumbnailPreheatPlan ?? store.residencyPlan(visibleAssetIDs: Set(assets.map(\.id))))
                                 : TimelineSemanticResidencyPolicy.groupedPlan(visibleAssets: assets)
                             guard plan != viewportRuntime.lastResidencyPlan || target != viewportRuntime.lastResidencyTarget else { return }
                             viewportRuntime.lastResidencyPlan = plan

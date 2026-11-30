@@ -33,9 +33,9 @@ actor TimelineThumbnailResidency {
         }
         let previousCount = await workingSet.count
         newestAssetIDs = Set(plan.newestAssets.map(\.id))
-        viewportAssetIDs = Set(plan.viewportAssets.map(\.id))
+        viewportAssetIDs = Set((plan.viewportAssets + Array(plan.prefetchAssets.prefix(144))).map(\.id))
         desiredRevisionByAssetID = Dictionary(
-            (plan.newestAssets + plan.viewportAssets).map { ($0.id, $0.thumbnailRevision) },
+            (plan.newestAssets + plan.viewportAssets + Array(plan.prefetchAssets.prefix(144))).map { ($0.id, $0.thumbnailRevision) },
             uniquingKeysWith: { _, current in current }
         )
         viewportGeneration = await workingSet.beginViewportGeneration()

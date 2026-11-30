@@ -217,6 +217,8 @@ final class MediaLibraryController {
     @ObservationIgnored private var pendingViewerOriginals: [String: TimelineAssetSummary] = [:]
     @ObservationIgnored private var viewerMotionCleanup: Task<Void, Never>?
     private var residencyLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var timelinePreloadPipeline: ImagePipeline?
+    @ObservationIgnored private weak var timelinePreloadOwner: ImagePipeline?
     private var lastTimelinePlan = TimelineResidencyPlan.empty
     private var lastTimelineTargetPixels: MediaPixelSize?
     private var residencyScopeGeneration = 0
@@ -654,6 +656,7 @@ final class MediaLibraryController {
     private func localPhotoImageRequest(for descriptor: MediaRequestDescriptor, priority: ImageRequest.Priority,
                                         useSavedPhotos: Bool, viewerOriginal: Bool = false, isSpeculative: Bool = false) -> ImageRequest?
     {
+        let descriptor = descriptor.bucketedThumbnail
         guard [.thumbnail, .preview, .fullSize].contains(descriptor.derivative) || (viewerOriginal && descriptor.derivative == .original), let scope, let pipeline,
               localMediaMatches.enabled || localMediaMatches.requiresConfirmedPhotoSource else { return nil }
         let association = localMediaMatches.association(assetID: descriptor.assetID, revision: descriptor.updatedAt)
@@ -683,10 +686,9 @@ final class MediaLibraryController {
         if descriptor.derivative == .thumbnail, isSpeculative,
            knownPhotosIdentity
         {
-            // Nuke's async-image producer holds a loading slot until PhotoKit finishes. Speculative
-            // warming may reuse memory, but must not put long iCloud waits ahead of visible cells.
-            options.insert(.returnCacheDataDontLoad)
-            recordThumbnailRoute("prefetch.photosMemoryOnly", descriptor: descriptor)
+            // Executed only on the independent, bounded preload pipeline. It shares
+            // decoded/disk caches with visible loads without occupying their loading slots.
+            recordThumbnailRoute("prefetch.photosEnabled", descriptor: descriptor)
         }
         return ImageRequest(id: id, image: { [weak self] in
             guard let self else { throw CancellationError() }
@@ -722,8 +724,19 @@ final class MediaLibraryController {
         }
         try validateLocalMediaContext(scope: scope, accountGeneration: accountGeneration)
         if let association {
-            return try await readLocalPhotoImage(association, descriptor: descriptor, scope: scope,
-                                                 accountGeneration: accountGeneration, fallback: fallback, pipeline: pipeline)
+            let image = try await readLocalPhotoImage(association, descriptor: descriptor, scope: scope,
+                                                      accountGeneration: accountGeneration, fallback: fallback, pipeline: pipeline)
+            try validateLocalMediaContext(scope: scope, accountGeneration: accountGeneration)
+            // A cold request began before its Photos source observation existed. Publish
+            // the verified pixels under the now-prepared key too, so the next cell can
+            // synchronously reuse the shared memory cache instead of decoding disk again.
+            if descriptor.derivative == .thumbnail,
+               let current = localPhotoImageRequest(for: descriptor, priority: .low, useSavedPhotos: false),
+               !current.options.contains(.disableMemoryCacheReads)
+            {
+                self.pipeline?.cache.storeCachedImage(image, for: current, caches: [.memory])
+            }
+            return image
         }
         if localMediaMatches.requiresConfirmedPhotoSource,
            !localMediaMatches.permitsImmichFallback(assetID: descriptor.assetID, revision: descriptor.updatedAt)
@@ -820,7 +833,7 @@ final class MediaLibraryController {
             #endif
             if let image, localMediaMatches.isDisplayReadCurrent(lease) {
                 try validate()
-                let container = ImageContainer(image: image)
+                let container = await Self.preparedDisplayContainer(ImageContainer(image: image))
                 if let cacheRequest,
                    try await localPhotoReader.prepareThumbnailSourceVersion(for: association.localIdentity, validateContext: validate) == sourceVersion
                 {
@@ -868,8 +881,14 @@ final class MediaLibraryController {
 
     /// 仅缓存展示缩略图；解码/编码和磁盘读取离开主线程，不进入导出manifest或备份完成记录。
     @concurrent private static func readDisplayThumbnail(_ request: ImageRequest, pipeline: ImagePipeline) async -> ImageContainer? {
-        guard !Task.isCancelled else { return nil }
-        return pipeline.cache.cachedImage(for: request)
+        guard !Task.isCancelled, let container = pipeline.cache.cachedImage(for: request) else { return nil }
+        return await preparedDisplayContainer(container)
+    }
+
+    @concurrent private static func preparedDisplayContainer(_ container: ImageContainer) async -> ImageContainer {
+        var prepared = container
+        prepared.image = container.image.preparingForDisplay() ?? container.image
+        return prepared
     }
 
     @concurrent private static func storeDisplayThumbnail(_ image: ImageContainer, request: ImageRequest, pipeline: ImagePipeline) async {
@@ -1521,6 +1540,20 @@ final class MediaLibraryController {
         thumbnailInventoryRevision &+= 1
     }
 
+    private func thumbnailPreloadPipeline(for owner: ImagePipeline) -> ImagePipeline {
+        if timelinePreloadOwner === owner, let timelinePreloadPipeline {
+            return timelinePreloadPipeline
+        }
+        timelinePreloadPipeline?.invalidate()
+        var configuration = owner.configuration
+        configuration.dataLoadingQueue = .init(maxConcurrentOperationCount: 2)
+        configuration.imageDecodingQueue = .init(maxConcurrentOperationCount: 1)
+        let pipeline = ImagePipeline(configuration: configuration)
+        timelinePreloadOwner = owner
+        timelinePreloadPipeline = pipeline
+        return pipeline
+    }
+
     func updateTimelineResidency(
         _ plan: TimelineResidencyPlan,
         targetPixels: MediaPixelSize
@@ -1542,7 +1575,7 @@ final class MediaLibraryController {
         let assets = Self.preloadAssets(in: plan)
         let warmDescriptors = Self.sourceWarmupAssets(in: plan)
             .map { Self.thumbnailDescriptor(for: $0, targetPixels: targetPixels) }
-        let pipeline = pipeline
+        let pipeline = pipeline.map { thumbnailPreloadPipeline(for: $0) }
         let residency = timelineResidency
         let scopeGeneration = residencyScopeGeneration
         let expectedScope = scope
@@ -1780,6 +1813,8 @@ final class MediaLibraryController {
     }
 
     func clearAll() {
+        timelinePreloadPipeline?.invalidate()
+        timelinePreloadPipeline = nil; timelinePreloadOwner = nil
         localPhotoFallbackPipeline?.invalidate()
         localPhotoFallbackPipeline = nil; localPhotoFallbackOwner = nil
         management.configure(session: nil, endpoint: nil)
@@ -1997,9 +2032,9 @@ final class MediaLibraryController {
         in plan: TimelineResidencyPlan
     ) -> [TimelineAssetSummary] {
         var seen = Set<String>()
-        return (plan.viewportAssets + plan.prefetchAssets + plan.newestAssets)
+        return (plan.prefetchAssets + plan.viewportAssets + plan.newestAssets)
             .filter { seen.insert($0.id).inserted }
-            .prefix(24)
+            .prefix(144)
             .map(\.self)
     }
 
@@ -2012,7 +2047,7 @@ final class MediaLibraryController {
         await withTaskGroup(of: PreloadOutcome.self, returning: PreloadSummary.self) { group in
             var iterator = work.makeIterator()
             var summary = PreloadSummary(requested: work.count)
-            for _ in 0 ..< 3 {
+            for _ in 0 ..< 2 {
                 guard let item = iterator.next() else { break }
                 group.addTask {
                     await load(
