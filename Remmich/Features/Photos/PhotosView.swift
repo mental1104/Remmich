@@ -779,7 +779,14 @@ struct PhotosView: View {
                 #if DEBUG
                     guard isTabContentActivated, let probe = LiveDeviceAcceptanceProbe.current,
                           let assets = semanticCatalog?.assets, !assets.isEmpty else { return }
-                    if probe.scenario == .details, tabDestination == .photos {
+                    if probe.scenario == .cohort, tabDestination == .photos {
+                        probe.startCohort(media: media)
+                    } else if probe.scenario == .video, probe.wantsServerOnlyVideo, tabDestination == .videos {
+                        if let asset = await probe.serverOnlyVideoCandidate(media: media), probe.claimNavigation(.video) {
+                            presentViewer(AssetViewerRoute(selectedAsset: asset, initialAssets: [asset],
+                                                           origin: .timeline(bucketID: semanticBucketID(for: asset), contentName: contentName)))
+                        }
+                    } else if probe.scenario == .details, tabDestination == .photos {
                         probe.startDetails(open: { semanticRuntime.controller?.liveDetailSelection(preview: false) == true },
                                            preview: { semanticRuntime.controller?.liveDetailSelection(preview: true) == true },
                                            closePreview: { dismissPreview() })

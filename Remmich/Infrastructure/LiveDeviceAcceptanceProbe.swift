@@ -1,11 +1,12 @@
 #if DEBUG
     import Foundation
+    import Nuke
     import UIKit
 
     /// Opt-in self-inspection of this App's own normal views and media session only.
     /// No UI-event injection, system automation, fixture account or HTTP control endpoint.
     @MainActor final class LiveDeviceAcceptanceProbe {
-        enum Scenario: String { case cache, home, day, video, details }
+        enum Scenario: String { case cache, home, day, video, details, cohort }
         static let current: LiveDeviceAcceptanceProbe? = {
             let args = ProcessInfo.processInfo.arguments
             guard let flag = args.firstIndex(of: "-remmich-live-acceptance"), args.indices.contains(flag + 1),
@@ -249,6 +250,99 @@
             completeAfterLayout(passed: count > 0 && cacheRestores[namespace].map { $0 > 0 } == true)
         }
 
+        /// 只有显式UUID运行和同名Documents输入才可触发；输入仅包含最多64个媒体ID，不含地址/凭据。
+        private struct CohortInput: Decodable { let run: UUID; let assetIDs: [UUID] }
+
+        /// 用真实首选来源预热后独立读盘；cache-only模式不请求任何图像，只复核身份并解码已有磁盘内容。
+        func startCohort(media: MediaLibraryController) {
+            guard scenario == .cohort, claimNavigation(.cohort), let scope = media.scope else { return }
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    let url = URL.documentsDirectory.appendingPathComponent("remmich-cohort-" + run.uuidString + ".json")
+                    let bytes = try Data(contentsOf: url)
+                    guard bytes.count <= 8192 else { throw CancellationError() }
+                    let input = try JSONDecoder().decode(CohortInput.self, from: bytes)
+                    guard input.run == run, !input.assetIDs.isEmpty, input.assetIDs.count <= 64,
+                          Set(input.assetIDs).count == input.assetIDs.count else { throw CancellationError() }
+                    let wanted = Set(input.assetIDs.map { $0.uuidString.lowercased() })
+                    let snapshot = try await SQLiteLibraryIndexStore().snapshot(scope: scope)
+                    let records = snapshot?.assets.filter { wanted.contains($0.id.lowercased()) } ?? []
+                    guard records.count == wanted.count else { throw CancellationError() }
+                    observations["expected"] = wanted.count
+                    observations["photos"] = records.count { $0.kind == .image }
+                    observations["videos"] = records.count { $0.kind == .video }
+                    let cacheOnly = ProcessInfo.processInfo.arguments.contains("-remmich-cohort-cache-only")
+                    observations["imageNetworkAllowed"] = !cacheOnly
+                    let originalBefore = media.probeGridOriginalReadCount
+                    for _ in 0 ..< 50 where !media.localMediaMatches.sourcePolicyReady {
+                        try await Task.sleep(for: .milliseconds(200))
+                    }
+                    var warm = 0, cold = 0, photos = 0, server = 0
+                    for (index, record) in records.enumerated() {
+                        try Task.checkCancellation()
+                        guard !finished, media.scope == scope, let pipeline = media.pipeline else { throw CancellationError() }
+                        let descriptor = MediaRequestDescriptor(assetID: record.id, updatedAt: record.updatedAt,
+                                                                derivative: .thumbnail, targetPixels: .init(width: 256, height: 256))
+                        if !cacheOnly, let request = media.imageRequest(for: descriptor) {
+                            if let response = try? await pipeline.imageTask(with: request).response, response.image.size.width > 0 {
+                                warm += 1
+                            }
+                        }
+                        if let route = await media.probeCohortThumbnailDisk(descriptor) {
+                            cold += 1
+                            if route == "PhotoKitDisk" {
+                                photos += 1
+                            } else {
+                                server += 1
+                            }
+                        }
+                        observations["processed"] = index + 1
+                        observations["warmSuccess"] = warm
+                        observations["coldDiskDecoded"] = cold
+                        observations["photoKitDisk"] = photos
+                        observations["immichDisk"] = server
+                        if index % 4 == 0 {
+                            write(state: "checkingCohortThumbnails")
+                        }
+                    }
+                    observations["gridOriginalReaderCalls"] = media.probeGridOriginalReadCount - originalBefore
+                    observations["coldReadUsesIndependentCache"] = true
+                    observations["coldReadCanLoadMissingImages"] = false
+                    completeAfterLayout(passed: cold == records.count && media.probeGridOriginalReadCount == originalBefore)
+                } catch {
+                    observations["failure"] = "cohortIdentityOrCacheCheckFailed"
+                    finish(passed: false)
+                }
+            }
+        }
+
+        var wantsServerOnlyVideo: Bool {
+            ProcessInfo.processInfo.arguments.contains("-remmich-server-only-video")
+        }
+
+        /// 只从本账户已接受的短视频中选择已证实无Photos身份的项目；不覆盖已有PhotoKit关联。
+        func serverOnlyVideoCandidate(media: MediaLibraryController) async -> TimelineAssetSummary? {
+            guard scenario == .video, wantsServerOnlyVideo, let scope = media.scope else { return nil }
+            for _ in 0 ..< 50 where !media.localMediaMatches.sourcePolicyReady {
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            guard let snapshot = try? await SQLiteLibraryIndexStore().snapshot(scope: scope) else { return nil }
+            let candidates = snapshot.assets.filter { $0.kind == .video && (1000 ... 20000).contains($0.durationMilliseconds ?? 0)
+                && !media.localMediaMatches.hasLocalPhotoIdentity(assetID: $0.id, revision: $0.updatedAt)
+            }
+            .sorted { ($0.durationMilliseconds ?? 0) < ($1.durationMilliseconds ?? 0) }
+            for asset in candidates.prefix(64) {
+                guard !finished, media.scope == scope, !Task.isCancelled else { return nil }
+                _ = try? await media.localMediaMatches.resolveDisplayAssociation(assetID: asset.id, revision: asset.updatedAt, using: media.management)
+                if media.localMediaMatches.permitsImmichFallback(assetID: asset.id, revision: asset.updatedAt) {
+                    observations["serverOnlyVideoRequested"] = true
+                    return asset.timelineAssetSummary
+                }
+            }
+            return nil
+        }
+
         private var checkingServerCache = false
         func serverThumbnailDelivered(_ descriptor: MediaRequestDescriptor, media: MediaLibraryController) {
             guard scenario == .home, !finished, !checkingServerCache,
@@ -357,7 +451,11 @@
             observations["firstFrameReadyForDisplay"] = readyForVideoDisplay
             observations["maximumPlaybackPositionSeconds"] = maximumVideoPosition
             observations["manualOriginalAction"] = false
-            if readyForVideoDisplay, maximumVideoPosition >= 1 {
+            let fullPlayback = ProcessInfo.processInfo.arguments.contains("-remmich-video-complete")
+            let duration = observations["videoDurationSeconds"] as? Double ?? 0
+            let required = fullPlayback ? max(1, duration - 0.25) : 1
+            observations["fullPlaybackRequested"] = fullPlayback
+            if readyForVideoDisplay, duration > 0, maximumVideoPosition >= required {
                 completeAfterLayout(passed: true)
             } else {
                 write(state: "waitingForVideoFrameAndProgress")

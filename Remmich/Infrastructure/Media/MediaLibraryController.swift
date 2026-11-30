@@ -598,6 +598,47 @@ final class MediaLibraryController {
             } catch { return false }
         }
 
+        /// 只核验同账户已接受缩略图的独立磁盘副本；Photos仅做身份/版本元数据检查，绝不读原片或联网补图。
+        /// descriptor必须为归一尺寸缩略图；返回实际命中的来源，nil表示未证明可离线读取。
+        func probeCohortThumbnailDisk(_ descriptor: MediaRequestDescriptor) async -> String? {
+            guard descriptor.derivative == .thumbnail, let scope, let owner = pipeline,
+                  let disk = owner.configuration.dataCache as? DataCache else { return nil }
+            let accountGeneration = management.generation
+            do {
+                let association = try await localMediaMatches.resolveDisplayAssociation(assetID: descriptor.assetID,
+                                                                                        revision: descriptor.updatedAt, using: management)
+                try validateLocalMediaContext(scope: scope, accountGeneration: accountGeneration)
+                guard let association else {
+                    return await probeServerOnlyThumbnailCache(descriptor) ? "ImmichDisk" : nil
+                }
+                let lease = try localMediaMatches.beginDisplayRead(association: association, using: management)
+                let validate: @MainActor () throws -> Void = {
+                    try self.validateLocalMediaContext(scope: scope, accountGeneration: accountGeneration)
+                    guard self.localMediaMatches.isDisplayReadCurrent(lease) else { throw CancellationError() }
+                }
+                guard let version = try await localPhotoReader.prepareThumbnailSourceVersion(for: association.localIdentity,
+                                                                                             validateContext: validate) else { return nil }
+                let request = ImageRequest(id: "device-thumbnail-v1|" + Self.displayCacheKey(for: descriptor, scope: scope) + "|" + version,
+                                           data: { throw URLError(.resourceUnavailable) })
+                let coldDisk = try await Self.flushedIndependentThumbnailCache(disk)
+                var configuration = owner.configuration
+                configuration.imageCache = nil
+                configuration.dataCache = coldDisk
+                let cold = ImagePipeline(configuration: configuration)
+                defer { cold.invalidate() }
+                guard let image = await Self.readDisplayThumbnail(request, pipeline: cold), image.image.size.width > 0 else { return nil }
+                try validate()
+                try await localMediaMatches.verifyDisplayRead(lease)
+                guard try await localPhotoReader.prepareThumbnailSourceVersion(for: association.localIdentity, validateContext: validate) == version else { return nil }
+                try validate()
+                return "PhotoKitDisk"
+            } catch { return nil }
+        }
+
+        var probeGridOriginalReadCount: Int {
+            actualPhotosReaderCalls["original", default: 0]
+        }
+
         @concurrent private static func flushedIndependentThumbnailCache(_ disk: DataCache) async throws -> DataCache {
             try Task.checkCancellation()
             disk.flush()
