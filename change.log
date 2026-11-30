@@ -1,3 +1,10 @@
+## 2026-11-30: Verify the reported November 29 evening cohort by exact asset membership
+
+- Used the clarified capture window 2026-11-29 18:00–24:00 Asia/Shanghai, with current backup-owner and enabled-partner timeline scope. A read-only server query selected 61 assets: 20 images and 41 videos; all have EXIF rows and thumbhash metadata. The previously diagnosed 14 missing-EXIF rows do not explain this cohort.
+- A new stopped-process, stable-file-list snapshot passed copy-length checks, unchanged source metadata/process rechecks and SQLite quick_check. All 61 exact IDs are present both in the iPad's accepted timeline generation and persistent browse metadata; all also retain thumbnail placeholder metadata. IDs, names, account identities, paths and private payloads remain outside Git. Evidence is outputs/nov29-evening-client-audit-CC2AE682-9CD1-4EF5-A8CF-195F7BA4F990/cohort-client-comparison.json.
+- This proves the cohort's metadata membership, not that every full thumbnail bitmap is downloaded or decodes offline, and not that all 41 videos play. The existing disk-only cache probe covers one real server-only thumbnail; iPad PhotoKit short-playback evidence remains separate from Immich-only/HLS and iPhone acceptance. A persisted sync cursor/ACK was not implemented by this read-only check.
+- Normal launch was restored after the snapshot, then background retirement confirmed running=false. Saved queue totals remain 2,928 / 2,877 completed-existing, with no reset, uninstall or consent change. No product code/build/server deployment changed in this check.
+
 ## 2026-11-30: Recheck short replayed timeline months and resume reminder acceptance
 
 - Fresh iCloud parent expansion found eight Remmich children: five uncompleted/flagged and three already completed. Continued the existing five ACKs without reflagging, reopening completed items, changing notes or marking any task complete.
