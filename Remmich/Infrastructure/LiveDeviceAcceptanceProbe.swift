@@ -413,7 +413,7 @@
                             if decodedIDs == cohort {
                                 observations["acceptedGenerationOnly"] = false
                                 observations["wholeLibraryArrivalTested"] = false
-                                completeAfterLayout(passed: true); return
+                                completeAfterLayout(passed: session.media.probeGridOriginalReadCount == originalBefore); return
                             }
                         }
                         write(state: "waitingForCurrentPagePublication")

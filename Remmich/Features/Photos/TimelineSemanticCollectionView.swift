@@ -1362,7 +1362,9 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         func liveArrivalImages(expectedIDs: Set<String>) -> Set<String> {
             Set(collection.visibleCells.compactMap { cell -> String? in
                 guard let cell = cell as? TimelineSemanticCollectionCell, let id = cell.coverAssetID,
-                      expectedIDs.contains(id.lowercased()), cell.coverImage != nil, cell.coverImageAssetID == id else { return nil }
+                      cell.window != nil, !cell.isHidden, cell.hasContent, cell.contentView.alpha > 0.01,
+                      cell.frame.intersects(collection.bounds), expectedIDs.contains(id.lowercased()),
+                      cell.coverImage != nil, cell.coverImageAssetID == id else { return nil }
                 return id.lowercased()
             })
         }
