@@ -583,11 +583,27 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     private var projection: TimelineSemanticProjection?
     private var materializedAssetBounds: (minY: CGFloat, maxY: CGFloat)?
     private var completeProjections: [TimelineSemanticScale: CompleteProjection] = [:]
+    private nonisolated struct SceneGeometryKey: Equatable, Sendable {
+        let revision: UInt64
+        let scene: UInt64?
+        let scale: TimelineSemanticScale
+        let size: CGSize
+        let minimumHeight: CGFloat
+        let isPhone: Bool
+        let dark: Bool
+        let owner: UUID
+    }
+
+    private var sceneGeometryTask: Task<Void, Never>?
+    private var sceneGeometryKey: SceneGeometryKey?
+    private var preparedSceneGeometry: (key: SceneGeometryKey, scenes: ResolvedTimelineScenes?, projection: CompleteProjection)?
+    private var pendingSceneInput: TimelineSemanticCollectionView?
+
     private var resolvedScenes: ResolvedTimelineScenes?
     private var pendingSceneAnchor: (assetID: String, viewportY: CGFloat)?
     private var deferredAppearanceRebuild = false
 
-    private struct CompleteProjection {
+    private nonisolated struct CompleteProjection: Sendable {
         let projection: TimelineSemanticProjection
         let verticalItems: [Int]
         let nodeItems: [Int]
@@ -919,6 +935,41 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         let resumingProjection = suspendedProjectionInput != nil
         let previous = suspendedProjectionInput ?? input
         suspendedProjectionInput = nil
+        let sceneChanged = previous?.effectiveScenePlan?.revision != value.effectiveScenePlan?.revision
+            || previous?.assetSelectionActive != value.assetSelectionActive
+        if sceneChanged, value.isActive, projection != nil, revision == value.revision,
+           scale == value.scale, lastSize.width > 0
+        {
+            let key = SceneGeometryKey(revision: value.revision, scene: value.effectiveScenePlan?.revision,
+                                       scale: value.scale, size: lastSize,
+                                       minimumHeight: max(0, collection.bounds.height - value.bottomClearance),
+                                       isPhone: traitCollection.userInterfaceIdiom == .phone,
+                                       dark: traitCollection.userInterfaceStyle == .dark, owner: value.media.management.generation)
+            pendingSceneInput = value
+            if preparedSceneGeometry?.key != key {
+                if sceneGeometryKey != key {
+                    sceneGeometryTask?.cancel()
+                    sceneGeometryKey = key
+                    let catalog = value.catalog, plan = value.effectiveScenePlan
+                    sceneGeometryTask = Task { [weak self] in
+                        guard let result = try? await Self.prepareSceneGeometry(catalog: catalog, plan: plan, key: key),
+                              !Task.isCancelled, let self, sceneGeometryKey == key,
+                              value.media.management.generation == key.owner else { return }
+                        preparedSceneGeometry = (key, result.0, result.1)
+                        sceneGeometryTask = nil
+                        if !collection.isDragging, !collection.isDecelerating, input?.isActive == true,
+                           let pendingSceneInput
+                        {
+                            update(pendingSceneInput)
+                        }
+                    }
+                }
+                return
+            }
+        } else if !sceneChanged || revision != value.revision || scale != value.scale {
+            sceneGeometryTask?.cancel(); sceneGeometryTask = nil
+            sceneGeometryKey = nil; preparedSceneGeometry = nil; pendingSceneInput = nil
+        }
         let completesOpeningWindow = previous?.isOpeningWindow == true && !value.isOpeningWindow
         if completesOpeningWindow, value.isActive, collection.isDragging || collection.isDecelerating {
             deferredInput = value
@@ -963,7 +1014,11 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         catalog = value.catalog
         revision = value.revision
         if needsCatalog || needsScenes {
-            resolvedScenes = value.effectiveScenePlan.map { ResolvedTimelineScenes(plan: $0, catalog: value.catalog) }
+            if let prepared = preparedSceneGeometry {
+                resolvedScenes = prepared.scenes
+            } else {
+                resolvedScenes = value.effectiveScenePlan.map { ResolvedTimelineScenes(plan: $0, catalog: value.catalog) }
+            }
         }
         let needsScale = scale != value.scale
         scale = value.scale
@@ -974,6 +1029,10 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
             // Only a short, bottom-aligned projection depends on this clearance.
             // Full-library geometry must survive compact-tab-bar changes.
             completeProjections = completeProjections.filter { $0.value.projection.height > largestMinimumHeight }
+        }
+        if let prepared = preparedSceneGeometry {
+            completeProjections[value.scale] = prepared.projection
+            preparedSceneGeometry = nil; pendingSceneInput = nil; sceneGeometryKey = nil
         }
         let topInsetChanged = abs(collection.contentInset.top - value.topClearance) > 0.5
         let pinnedInset = value.pinnedHeaderTopClearance ?? value.topClearance
@@ -1072,6 +1131,23 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         if topInsetChanged, !bottomInsetChanged {
             publishViewport()
         }
+    }
+
+    /// Scene responses may arrive during a fling. Compute immutable full-library
+    /// geometry off MainActor; install its bounded window only after scrolling ends.
+    @concurrent private static func prepareSceneGeometry(catalog: TimelineSemanticCatalog, plan: TimelineScenePlan?,
+                                                         key: SceneGeometryKey) async throws -> (ResolvedTimelineScenes?, CompleteProjection)
+    {
+        try Task.checkCancellation()
+        let scenes = plan.map { ResolvedTimelineScenes(plan: $0, catalog: catalog) }
+        let original = TimelineSemanticProjection.complete(catalog: catalog, scale: key.scale, size: key.size,
+                                                           isPhone: key.isPhone, dark: key.dark)
+        try Task.checkCancellation()
+        let geometry = scenes.map { TimelineSceneGeometry.apply(to: original, scenes: $0, size: key.size,
+                                                                isPhone: key.isPhone, dark: key.dark) } ?? original
+        let result = CompleteProjection(geometry.bottomAligned(minimumHeight: key.minimumHeight))
+        try Task.checkCancellation()
+        return (scenes, result)
     }
 
     /// A hero needs only its source/badge roots changed, not a new grid snapshot.
@@ -2361,6 +2437,8 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     func stop() {
+        sceneGeometryTask?.cancel(); sceneGeometryTask = nil
+        preparedSceneGeometry = nil; pendingSceneInput = nil; sceneGeometryKey = nil
         stopStartupPhotoDisplayCheck()
         if let runtime = input?.runtime {
             runtime.browsingAnchor = currentBrowsingAnchor() ?? preGroupingAnchor ?? runtime.browsingAnchor
@@ -2548,6 +2626,9 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     private func applyOpeningHistoryAfterScroll() {
+        if preparedSceneGeometry != nil, let pendingSceneInput, input?.isActive == true {
+            update(pendingSceneInput)
+        }
         guard gesture == nil, animator == nil, input?.isOpeningWindow == true,
               let deferredInput, !deferredInput.isOpeningWindow else { return }
         update(deferredInput)
