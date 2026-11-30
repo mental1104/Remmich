@@ -357,6 +357,14 @@
                     guard let newest = summaries.first else { throw CancellationError() }
                     let remote = try await reader.assets(in: newest.id, query: .init())
                     let expected = Set(remote.sorted { $0.timelineLocalDate > $1.timelineLocalDate }.prefix(32).map(\.id))
+                    let inputURL = URL.documentsDirectory.appendingPathComponent("remmich-cohort-" + run.uuidString + ".json")
+                    let inputBytes = try Data(contentsOf: inputURL)
+                    guard inputBytes.count <= 8192 else { throw CancellationError() }
+                    let input = try JSONDecoder().decode(CohortInput.self, from: inputBytes)
+                    guard input.run == run, !input.assetIDs.isEmpty, input.assetIDs.count <= 64,
+                          Set(input.assetIDs).count == input.assetIDs.count else { throw CancellationError() }
+                    let cohort = Set(input.assetIDs.map { $0.uuidString.lowercased() })
+                    observations["exactCohortExpected"] = cohort.count
                     observations["serverLatestMonthExpected"] = newest.assetCount
                     observations["serverLatestMonthReturned"] = remote.count
                     observations["recentServerSample"] = expected.count
@@ -367,7 +375,8 @@
                         let visible = Set(session.photos.semanticAssetsSnapshot().map(\.id))
                         observations["recentSampleInCurrentPhotosPage"] = expected.intersection(visible).count
                         observations["currentPhotosPageCount"] = visible.count
-                        if !expected.isEmpty, expected.isSubset(of: visible) {
+                        observations["exactCohortInCurrentPhotosPage"] = cohort.intersection(Set(visible.map { $0.lowercased() })).count
+                        if !expected.isEmpty, expected.isSubset(of: visible), cohort.isSubset(of: Set(visible.map { $0.lowercased() })) {
                             observations["acceptedGenerationOnly"] = false
                             observations["wholeLibraryArrivalTested"] = false
                             completeAfterLayout(passed: true); return
