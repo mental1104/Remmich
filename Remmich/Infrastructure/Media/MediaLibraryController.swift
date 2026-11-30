@@ -149,11 +149,17 @@ final class MediaLibraryController {
     #endif
 
     /// UI完成回调覆盖直接缓存/远端请求，避免只记录本机优先通路造成成功偏差。
-    func recordThumbnailUICompletion(_ result: Result<ImageResponse, Error>, descriptor: MediaRequestDescriptor) {
+    func recordThumbnailUICompletion(_ result: Result<ImageResponse, Error>, descriptor: MediaRequestDescriptor, deliveredDuringScroll: Bool = false) {
         guard descriptor.derivative == .thumbnail else { return }
         switch result {
         case let .success(response):
             recordThumbnailRoute(response.cacheType == .memory ? "ui.success.memory" : response.cacheType == .disk ? "ui.success.disk" : "ui.success.loaded", descriptor: descriptor)
+            if deliveredDuringScroll {
+                recordThumbnailRoute("ui.success.duringScroll", descriptor: descriptor)
+            }
+            #if DEBUG
+                LiveDeviceAcceptanceProbe.current?.serverThumbnailDelivered(descriptor, media: self)
+            #endif
         case let .failure(error):
             let category: String = if let failure = error as? ImagePipeline.Error {
                 switch failure {
@@ -563,6 +569,29 @@ final class MediaLibraryController {
         registerExportRequest(request, descriptor: descriptor)
         return request
     }
+
+    #if DEBUG
+        /// Explicit live probe: a cold pipeline with memory reads disabled and networking
+        /// forbidden must still decode the real server-only thumbnail from disk.
+        func probeServerOnlyThumbnailCache(_ descriptor: MediaRequestDescriptor) async -> Bool {
+            guard let scope, let owner = pipeline, let id = UUID(uuidString: descriptor.assetID),
+                  localMediaMatches.permitsImmichFallback(assetID: descriptor.assetID, revision: descriptor.updatedAt),
+                  var request = makeImageRequest(for: descriptor, priority: .normal, useSavedPhotos: false,
+                                                 useLocalPhotos: false, bypassConfirmedPhotoPolicy: true) else { return false }
+            let permission: LocalPhotoLibraryAccess = PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized ? .full : .limited
+            do {
+                let facts = try await LocalPhotoDisplayReconciliationStore().lookupSourceFacts(assetIDs: [id], scope: scope, access: permission)
+                guard facts.contains(where: { $0.displayRevision == descriptor.updatedAt }), self.scope == scope else { return false }
+                request.options.insert([.returnCacheDataDontLoad, .disableMemoryCacheReads])
+                var configuration = owner.configuration
+                configuration.imageCache = nil
+                let cold = ImagePipeline(configuration: configuration)
+                defer { cold.invalidate() }
+                let response = try await cold.imageTask(with: request).response
+                return self.scope == scope && response.cacheType == .disk && response.image.size.width > 0
+            } catch { return false }
+        }
+    #endif
 
     /// descriptor限定展示版本/规格；已确认Photos对象使用唯一展示来源，原图需详情入口显式请求。
     private func localPhotoImageRequest(for descriptor: MediaRequestDescriptor, priority: ImageRequest.Priority,

@@ -249,6 +249,21 @@
             completeAfterLayout(passed: count > 0 && cacheRestores[namespace].map { $0 > 0 } == true)
         }
 
+        private var checkingServerCache = false
+        func serverThumbnailDelivered(_ descriptor: MediaRequestDescriptor, media: MediaLibraryController) {
+            guard scenario == .home, !finished, !checkingServerCache,
+                  ProcessInfo.processInfo.arguments.contains("-remmich-live-offline-thumbnail"),
+                  media.localMediaMatches.permitsImmichFallback(assetID: descriptor.assetID, revision: descriptor.updatedAt) else { return }
+            checkingServerCache = true
+            Task { [weak self] in
+                guard let self else { return }
+                let cached = await media.probeServerOnlyThumbnailCache(descriptor)
+                observations["coldServerThumbnailDiskCache"] = cached
+                observations["serverThumbnailNetworkAllowedDuringProbe"] = false
+                completeAfterLayout(passed: cached)
+            }
+        }
+
         func memoryLaneMounted() {
             guard scenario == .home, !finished else { return }
             memoryMounts += 1
@@ -258,7 +273,7 @@
             guard scenario == .home, !finished else { return }
             delivered.insert(id)
             observations["deliveredHomeImages"] = delivered.count
-            guard delivered.count >= 3 else { return }
+            guard delivered.count >= 3, !ProcessInfo.processInfo.arguments.contains("-remmich-live-offline-thumbnail") else { return }
             completeAfterLayout(passed: true)
         }
 
@@ -299,6 +314,12 @@
         func videoTransportSelected(_ transport: String) {
             guard scenario == .video, !finished else { return }
             observations["videoTransport"] = transport
+        }
+
+        func videoSourceGate(_ values: [String: Bool]) {
+            guard scenario == .video, !finished else { return }
+            observations["sourceGate"] = values
+            write(state: "waitingForVideoSource")
         }
 
         func videoError(_ error: any Error, stage: String) {

@@ -30,8 +30,8 @@ struct ImmichThumbnail: View {
                                 pipeline: media.pipeline ?? .shared, contentMode: contentMode,
                                 cornerRadius: imageCornerRadius, imageScale: imageScale,
                                 placeholder: placeholderImage,
-                                didLoad: { response in
-                                    media.recordThumbnailUICompletion(.success(response), descriptor: descriptor)
+                                didLoad: { response, scrolling in
+                                    media.recordThumbnailUICompletion(.success(response), descriptor: descriptor, deliveredDuringScroll: scrolling)
                                     didLoad(response)
                                 }, didFail: { error in
                                     media.recordThumbnailUICompletion(.failure(error), descriptor: descriptor)
@@ -171,7 +171,7 @@ private struct NativeGridThumbnail: UIViewRepresentable {
     let cornerRadius: CGFloat
     let imageScale: CGFloat
     let placeholder: UIImage?
-    let didLoad: (ImageResponse) -> Void
+    let didLoad: (ImageResponse, Bool) -> Void
     let didFail: (any Error) -> Void
 
     func makeUIView(context _: Context) -> NativeGridThumbnailView {
@@ -267,7 +267,16 @@ private struct NativeGridThumbnail: UIViewRepresentable {
                 guard let self, generation == owner else { return }
                 task = nil; finished = true
                 imageView.image = response.image
-                value.didLoad(response)
+                var parent = superview
+                var scrolling = false
+                while let current = parent {
+                    if let scroll = current as? UIScrollView {
+                        scrolling = scroll.isTracking || scroll.isDragging || scroll.isDecelerating
+                        break
+                    }
+                    parent = current.superview
+                }
+                value.didLoad(response, scrolling)
             } catch {
                 guard !Task.isCancelled, let self, generation == owner else { return }
                 task = nil

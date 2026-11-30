@@ -267,6 +267,21 @@ final class VideoPlaybackSession {
             do {
                 return try await media.localPhotoPlayerItem(assetID: assetID, revision: revision)
             } catch let issue as LocalPhotoDisplayEvidencePending where issue == .photoSourceNotConfirmed {
+                #if DEBUG
+                    if let probe = LiveDeviceAcceptanceProbe.current {
+                        let matching = media.localMediaMatches
+                        let saved = matching.association(assetID: assetID, revision: revision)
+                        probe.videoSourceGate([
+                            "enabled": matching.enabled, "policyReady": matching.sourcePolicyReady,
+                            "knownPhotosIdentity": matching.hasLocalPhotoIdentity(assetID: assetID, revision: revision),
+                            "savedAssociation": saved != nil,
+                            "savedVersionKnown": saved?.localIdentity.modificationDate != nil,
+                            "savedKindIsVideo": saved?.localIdentity.mediaKind == .video,
+                            "online": media.activeAPIURL != nil,
+                            "immichFallbackAllowed": matching.permitsImmichFallback(assetID: assetID, revision: revision),
+                        ])
+                    }
+                #endif
                 // Retry only on a real source-state change, not every polling interval.
                 while media.localMediaMatches.revision == sourceRevision {
                     try Task.checkCancellation()
