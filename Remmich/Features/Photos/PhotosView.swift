@@ -1964,6 +1964,9 @@ struct PhotosView: View {
         #if DEBUG
             ViewerOpeningDiagnostics.begin(neighborhoodCount: route.initialAssets.count)
         #endif
+        if case .timeline = route.origin {
+            semanticRuntime.beginViewerPresentation()
+        }
         retireDismissedPreview()
         switch route.origin {
         case let .scoped(scope, _):

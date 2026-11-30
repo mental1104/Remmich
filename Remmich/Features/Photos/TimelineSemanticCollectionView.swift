@@ -25,6 +25,10 @@ final class TimelineSemanticRuntime {
         controller?.changeScale(coarser: coarser)
     }
 
+    func beginViewerPresentation() {
+        controller?.beginViewerPresentation()
+    }
+
     func beginGrouping() {
         lastVisitedAssetID = nil
         controller?.captureRootReturnOrigin()
@@ -570,6 +574,7 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     private var input: TimelineSemanticCollectionView?
     /// Keep the installed geometry while a viewer/tab covers the grid.
     private var suspendedProjectionInput: TimelineSemanticCollectionView?
+    private var viewerPresentationPending = false
     private var deferredInput: TimelineSemanticCollectionView?
     private var catalog: TimelineSemanticCatalog?
     private var revision: UInt64?
@@ -836,6 +841,13 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         rebuildForAppearance()
     }
 
+    /// State setters during presentation can synchronously re-enter SwiftUI before
+    /// isActive becomes false. Freeze geometry before the first setter, not after.
+    func beginViewerPresentation() {
+        viewerPresentationPending = true
+        collection.isUserInteractionEnabled = false
+    }
+
     func updateFromSwiftUI(_ value: TimelineSemanticCollectionView) {
         #if DEBUG
             let workStartedAt = CACurrentMediaTime()
@@ -861,10 +873,13 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
             return
         }
         let previousVisibility = input
-        if !value.isActive, let installed = suspendedProjectionInput ?? input,
+        if !value.isActive || viewerPresentationPending, let installed = suspendedProjectionInput ?? input,
            projection != nil, installed.scale == value.scale, installed.media === value.media
         {
             suspendedProjectionInput = installed
+            if !value.isActive {
+                viewerPresentationPending = false
+            }
             input = value
             collection.isUserInteractionEnabled = false
             collection.accessibilityElementsHidden = true
