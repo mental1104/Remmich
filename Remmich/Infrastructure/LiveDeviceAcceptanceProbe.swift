@@ -340,7 +340,14 @@
             }
         }
 
-        /// 比较真实最新月成员与当前页面模型；不把磁盘索引存在当作已经交付页面。
+        private var revealArrival: ((String) -> Bool)?
+        private var decodedArrivals: ((Set<String>) -> Int)?
+        func arrivalViewport(reveal: @escaping (String) -> Bool, decoded: @escaping (Set<String>) -> Int) {
+            guard scenario == .arrivals, !finished else { return }
+            revealArrival = reveal; decodedArrivals = decoded
+        }
+
+        /// 比较真实最新月成员、页面模型和真实网格cell图像；不以磁盘索引代替页面验收。
         func startArrivals(session: AppSessionController) {
             guard scenario == .arrivals, claimNavigation(.arrivals) else { return }
             Task { [weak self] in
@@ -368,6 +375,8 @@
                     observations["serverLatestMonthExpected"] = newest.assetCount
                     observations["serverLatestMonthReturned"] = remote.count
                     observations["recentServerSample"] = expected.count
+                    let originalBefore = session.media.probeGridOriginalReadCount
+                    var revealed = false
                     for _ in 0 ..< 75 {
                         try Task.checkCancellation()
                         guard !finished, session.media.scope == scope else { return }
@@ -377,9 +386,18 @@
                         observations["currentPhotosPageCount"] = visible.count
                         observations["exactCohortInCurrentPhotosPage"] = cohort.intersection(Set(visible.map { $0.lowercased() })).count
                         if !expected.isEmpty, expected.isSubset(of: visible), cohort.isSubset(of: Set(visible.map { $0.lowercased() })) {
-                            observations["acceptedGenerationOnly"] = false
-                            observations["wholeLibraryArrivalTested"] = false
-                            completeAfterLayout(passed: true); return
+                            if !revealed, let target = input.assetIDs.first?.uuidString.lowercased() {
+                                revealed = revealArrival?(target) == true
+                            }
+                            let decoded = decodedArrivals?(cohort) ?? 0
+                            observations["reportedCohortGridRevealed"] = revealed
+                            observations["reportedCohortVisibleDecodedCells"] = decoded
+                            observations["gridOriginalReaderCalls"] = session.media.probeGridOriginalReadCount - originalBefore
+                            if revealed, decoded > 0 {
+                                observations["acceptedGenerationOnly"] = false
+                                observations["wholeLibraryArrivalTested"] = false
+                                completeAfterLayout(passed: true); return
+                            }
                         }
                         write(state: "waitingForCurrentPagePublication")
                         try await Task.sleep(for: .seconds(1))

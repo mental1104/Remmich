@@ -1348,6 +1348,25 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     #if DEBUG
+        /// 只操作本App现有网格定位；用于观察真实cell图像，不合成系统触摸或打开详情。
+        func liveRevealArrival(assetID: String) -> Bool {
+            guard gesture == nil, animator == nil, input?.isActive == true, scale.isAssets,
+                  let catalog, let index = catalog.assetIndexes[assetID], let projection,
+                  let item = projection.items.first(where: { !$0.isHeader && $0.assetRange.contains(index) }) else { return false }
+            let maximum = max(-collection.contentInset.top, layout.height - collection.bounds.height + collection.contentInset.bottom)
+            let y = min(maximum, max(-collection.contentInset.top, item.frame.minY - layout.pinnedHeaderTopInset))
+            collection.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+            collection.layoutIfNeeded()
+            return true
+        }
+
+        func liveArrivalImages(expectedIDs: Set<String>) -> Int {
+            collection.visibleCells.compactMap { $0 as? TimelineSemanticCollectionCell }.count { cell in
+                guard let id = cell.coverAssetID else { return false }
+                return expectedIDs.contains(id.lowercased()) && cell.coverImage != nil && cell.coverImageAssetID == id
+            }
+        }
+
         /// Calls the same App-owned selection/preview actions as a decoded visible grid cell.
         /// This does not synthesize touches or claim to test recognizer arbitration.
         func liveDetailSelection(preview: Bool) -> Bool {
