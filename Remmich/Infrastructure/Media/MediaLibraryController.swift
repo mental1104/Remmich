@@ -602,7 +602,8 @@ final class MediaLibraryController {
             try Task.checkCancellation()
             disk.flush()
             try Task.checkCancellation()
-            let cold = try DataCache(path: disk.path, filenameGenerator: disk.filenameGenerator)
+            // The account media cache uses Nuke's default filename generator.
+            let cold = try DataCache(path: disk.path)
             cold.sizeLimit = disk.sizeLimit
             return cold
         }
