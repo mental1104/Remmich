@@ -129,18 +129,10 @@ final class PhotosSceneState {
                         values.append(.init(snapshot: snapshot, groups: []))
                     case let .available(groups):
                         queried = true
-                        let valid = try SceneStackValidator.validate(groups, assetIDs: snapshot.assets.map(\.id))
-                        let byID = Dictionary(snapshot.assets.map { ($0.id.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
-                        guard valid.allSatisfy({ group in group.memberIDs.allSatisfy { id in
-                            byID[id]?.mediaKind == .image && byID[id]?.visibility == .timeline
-                        } }) else { throw SceneStackError.invalidGroups }
-                        // 官方Web以原桶顺序排列展开成员，不使用manifest可能任意的成员次序。
-                        let ordered = valid.map { group in
-                            let members = Set(group.memberIDs)
-                            return SceneStackGroup(id: group.id, coverID: group.coverID,
-                                                   memberIDs: snapshot.assets.map { $0.id.lowercased() }.filter { members.contains($0) })
-                        }
-                        values.append(.init(snapshot: snapshot, groups: ordered))
+                        let evidence = try await Self.prepareEvidence(snapshot: snapshot, groups: groups)
+                        try Task.checkCancellation()
+                        guard generation == self.generation else { return }
+                        values.append(evidence)
                     }
                 }
                 guard generation == self.generation else { return }
@@ -156,6 +148,35 @@ final class PhotosSceneState {
             }
         }
         return task
+    }
+
+    /// Validate immutable evidence away from MainActor. Build member order with one
+    /// pass over the month, instead of scanning/copying the month for every group.
+    @concurrent private static func prepareEvidence(snapshot: PhotosSceneMonthSnapshot,
+                                                    groups: [SceneStackGroup]) async throws -> PhotosSceneMonthEvidence
+    {
+        try Task.checkCancellation()
+        let ids = snapshot.assets.map { $0.id.lowercased() }
+        let valid = try SceneStackValidator.validate(groups, assetIDs: ids)
+        var membership: [String: Int] = [:]
+        for (index, group) in valid.enumerated() {
+            for id in group.memberIDs {
+                membership[id] = index
+            }
+        }
+        var ordered = Array(repeating: [String](), count: valid.count)
+        for (index, asset) in snapshot.assets.enumerated() {
+            if index.isMultiple(of: 256) {
+                try Task.checkCancellation()
+            }
+            guard let group = membership[ids[index]] else { continue }
+            guard asset.mediaKind == .image, asset.visibility == .timeline else { throw SceneStackError.invalidGroups }
+            ordered[group].append(ids[index])
+        }
+        let groups = zip(valid, ordered).map { group, members in
+            SceneStackGroup(id: group.id, coverID: group.coverID, memberIDs: members)
+        }
+        return .init(snapshot: snapshot, groups: groups)
     }
 
     /// id仅为已验证组的不透明键；不将封面变成多张照片的写入选择。
