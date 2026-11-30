@@ -377,11 +377,21 @@ struct AppShellView: View {
         }
         .onChange(of: media.photoBackupAlbumSync.state.mappings) { _, _ in media.photoBackupAlbumAutomation.contentsChanged() }
         .onAppear { media.logShellPresented() }
+        .task(id: "\(exportScenePhase):\(routeStatus):\(activeRoute?.endpoint.absoluteString ?? ""):\(session.userID)") {
+            guard exportScenePhase == .active, routeStatus == .connected else { return }
+            while !Task.isCancelled {
+                await libraryIndex.discoverServerUpdates(visibleSummaries: photos.bucketSummaries)
+                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            }
+        }
         .task(id: media.hasShownStartupPhoto || photos.loadState == .empty) {
             #if DEBUG
                 guard media.hasShownStartupPhoto || photos.loadState == .empty,
                       let probe = LiveDeviceAcceptanceProbe.current, probe.claimShellNavigation() else { return }
                 tabSelectionState.selection = probe.scenario == .cache ? .account : probe.scenario == .video ? .videos : .photos
+                if probe.scenario == .arrivals, let sessionController {
+                    probe.startArrivals(session: sessionController)
+                }
             #endif
         }
         .onChange(of: media.photoBackups.backgroundAutomaticEnabled) { _, _ in

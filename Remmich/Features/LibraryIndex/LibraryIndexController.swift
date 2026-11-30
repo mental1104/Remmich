@@ -5,6 +5,11 @@ import OSLog
 @MainActor
 @Observable
 final class LibraryIndexController {
+    private let liveTimelineSource: any TimelineReading
+    @ObservationIgnored private var serverDiscoveryInFlight = false
+    @ObservationIgnored private var lastDiscoverySignature: [String: Int] = [:]
+    @ObservationIgnored private var lastDiscoveryScope: MediaAccountScope?
+    @ObservationIgnored private var lastDiscoveryRefreshAt = Date.distantPast
     private nonisolated static let logger = Logger(
         subsystem: Bundle.main.bundleIdentifier ?? "Remmich",
         category: "LibraryIndex"
@@ -189,6 +194,7 @@ final class LibraryIndexController {
         preferences: UserDefaults = .standard,
         failureReporter: LibraryIndexFailureReporter? = nil
     ) {
+        liveTimelineSource = source
         self.store = store
         self.transfers = transfers
         self.locations = locations
@@ -643,6 +649,37 @@ final class LibraryIndexController {
 
     func syncNow() {
         requestIndexSync(fullReconciliation: false)
+    }
+
+    /// 前台只读取轻量月摘要；新增/删除触发原索引及发布链，不等待图片预热，不下载原片。
+    /// 不恢复用户暂停；失败至少隔一分钟重试，同计数替换沿用五分钟核验。
+    func discoverServerUpdates(visibleSummaries: [TimelineBucketSummary]) async {
+        guard let scope, let endpoint, !indexPaused, task == nil, !serverDiscoveryInFlight else { return }
+        let owner = runID, token = accessToken
+        serverDiscoveryInFlight = true
+        defer { serverDiscoveryInFlight = false }
+        do {
+            let reader: any TimelineReading = if let provider = liveTimelineSource as? any ManagementTimelineProviding {
+                try await provider.managementTimelineReader()
+            } else {
+                liveTimelineSource
+            }
+            let summaries = try await reader.bucketSummaries(query: .init())
+            try Task.checkCancellation()
+            guard self.scope == scope, self.endpoint == endpoint, accessToken == token,
+                  runID == owner, task == nil, !indexPaused,
+                  Set(summaries.map(\.id)).count == summaries.count else { return }
+            let remote = Dictionary(uniqueKeysWithValues: summaries.map { ($0.id.rawValue, $0.assetCount) })
+            let visible = Dictionary(visibleSummaries.map { ($0.id.rawValue, $0.assetCount) }, uniquingKeysWith: { _, last in last })
+            guard remote != visible || LibrarySyncPolicy.needsAutomaticSync(lastSuccess: lastSuccessfulSyncAt) else { return }
+            let now = Date()
+            guard lastDiscoveryScope != scope || remote != lastDiscoverySignature || now.timeIntervalSince(lastDiscoveryRefreshAt) >= 60 else { return }
+            lastDiscoveryScope = scope
+            lastDiscoverySignature = remote
+            lastDiscoveryRefreshAt = now
+            // 清退旧GET重放，再复用唯一索引worker；预热不是元数据写入锁。
+            run(fullReconciliation: false, restartTransferPass: true)
+        } catch { /* 保留当前页面和索引，下一次前台摘要检查重试；不改变备份队列。 */ }
     }
 
     /// metadataDates为当前管理账号已核对的日期投影；活跃同步只接管需求，完成后补一轮，不丢旧月同桶刷新。
@@ -1340,6 +1377,11 @@ final class LibraryIndexController {
                 try await validateDateContext?()
                 guard currentRunID == runID else { return }
                 publish(result, force: false)
+                // 最新月份已原子accept后立即交付页面，不等待历史、统计、压缩和图片预热。
+                if let snapshot = try? await store.snapshot(scope: scope) {
+                    guard currentRunID == runID, self.scope == scope, !Task.isCancelled else { return }
+                    await publishAcceptedBootstrapIfNeeded(snapshot, scope: scope, runID: currentRunID)
+                }
                 while result.hasMoreHistory, result.deferredBucketReadCount == 0, !Task.isCancelled, !refreshOnly {
                     await Task.yield()
                     result = try await synchronizer.resumeHistorical(scope: scope, progress: progress)

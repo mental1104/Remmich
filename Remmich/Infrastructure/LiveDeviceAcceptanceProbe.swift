@@ -6,7 +6,7 @@
     /// Opt-in self-inspection of this App's own normal views and media session only.
     /// No UI-event injection, system automation, fixture account or HTTP control endpoint.
     @MainActor final class LiveDeviceAcceptanceProbe {
-        enum Scenario: String { case cache, home, day, video, details, cohort, metadata }
+        enum Scenario: String { case cache, home, day, video, details, cohort, metadata, arrivals }
         static let current: LiveDeviceAcceptanceProbe? = {
             let args = ProcessInfo.processInfo.arguments
             guard let flag = args.firstIndex(of: "-remmich-live-acceptance"), args.indices.contains(flag + 1),
@@ -335,6 +335,51 @@
                     }
                     observations["failure"] = "isolatedMetadataInvariantFailed"
                     observations["realServerAckWritten"] = false
+                    finish(passed: false)
+                }
+            }
+        }
+
+        /// 比较真实最新月成员与当前页面模型；不把磁盘索引存在当作已经交付页面。
+        func startArrivals(session: AppSessionController) {
+            guard scenario == .arrivals, claimNavigation(.arrivals) else { return }
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    let checks = try await TimelineArrivalSelfcheck.run()
+                    observations["arrivalChecks"] = checks
+                    guard checks.values.allSatisfy(\.self) else {
+                        observations["failure"] = "isolatedArrivalPublicationFailed"; finish(passed: false); return
+                    }
+                    let scope = session.media.scope
+                    let reader = try await session.timeline.managementTimelineReader()
+                    let summaries = try await reader.bucketSummaries(query: .init()).sorted { $0.id.rawValue > $1.id.rawValue }
+                    guard let newest = summaries.first else { throw CancellationError() }
+                    let remote = try await reader.assets(in: newest.id, query: .init())
+                    let expected = Set(remote.sorted { $0.timelineLocalDate > $1.timelineLocalDate }.prefix(32).map(\.id))
+                    observations["serverLatestMonthExpected"] = newest.assetCount
+                    observations["serverLatestMonthReturned"] = remote.count
+                    observations["recentServerSample"] = expected.count
+                    for _ in 0 ..< 75 {
+                        try Task.checkCancellation()
+                        guard !finished, session.media.scope == scope else { return }
+                        await session.libraryIndex.discoverServerUpdates(visibleSummaries: session.photos.bucketSummaries)
+                        let visible = Set(session.photos.semanticAssetsSnapshot().map(\.id))
+                        observations["recentSampleInCurrentPhotosPage"] = expected.intersection(visible).count
+                        observations["currentPhotosPageCount"] = visible.count
+                        if !expected.isEmpty, expected.isSubset(of: visible) {
+                            observations["acceptedGenerationOnly"] = false
+                            observations["wholeLibraryArrivalTested"] = false
+                            completeAfterLayout(passed: true); return
+                        }
+                        write(state: "waitingForCurrentPagePublication")
+                        try await Task.sleep(for: .seconds(1))
+                    }
+                    observations["failure"] = "recentServerMembersMissingFromCurrentPage"; finish(passed: false)
+                } catch {
+                    observations["failure"] = "arrivalReadOrPublicationFailed"
+                    observations["errorDomain"] = (error as NSError).domain
+                    observations["errorCode"] = (error as NSError).code
                     finish(passed: false)
                 }
             }
