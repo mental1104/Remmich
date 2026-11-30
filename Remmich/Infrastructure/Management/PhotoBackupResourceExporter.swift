@@ -186,7 +186,7 @@ nonisolated struct PhotoBackupExportError: Error, Sendable {
         let permission = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard permission == .authorized || permission == .limited else { throw PhotoBackupExportError(reason: .permission) }
         var result = Set<PhotoBackupSource>()
-        for job in jobs where job.stage == .paused && job.failure == .interrupted && job.attempts > 0 {
+        for job in jobs where job.stage == .paused && (job.failure == .interrupted || job.failure == nil) && job.attempts > 0 {
             try Task.checkCancellation()
             guard let modified = job.source.modifiedAt, modified.timeIntervalSince1970.isFinite,
                   let asset = PHAsset.fetchAssets(withLocalIdentifiers: [job.source.localID], options: LocalPhotoExplicitAssetQuery.options()).firstObject,

@@ -54,6 +54,9 @@ struct PhotoBackupOriginalGroupTests {
         }
         #expect(try journal.resumeInterruptedNativeWork([source]) == [id])
         #expect(journal.jobs.first?.motionAssetID == motion && journal.jobs.first?.attempts == 1 && journal.jobs.first?.stage == .queued)
+        try journal.update(id) { job in job.pause() }
+        #expect(journal.jobs.first?.failure == .interrupted)
+        #expect(try journal.resumeInterruptedNativeWork([source]) == [id])
         try journal.update(id) { job in try job.begin(); job.pause() }
         try journal.setNativeForegroundBackupEnabled(false)
         #expect(throws: PhotoBackupStateError.self) { try journal.resumeInterruptedNativeWork([source]) }

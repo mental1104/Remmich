@@ -223,7 +223,9 @@ nonisolated struct PhotoBackupJob: Codable, Identifiable, Sendable {
     /// 暂停未完成任务并保留所有已确认回执；完成/旧已有候选/取消历史不因页面退出被改写。
     mutating func pause() {
         guard stage != .completed, stage != .cancelled, stage != .failed, stage != .existing else { return }
-        failure = stage.isInFlight ? .interrupted : nil
+        // A previously attempted item can be queued while waiting for fresh verification.
+        // Lifecycle interruption must preserve that continuation marker as well.
+        failure = stage.isInFlight || attempts > 0 ? .interrupted : nil
         stage = .paused
     }
 
@@ -604,7 +606,7 @@ nonisolated struct PhotoBackupJournal: Codable, Sendable {
         var ids = Set<UUID>()
         for index in jobs.indices {
             let job = jobs[index]
-            guard job.stage == .paused, job.failure == .interrupted, job.attempts > 0,
+            guard job.stage == .paused, job.failure == .interrupted || job.failure == nil, job.attempts > 0,
                   current.contains(job.source), unfinished[job.source.localID]?.count == 1 else { continue }
             jobs[index].queueForVerification()
             ids.insert(job.id)
