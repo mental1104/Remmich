@@ -555,27 +555,28 @@ final nonisolated class LibraryMutationClient: Sendable {
                                                                            permit: permit, progress: onProgress)
     }
 
-    /// 只返回当前官方会话的两个metadata检查点；其他实体不修改、不重置。
+    /// 只接管metadata及完成检查点；遇到任何其他消费者实体时拒绝接管，不修改、不重置。
     @concurrent func metadataAcknowledgements() async throws -> [String] {
         try requireMetadataSyncCurrent()
         struct Ack: Decodable { let type: String; let ack: String }
         let data = try await send("GET", ["sync", "ack"], expectedStatus: 200)
-        let values = try JSONDecoder().decode([Ack].self, from: data).filter { ["AssetMetadataV1", "AssetMetadataDeleteV1"].contains($0.type) }
-        guard values.count <= 2, Set(values.map(\.type)).count == values.count,
+        let values = try JSONDecoder().decode([Ack].self, from: data)
+        guard values.allSatisfy({ ["AssetMetadataV1", "AssetMetadataDeleteV1", "SyncCompleteV1"].contains($0.type) }) else { throw LocalPhotoDisplayIdentityStreamError.metadataCheckpointExists }
+        guard values.count <= 3, Set(values.map(\.type)).count == values.count,
               values.allSatisfy({ $0.ack.hasPrefix($0.type + "|") && $0.ack.utf8.count > $0.type.utf8.count + 1 && $0.ack.utf8.count <= 512 }) else { throw LocalPhotoDisplayIdentityStreamError.invalidAckResponse }
         try requireMetadataSyncCurrent()
         return values.map(\.ack).sorted()
     }
 
-    /// acks仅来自已完整提交字典的持久outbox；绝不提交SyncReset/其他实体的确认。
+    /// acks仅来自已完整提交字典的持久outbox；绝不提交SyncReset/非本消费者实体的确认。
     @concurrent func sendMetadataAcknowledgements(_ acks: [String]) async throws {
         try requireMetadataSyncCurrent()
         guard !acks.isEmpty else { return }
-        guard acks.count <= 2,
+        guard acks.count <= 3,
               Set(acks.map { $0.components(separatedBy: "|")[0] }).count == acks.count,
               acks.allSatisfy({ ack in
                   let prefix = ack.components(separatedBy: "|")[0]
-                  return ["AssetMetadataV1", "AssetMetadataDeleteV1"].contains(prefix) && ack.utf8.count > prefix.utf8.count + 1 && ack.utf8.count <= 512
+                  return ["AssetMetadataV1", "AssetMetadataDeleteV1", "SyncCompleteV1"].contains(prefix) && ack.utf8.count > prefix.utf8.count + 1 && ack.utf8.count <= 512
               }) else { throw LocalPhotoDisplayIdentityStreamError.invalidAckResponse }
         struct Body: Encodable { let acks: [String] }
         _ = try await send("POST", ["sync", "ack"], body: JSONEncoder().encode(Body(acks: acks)), expectedStatus: 204)

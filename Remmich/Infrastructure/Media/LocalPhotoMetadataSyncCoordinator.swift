@@ -2,7 +2,7 @@ import Foundation
 
 /// 已接受字典的会话绑定检查点；不保存凭据，不参与备份完成判定。
 nonisolated struct LocalPhotoMetadataSyncCursor: Codable, Equatable, Sendable {
-    var dictionaryVersion = 1
+    var dictionaryVersion = 2
     let snapshotID: UUID
     let sessionProof: String
     let previousAcks: [String]
@@ -69,7 +69,7 @@ actor LocalPhotoMetadataSyncCoordinator {
         let cursor = try await store.metadataSyncCursor(scope: scope)
         var remote = try await client.metadataAcknowledgements()
         let delta: Bool
-        if let cursor, cursor.dictionaryVersion == 1, cursor.sessionProof == client.metadataSessionProof,
+        if let cursor, cursor.dictionaryVersion == 2, cursor.sessionProof == client.metadataSessionProof,
            cursor.snapshotID == before?.id
         {
             guard remote == cursor.appliedAcks || remote == cursor.previousAcks else { throw LocalPhotoDisplayIdentityStreamError.metadataCheckpointExists }
@@ -102,6 +102,8 @@ actor LocalPhotoMetadataSyncCoordinator {
         for ack in receipt.entityAcks ?? [] {
             next[ack.components(separatedBy: "|")[0]] = ack
         }
+        // 官方完成检查点还承担删除审计保留期的过期检测，必须与已落盘字典一起推进。
+        next["SyncCompleteV1"] = receipt.completeAck
         let applied = next.values.sorted()
         let pending = LocalPhotoMetadataSyncCursor(snapshotID: snapshotID, sessionProof: client.metadataSessionProof,
                                                    previousAcks: remote, appliedAcks: applied)
@@ -110,7 +112,14 @@ actor LocalPhotoMetadataSyncCoordinator {
         // 只有完整本地事务成功后才允许推进服务器；失败保留pending，下一次从已接受字典安全补发。
         try client.requireMetadataSyncCurrent()
         if applied != remote {
-            try await client.sendMetadataAcknowledgements(applied)
+            do {
+                try await client.sendMetadataAcknowledgements(applied)
+            } catch {
+                // 字典已提交，网络失败不能回滚有效本机证据；冷恢复先重发持久outbox。
+                try client.requireMetadataSyncCurrent()
+                try Task.checkCancellation()
+                accepted.pendingServerAcknowledgement = true
+            }
         }
         return accepted
     }

@@ -33,6 +33,7 @@
                 let first = try await client.readPhotoDisplaySnapshot(store: store, scope: scope, permit: LocalMediaSavePermit(), onProgress: { _, _ in })
                 checks["fullBaselineAccepted"] = first.receipt.recognizedEventCount == 2 && first.acceptedEventCount == 4
                 checks["unknownKeyAckRetained"] = first.receipt.entityAcks?.contains("AssetMetadataV1|u2") == true
+                checks["completionAckPersisted"] = try await store.metadataSyncCursor(scope: scope)?.appliedAcks.contains(first.receipt.completeAck) == true
                 MetadataFixtureProtocol.next(.delta)
                 let second = try await client.readPhotoDisplaySnapshot(store: store, scope: scope, permit: LocalMediaSavePermit(), onProgress: { _, _ in })
                 let values = try await client.localMediaMetadataSnapshot()
@@ -155,7 +156,7 @@
                         guard let data, let body = try JSONSerialization.jsonObject(with: data) as? [String: [String]], let acks = body["acks"] else { return (400, "application/json", Data()) }
                         for ack in acks {
                             let type = ack.components(separatedBy: "|")[0]
-                            guard ["AssetMetadataV1", "AssetMetadataDeleteV1"].contains(type) else { value.forbiddenRequests += 1; return (400, "application/json", Data()) }
+                            guard ["AssetMetadataV1", "AssetMetadataDeleteV1", "SyncCompleteV1"].contains(type) else { value.forbiddenRequests += 1; return (400, "application/json", Data()) }
                             value.acks[type] = ack
                         }
                         return (204, "application/json", Data())
