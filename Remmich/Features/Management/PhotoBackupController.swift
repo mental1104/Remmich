@@ -144,6 +144,9 @@ import Photos
     @ObservationIgnored private var nativeIdleCycleCount = 0
     @ObservationIgnored private var originalPairRecoveryCount = 0
     @ObservationIgnored private var nativeInterruptedRecoveryCount = 0
+    @ObservationIgnored private var retryDiagnosticKind = "none"
+    @ObservationIgnored private var retryDiagnosticCode = 0
+    @ObservationIgnored private var retryDiagnosticAttempt = 0
     #if DEBUG
         @ObservationIgnored private var resourceInspectionOwner: UUID?
     #endif
@@ -1275,6 +1278,9 @@ import Photos
             diagnosticValues["nativeIdleCycleCount"] = nativeIdleCycleCount
             diagnosticValues["originalPairRecoveryCount"] = originalPairRecoveryCount
             diagnosticValues["nativeInterruptedRecoveryCount"] = nativeInterruptedRecoveryCount
+            diagnosticValues["lastRetryKind"] = retryDiagnosticKind
+            diagnosticValues["lastRetryCode"] = retryDiagnosticCode
+            diagnosticValues["lastRetryAttempt"] = retryDiagnosticAttempt
             diagnosticValues["completedOriginalMotionGroups"] = jobs.count { $0.stage == .completed && $0.hasOriginalPairedVideo == true }
             diagnosticValues["completedOriginalImageGroups"] = jobs.count { $0.stage == .completed && $0.originalImagePair != nil }
             diagnosticValues["savedInterruptedTasks"] = jobs.count { $0.stage == .paused && $0.failure == .interrupted }
@@ -1312,7 +1318,9 @@ import Photos
     {
         .init(base: client, retry: .init(keepWaiting: keepWaiting, validate: {
             try Self.validate(manager, owner: owner, scope: scope)
-        }, status: { [weak self] message in self?.continuityMessage = message }))
+        }, status: { [weak self] message in self?.continuityMessage = message }, onRetry: { [weak self] error, attempt in
+            self?.observeRetry(error, attempt: attempt, phase: "retryingUpload")
+        }))
     }
 
     private func retryingExporter(_ base: any PhotoBackupResourceExporting, manager: LibraryManagementController, owner: UUID,
@@ -1322,7 +1330,21 @@ import Photos
             try Task.checkCancellation(); try Self.validate(manager, owner: owner, scope: scope)
         }, status: { [weak self] _ in
             self?.continuityMessage = "iCloud 原片读取暂不可用，正在自动重试；进度已保留，可随时暂停。"
+        }, onRetry: { [weak self] error, attempt in
+            self?.observeRetry(error, attempt: attempt, phase: "retryingPhotos")
         }))
+    }
+
+    private func observeRetry(_ error: any Error, attempt: Int, phase: String) {
+        let value = error as NSError
+        if let write = error as? LibraryWriteError, case let .http(code) = write {
+            retryDiagnosticKind = "http"; retryDiagnosticCode = code
+        } else {
+            retryDiagnosticKind = value.domain == NSURLErrorDomain ? "url" : value.domain == PHPhotosErrorDomain ? "photos" : "other"
+            retryDiagnosticCode = value.code
+        }
+        retryDiagnosticAttempt = attempt
+        writeDiagnostics(phase: phase, force: true)
     }
 
     /// owner/scope必须仍属于manager当前认证上下文；不检查Task取消，供worker取消清理判断是否仍可落盘。

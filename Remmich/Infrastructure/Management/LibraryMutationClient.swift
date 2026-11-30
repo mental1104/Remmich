@@ -1191,7 +1191,10 @@ final nonisolated class LibraryMutationClient: Sendable {
         try write("\r\n--\(boundary)--\r\n")
         try output.synchronize()
         var request = try request("POST", ["assets"])
-        request.timeoutInterval = 3600
+        // Do not wait an hour on a silent response. This is the request's idle
+        // wait, not a new total-duration cap on the complete resource transfer.
+        // The backup retry wrapper always repeats checksum admission first.
+        request.timeoutInterval = 120
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.setValue(checksum, forHTTPHeaderField: "x-immich-checksum")
         let (data, response) = try await session.upload(for: request, fromFile: bodyFile)

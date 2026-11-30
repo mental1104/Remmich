@@ -7,6 +7,7 @@ import Photos
     var keepWaiting = true
     var validate: @MainActor () throws -> Void = {}
     var status: @MainActor (String.LocalizationValue) -> Void = { _ in }
+    var onRetry: @MainActor (any Error, Int) -> Void = { _, _ in }
 
     func call<Value: Sendable>(_ operation: @MainActor () async throws -> Value) async throws -> Value {
         var attempt = 0
@@ -21,6 +22,7 @@ import Photos
                 guard Self.isTransient(error), !delays.isEmpty, keepWaiting || attempt < delays.count else { throw error }
                 let delay = delays[min(attempt, delays.count - 1)]
                 attempt += 1
+                onRetry(error, attempt)
                 status("服务器暂不可用，\(Int(delay / 1_000_000_000)) 秒后继续（重试 \(attempt)）；进度已保留，可随时暂停。")
                 try await Task.sleep(nanoseconds: delay)
             }
