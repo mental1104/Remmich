@@ -568,6 +568,8 @@ nonisolated enum TimelineSemanticTransitionPolicy {
 final class TimelineSemanticCollectionController: UIViewController, UICollectionViewDataSource, UICollectionViewDelegate, UIGestureRecognizerDelegate {
     private static let signposter = OSSignposter(subsystem: "io.github.ender-wang.Remmich", category: "SemanticZoom")
     private var input: TimelineSemanticCollectionView?
+    /// Keep the installed geometry while a viewer/tab covers the grid.
+    private var suspendedProjectionInput: TimelineSemanticCollectionView?
     private var deferredInput: TimelineSemanticCollectionView?
     private var catalog: TimelineSemanticCatalog?
     private var revision: UInt64?
@@ -858,7 +860,26 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
             }
             return
         }
-        let previous = input
+        let previousVisibility = input
+        if !value.isActive, let installed = suspendedProjectionInput ?? input,
+           projection != nil, installed.scale == value.scale, installed.media === value.media
+        {
+            suspendedProjectionInput = installed
+            input = value
+            collection.isUserInteractionEnabled = false
+            collection.accessibilityElementsHidden = true
+            cancelLatestScroll()
+            updateSourceVisibility(value, previous: previousVisibility)
+            for cell in collection.visibleCells {
+                (cell as? TimelineSemanticCollectionCell)?.coverVisibility?.setVisible(false, deferred: isUpdatingSwiftUI)
+            }
+            return
+        }
+        // Compare against the projection that is actually installed, not the newest
+        // covered-grid input. This applies catalog/scene/inset changes once on return.
+        let resumingProjection = suspendedProjectionInput != nil
+        let previous = suspendedProjectionInput ?? input
+        suspendedProjectionInput = nil
         let completesOpeningWindow = previous?.isOpeningWindow == true && !value.isOpeningWindow
         if completesOpeningWindow, value.isActive, collection.isDragging || collection.isDecelerating {
             deferredInput = value
@@ -871,7 +892,7 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         if previous == nil, pendingRootReturn == nil {
             pendingRootReturn = value.runtime.browsingAnchor
         }
-        if pendingRootReturn == nil, pendingSceneAnchor == nil, let previous, revision == value.revision, scale == value.scale,
+        if !resumingProjection, pendingRootReturn == nil, pendingSceneAnchor == nil, let previous, revision == value.revision, scale == value.scale,
            previous.isOpeningWindow == value.isOpeningWindow,
            previous.isActive == value.isActive, previous.latestRequest == value.latestRequest,
            previous.hiddenThumbnailID == value.hiddenThumbnailID, previous.hiddenLivePhotoID == value.hiddenLivePhotoID,
@@ -994,6 +1015,19 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
                         refreshContents: needsCatalog || needsScenes, alignTop: wasAtTop && !latest && !needsScale && !completesOpeningWindow)
             }
         }
+        updateSourceVisibility(value, previous: previousVisibility)
+        let activityChanged = previousVisibility?.isActive != value.isActive
+        if activityChanged, value.isActive {
+            publishViewport()
+            scheduleStartupPhotoDisplayCheck()
+        }
+        if topInsetChanged, !bottomInsetChanged {
+            publishViewport()
+        }
+    }
+
+    /// A hero needs only its source/badge roots changed, not a new grid snapshot.
+    private func updateSourceVisibility(_ value: TimelineSemanticCollectionView, previous: TimelineSemanticCollectionView?) {
         let hiddenChanged = hiddenThumbnailID != value.hiddenThumbnailID || hiddenLivePhotoID != value.hiddenLivePhotoID
             || previous?.additionalHiddenThumbnailIDs != value.additionalHiddenThumbnailIDs
             || previous?.additionalHiddenBadgeIDs != value.additionalHiddenBadgeIDs
@@ -1019,13 +1053,6 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
                 }
                 configure(path)
             }
-        }
-        if activityChanged, value.isActive {
-            publishViewport()
-            scheduleStartupPhotoDisplayCheck()
-        }
-        if topInsetChanged, !bottomInsetChanged {
-            publishViewport()
         }
     }
 
