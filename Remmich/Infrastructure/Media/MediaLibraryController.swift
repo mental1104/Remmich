@@ -1499,9 +1499,7 @@ final class MediaLibraryController {
         activeResidencyPreloadGeneration = preloadGeneration
 
         let assets = Self.preloadAssets(in: plan)
-        var seen = Set<String>()
-        let warmDescriptors = Array((plan.viewportAssets + plan.prefetchAssets).lazy
-            .filter { seen.insert($0.id).inserted }.prefix(128))
+        let warmDescriptors = Self.sourceWarmupAssets(in: plan)
             .map { Self.thumbnailDescriptor(for: $0, targetPixels: targetPixels) }
         let pipeline = pipeline
         let residency = timelineResidency
@@ -1938,6 +1936,20 @@ final class MediaLibraryController {
 
     private nonisolated static func warmedThumbnailKey(assetID: String, revision: Date) -> String {
         "\(assetID)|\(revision.ISO8601Format())"
+    }
+
+    nonisolated static func sourceWarmupAssets(in plan: TimelineResidencyPlan) -> [TimelineAssetSummary] {
+        var seen = Set<String>(), selected: [TimelineAssetSummary] = []
+        // A stateful lazy Collection predicate is invalid: prefix/index traversal can
+        // evaluate it again, changing the collection's indexes and trapping at runtime.
+        for asset in plan.viewportAssets + plan.prefetchAssets {
+            guard seen.insert(asset.id).inserted else { continue }
+            selected.append(asset)
+            if selected.count == 128 {
+                break
+            }
+        }
+        return selected
     }
 
     private nonisolated static func preloadAssets(

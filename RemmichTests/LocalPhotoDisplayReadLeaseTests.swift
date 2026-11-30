@@ -6,6 +6,21 @@ import Testing
 /// Real namespace SQLite and controller; no private Photos, originals, or external network.
 @Suite("Display read leases survive bounded cache eviction")
 @MainActor struct LocalPhotoDisplayReadLeaseTests {
+    @Test func viewportWarmSelectionStaysStableWithOverlappingLargeWindows() {
+        let assets = (0 ..< 200).map { index in
+            TimelineAssetSummary(id: String(index), ownerID: "synthetic", capturedAt: .distantPast, uploadedAt: .distantPast,
+                                 localOffsetHours: 0, mediaKind: .image, durationMilliseconds: nil, aspectRatio: 1,
+                                 isFavorite: false, visibility: .timeline, livePhotoVideoID: nil, stack: nil,
+                                 projectionType: nil, thumbhash: nil, thumbnailRevision: .distantPast)
+        }
+        let plan = TimelineResidencyPlan(newestAssets: [], viewportAssets: Array(assets.prefix(80)) + Array(assets.prefix(80)),
+                                         prefetchAssets: Array(assets.dropFirst(40)))
+        for _ in 0 ..< 3 {
+            #expect(MediaLibraryController.sourceWarmupAssets(in: plan).map(\.id) == (0 ..< 128).map(String.init))
+        }
+        #expect(MediaLibraryController.sourceWarmupAssets(in: .empty).isEmpty)
+    }
+
     @Test func viewportWarmRestoresAtMost128IdentitiesOfflineIn64ItemBatches() async throws {
         try await withDisplayLease(count: 641) { f in
             let cold = Array(f.links.dropFirst(512)), before = f.matches.revision
