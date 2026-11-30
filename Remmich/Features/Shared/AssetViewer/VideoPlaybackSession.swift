@@ -126,6 +126,11 @@ final class VideoPlaybackSession {
     @ObservationIgnored private var nowPlayingTitle: String?
     @ObservationIgnored private var nowPlayingArtwork: Data?
     @ObservationIgnored private weak var nowPlayingArtworkSource: UIImage?
+    @ObservationIgnored private var nowPlayingArtworkTask: Task<Void, Never>?
+    @ObservationIgnored private var nowPlayingArtworkToken = UUID()
+    #if DEBUG
+        @ObservationIgnored private var playbackDiagnostics: VideoPreparationDiagnostics?
+    #endif
 
     private let revision: Date?
 
@@ -155,13 +160,20 @@ final class VideoPlaybackSession {
     func updateNowPlayingArtwork(_ image: UIImage, onlyIfMissing: Bool = false) {
         guard !isClosed, nowPlayingTitle != nil,
               !onlyIfMissing || nowPlayingArtwork == nil,
-              nowPlayingArtworkSource !== image,
-              let data = ViewerVideoNowPlayingMetadata.artwork(from: image)
+              nowPlayingArtworkSource !== image
         else { return }
         nowPlayingArtworkSource = image
-        nowPlayingArtwork = data
-        if let item = player.currentItem {
-            applyNowPlayingMetadata(to: item)
+        nowPlayingArtworkTask?.cancel()
+        let token = UUID()
+        nowPlayingArtworkToken = token
+        nowPlayingArtworkTask = Task { @MainActor [weak self] in
+            let data = await ViewerVideoNowPlayingMetadata.artwork(from: image)
+            guard !Task.isCancelled, let self, !isClosed, nowPlayingArtworkToken == token else { return }
+            nowPlayingArtworkTask = nil
+            nowPlayingArtwork = data
+            if let item = player.currentItem {
+                applyNowPlayingMetadata(to: item)
+            }
         }
     }
 
@@ -184,6 +196,9 @@ final class VideoPlaybackSession {
         preparationScope = media.scope
         preparationAccountGeneration = media.management.generation
         phase = .preparing
+        #if DEBUG
+            playbackDiagnostics = autoplay ? VideoPreparationDiagnostics() : nil
+        #endif
         intendedPlayback = autoplay
         resumesPreparationAfterSuspension = false
 
@@ -206,6 +221,9 @@ final class VideoPlaybackSession {
             }
             try Task.checkCancellation()
             guard accepts(generation: preparationGeneration) else { return }
+            #if DEBUG
+                playbackDiagnostics?.mark("sourceResolved")
+            #endif
             let item: AVPlayerItem
             if let local {
                 item = local
@@ -252,6 +270,9 @@ final class VideoPlaybackSession {
             playerItem = item
             installObservers(for: item, generation: preparationGeneration)
             player.replaceCurrentItem(with: item)
+            #if DEBUG
+                playbackDiagnostics?.mark("itemInstalled", origin: selectedOrigin.rawValue)
+            #endif
             installPeriodicTimeObserver(generation: preparationGeneration)
             metadataTask = Task { @MainActor [weak self] in
                 await self?.loadMetadata(
@@ -424,6 +445,10 @@ final class VideoPlaybackSession {
 
     func close() {
         guard !isClosed else { return }
+        #if DEBUG
+            playbackDiagnostics?.mark("closed")
+            playbackDiagnostics = nil
+        #endif
         isClosed = true
         isPictureInPictureEngaged = false
         generation += 1
@@ -434,6 +459,9 @@ final class VideoPlaybackSession {
         saveCurrentPosition()
         resetItem()
         nowPlayingTitle = nil
+        nowPlayingArtworkTask?.cancel()
+        nowPlayingArtworkTask = nil
+        nowPlayingArtworkToken = UUID()
         nowPlayingArtwork = nil
         nowPlayingArtworkSource = nil
         audioSession.deactivate()
@@ -813,6 +841,9 @@ final class VideoPlaybackSession {
     func noteDisplayReady(_ ready: Bool, item: AVPlayerItem?) {
         guard item === playerItem, ready else { return }
         displayedVideoFrame = true
+        #if DEBUG
+            playbackDiagnostics?.mark("firstFrameDisplayed")
+        #endif
         firstFrameWatchdog?.cancel()
         firstFrameWatchdog = nil
     }

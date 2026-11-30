@@ -1,3 +1,11 @@
+## Incremental preload and video preparation, 2026-12-01
+
+The shared iPhone/iPad client retains overlapping speculative thumbnail jobs and coalesces equal visible/preload requests through one image pipeline, while limiting speculative concurrency to two. Existing source/account generations, cancellation, original-read restrictions and rolling cache budgets remain authoritative. A deterministic standalone scheduler check passed. This is not a whole-library durable thumbnail queue or a promise that all 80k+ thumbnails are retained.
+
+Matched-Photos video identity checks now use asynchronous prepared observations and a prepared current PHAsset; source changes, lost permission and cancelled/retired callers still reject late playback items. Optional playback artwork is rendered/encoded off MainActor. DEBUG-only anonymous stage/heartbeat reporting separates source wait from scheduler blocking without introducing a control endpoint or logging private media. No official API/DTO/authentication, server behavior or upload policy changes.
+
+The final Debug build passed and covered installation on iPad succeeded. Frozen backup/matching diagnostic files were byte-identical across installation, preserving 2,973 completed jobs in a 3,038-job queue; this continuity check does not assert a complete post-launch row audit. The existing UI paused HTTP-500 backup retries before installation. Device relocking prevented normal launch verification and exact-video post-fix acceptance. Updated reader/artwork regression cases, full suites, Release behavior, actual playback source and native Photos performance parity remain unverified. Private device evidence stays outside Git.
+
 # Client and server maintenance
 
 ## 2026-11-30: Directional thumbnail preheat and cross-launch decoded cache reuse

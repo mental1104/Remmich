@@ -921,7 +921,7 @@ final class MediaLibraryController {
             }
             return nil
         }
-        let localObject = try localPhotoReader.currentIdentity(for: association.localIdentity, validateContext: validate)
+        let localObject = try await localPhotoReader.currentIdentityAsync(for: association.localIdentity, validateContext: validate)
         let item = try await localPhotoReader.playerItem(for: association.localIdentity, validateContext: validate)
         try validate()
         if localObject != nil, item == nil {

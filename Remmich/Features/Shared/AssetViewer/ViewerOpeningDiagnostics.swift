@@ -4,6 +4,7 @@
     /// Anonymous wall-clock stages for the actual tap-to-animation path; never media identities.
     @MainActor enum ViewerOpeningDiagnostics {
         enum Stage: String { case sourceReady, presentationEnqueued, viewerAppeared, animationStarted }
+
         private nonisolated struct Snapshot: Encodable, Sendable {
             let session: UUID
             let startedAt: Date

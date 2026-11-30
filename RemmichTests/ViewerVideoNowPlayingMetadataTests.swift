@@ -24,16 +24,16 @@ struct ViewerVideoNowPlayingMetadataTests {
         #expect(ViewerVideoNowPlayingMetadata.items(title: "Remmich · Video", artwork: nil).count == 1)
     }
 
-    @Test @MainActor func artworkIsBoundedAndPreservesThePosterAspectRatio() throws {
+    @Test @MainActor func artworkIsBoundedAndPreservesThePosterAspectRatio() async throws {
         let image = poster(size: CGSize(width: 1200, height: 600))
-        let data = try #require(ViewerVideoNowPlayingMetadata.artwork(from: image))
+        let data = try #require(await ViewerVideoNowPlayingMetadata.artwork(from: image))
         let decoded = try #require(UIImage(data: data)?.cgImage)
         #expect(decoded.width == 512)
         #expect(decoded.height == 256)
-        #expect(ViewerVideoNowPlayingMetadata.artwork(from: UIImage()) == nil)
+        #expect(await ViewerVideoNowPlayingMetadata.artwork(from: UIImage()) == nil)
     }
 
-    @Test @MainActor func presentationUpdatesRetainPlayerItemArtworkAndPausedIntent() throws {
+    @Test @MainActor func presentationUpdatesRetainPlayerItemArtworkAndPausedIntent() async throws {
         let session = VideoPlaybackSession(assetID: "video")
         let player = session.player
         let item = AVPlayerItem(asset: AVMutableComposition())
@@ -46,6 +46,12 @@ struct ViewerVideoNowPlayingMetadataTests {
         #expect(item.externalMetadata.isEmpty)
         session.updateNowPlayingTitle(filename: "IMG_1234.MOV", caption: nil)
         session.updateNowPlayingArtwork(image)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while item.externalMetadata.first(where: { $0.identifier == .commonIdentifierArtwork }) == nil,
+              ContinuousClock.now < deadline
+        {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         let artwork = try #require(item.externalMetadata.first { $0.identifier == .commonIdentifierArtwork }?.dataValue)
         session.pause()
         session.updateNowPlayingTitle(filename: "IMG_1234.MOV", caption: "Lake sunset")

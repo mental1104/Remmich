@@ -116,6 +116,33 @@ import UIKit
         #expect(driver.cancellations.ids.isEmpty)
     }
 
+    @Test func videoUsesPreparedObservationsWithoutSynchronousFetches() async throws {
+        let identity = localReadIdentity(.video), observation = localReadObservation(localReadIdentity(.video))
+        let driver = LocalReadDriver(observations: [])
+        driver.asynchronousObservation = { _ in await Task.yield(); return observation }
+        let expected = AVPlayerItem(asset: AVMutableComposition())
+        driver.videoReplies = [expected]
+        let actual = try await PhotoKitLocalPhotoMediaReader(driver: driver).playerItem(for: identity, validateContext: {})
+        #expect(actual === expected)
+        #expect(driver.observationReads == 0 && driver.preparedObservationReads == 2 && driver.preparedVideoRequests == 1)
+        #expect(driver.videoVersion == .current && driver.videoNetwork == true)
+    }
+
+    @Test(arguments: [1, 2])
+    func videoPreparationRejectsLateCancelledObservations(_ heldRead: Int) async throws {
+        let identity = localReadIdentity(.video)
+        let gate = LocalReadPreparationGate(observation: localReadObservation(identity), heldRead: heldRead)
+        let driver = LocalReadDriver(observations: [])
+        driver.asynchronousObservation = { await gate.read($0) }
+        driver.videoReplies = [AVPlayerItem(asset: AVMutableComposition())]
+        let operation = Task { try await PhotoKitLocalPhotoMediaReader(driver: driver).playerItem(for: identity, validateContext: {}) }
+        defer { operation.cancel(); gate.release() }
+        try await waitUntil { gate.isHeld }
+        operation.cancel(); gate.release()
+        await #expect(throws: CancellationError.self) { try await operation.value }
+        #expect(driver.observationReads == 0 && driver.preparedVideoRequests == heldRead - 1)
+    }
+
     /// 同一已编辑current版本可以直接显示，不把Photos本地调整误判为必须请求原片或一律远端读取。
     @Test func unchangedPhotosAdjustmentsRemainReadable() async throws {
         let identity = localReadIdentity()
@@ -349,6 +376,7 @@ private final nonisolated class LocalReadCancellations: Sendable {
     private(set) var observationReads = 0
     private(set) var preparedObservationReads = 0
     private(set) var preparedImageRequests = 0
+    private(set) var preparedVideoRequests = 0
     private(set) var imageVersion: PHImageRequestOptionsVersion?
     private(set) var imageDelivery: PHImageRequestOptionsDeliveryMode?
     private(set) var imageNetwork: Bool?
@@ -399,6 +427,13 @@ private final nonisolated class LocalReadCancellations: Sendable {
     }
 
     /// 只提供空组合AVPlayerItem，不播放实际文件；options与实际取消ID由真实reader接收。
+    func requestPreparedPlayerItem(for expected: LocalPhotoIdentity, options: PHVideoRequestOptions,
+                                   result: @escaping @Sendable (AVPlayerItem?) -> Void) -> LocalPhotoMediaRequest?
+    {
+        preparedVideoRequests += 1
+        return requestPlayerItem(for: expected, options: options, result: result)
+    }
+
     func requestPlayerItem(for _: LocalPhotoIdentity, options: PHVideoRequestOptions,
                            result: @escaping @Sendable (AVPlayerItem?) -> Void) -> LocalPhotoMediaRequest?
     {

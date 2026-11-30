@@ -112,9 +112,18 @@ nonisolated struct LocalPhotoMediaRequest: Sendable {
     /// expected仅普通video，options限定current/Photos；result可在任意线程迟到，nil句柄表示未启动系统请求。
     func requestPlayerItem(for expected: LocalPhotoIdentity, options: PHVideoRequestOptions,
                            result: @escaping @Sendable (AVPlayerItem?) -> Void) -> LocalPhotoMediaRequest?
+    /// Reuse the asynchronously prepared current asset; production must never fetch PHAsset here.
+    func requestPreparedPlayerItem(for expected: LocalPhotoIdentity, options: PHVideoRequestOptions,
+                                   result: @escaping @Sendable (AVPlayerItem?) -> Void) -> LocalPhotoMediaRequest?
 }
 
 extension LocalPhotoMediaRequesting {
+    func requestPreparedPlayerItem(for expected: LocalPhotoIdentity, options: PHVideoRequestOptions,
+                                   result: @escaping @Sendable (AVPlayerItem?) -> Void) -> LocalPhotoMediaRequest?
+    {
+        requestPlayerItem(for: expected, options: options, result: result)
+    }
+
     func cachedObservation(for _: String) -> LocalPhotoMediaObservation? {
         nil
     }
@@ -258,7 +267,7 @@ extension LocalPhotoMediaRequesting {
     func playerItem(for expected: LocalPhotoIdentity, validateContext: @MainActor () throws -> Void) async throws -> AVPlayerItem? {
         try checkContext(validateContext)
         guard expected.mediaKind == .video else { return nil }
-        let observation = currentObservation(expected)
+        let observation = try await freshObservation(expected)
         try checkContext(validateContext)
         guard let before = observation else { return nil }
         let read = PhotoResourceRead<AVPlayerItem>()
@@ -273,7 +282,7 @@ extension LocalPhotoMediaRequesting {
                 let options = PHVideoRequestOptions()
                 options.version = .current
                 options.isNetworkAccessAllowed = true
-                let request = driver.requestPlayerItem(for: before.identity, options: options) { read.finish($0) }
+                let request = driver.requestPreparedPlayerItem(for: before.identity, options: options) { read.finish($0) }
                 if let request {
                     read.install(request.cancel)
                 } else {
@@ -281,7 +290,7 @@ extension LocalPhotoMediaRequesting {
                 }
             }
             try checkContext(validateContext)
-            let after = currentObservation(expected)
+            let after = try await freshObservation(expected)
             try checkContext(validateContext)
             guard after == before else { return nil }
             return value
@@ -621,10 +630,25 @@ nonisolated struct LocalPhotoPreparedMediaObservation: Sendable {
     }
 
     /// 仅当前普通video生成播放项；Photos可能返回AVComposition，调用方不得强制转换为AVURLAsset。
+    func requestPreparedPlayerItem(for expected: LocalPhotoIdentity, options: PHVideoRequestOptions,
+                                   result: @escaping @Sendable (AVPlayerItem?) -> Void) -> LocalPhotoMediaRequest?
+    {
+        guard expected.mediaKind == .video,
+              let asset = observationCache.preparedAsset(for: expected, access: access()),
+              options.version == .current, options.isNetworkAccessAllowed else { return nil }
+        return requestPlayerItem(asset: asset, options: options, result: result)
+    }
+
     func requestPlayerItem(for expected: LocalPhotoIdentity, options: PHVideoRequestOptions,
                            result: @escaping @Sendable (AVPlayerItem?) -> Void) -> LocalPhotoMediaRequest?
     {
         guard expected.mediaKind == .video, let asset = asset(expected), options.version == .current, options.isNetworkAccessAllowed else { return nil }
+        return requestPlayerItem(asset: asset, options: options, result: result)
+    }
+
+    private func requestPlayerItem(asset: PHAsset, options: PHVideoRequestOptions,
+                                   result: @escaping @Sendable (AVPlayerItem?) -> Void) -> LocalPhotoMediaRequest
+    {
         let manager = PHImageManager.default()
         let id = manager.requestPlayerItem(forVideo: asset, options: options) { @Sendable item, info in
             let failed = (info?[PHImageCancelledKey] as? Bool == true) || info?[PHImageErrorKey] != nil

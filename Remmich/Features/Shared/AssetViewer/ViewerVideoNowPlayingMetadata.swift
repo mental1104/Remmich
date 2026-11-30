@@ -29,18 +29,21 @@ nonisolated enum ViewerVideoNowPlayingMetadata {
         return items
     }
 
-    @MainActor static func artwork(from image: UIImage) -> Data? {
-        guard image.size.width.isFinite, image.size.height.isFinite,
+    /// Playback artwork is optional; image decode, rendering and JPEG encoding must not hold up input.
+    @concurrent static func artwork(from image: UIImage) async -> Data? {
+        guard !Task.isCancelled,
+              image.size.width.isFinite, image.size.height.isFinite,
               image.size.width > 0, image.size.height > 0 else { return nil }
         let scale = min(1, 512 / max(image.size.width, image.size.height))
         let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
-        return UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.85) { context in
+        let data = UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.85) { context in
             UIColor.black.setFill()
             context.fill(CGRect(origin: .zero, size: size))
             image.draw(in: CGRect(origin: .zero, size: size))
         }
+        return Task.isCancelled ? nil : data
     }
 }
