@@ -1359,11 +1359,12 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
             return true
         }
 
-        func liveArrivalImages(expectedIDs: Set<String>) -> Int {
-            collection.visibleCells.compactMap { $0 as? TimelineSemanticCollectionCell }.count { cell in
-                guard let id = cell.coverAssetID else { return false }
-                return expectedIDs.contains(id.lowercased()) && cell.coverImage != nil && cell.coverImageAssetID == id
-            }
+        func liveArrivalImages(expectedIDs: Set<String>) -> Set<String> {
+            Set(collection.visibleCells.compactMap { cell -> String? in
+                guard let cell = cell as? TimelineSemanticCollectionCell, let id = cell.coverAssetID,
+                      expectedIDs.contains(id.lowercased()), cell.coverImage != nil, cell.coverImageAssetID == id else { return nil }
+                return id.lowercased()
+            })
         }
 
         /// Calls the same App-owned selection/preview actions as a decoded visible grid cell.

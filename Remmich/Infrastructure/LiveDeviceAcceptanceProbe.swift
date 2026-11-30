@@ -341,8 +341,8 @@
         }
 
         private var revealArrival: ((String) -> Bool)?
-        private var decodedArrivals: ((Set<String>) -> Int)?
-        func arrivalViewport(reveal: @escaping (String) -> Bool, decoded: @escaping (Set<String>) -> Int) {
+        private var decodedArrivals: ((Set<String>) -> Set<String>)?
+        func arrivalViewport(reveal: @escaping (String) -> Bool, decoded: @escaping (Set<String>) -> Set<String>) {
             guard scenario == .arrivals, !finished else { return }
             revealArrival = reveal; decodedArrivals = decoded
         }
@@ -366,9 +366,9 @@
                     let expected = Set(remote.sorted { $0.timelineLocalDate > $1.timelineLocalDate }.prefix(32).map(\.id))
                     let inputURL = URL.documentsDirectory.appendingPathComponent("remmich-cohort-" + run.uuidString + ".json")
                     let inputBytes = try Data(contentsOf: inputURL)
-                    guard inputBytes.count <= 8192 else { throw CancellationError() }
+                    guard inputBytes.count <= 32768 else { throw CancellationError() }
                     let input = try JSONDecoder().decode(CohortInput.self, from: inputBytes)
-                    guard input.run == run, !input.assetIDs.isEmpty, input.assetIDs.count <= 64,
+                    guard input.run == run, !input.assetIDs.isEmpty, input.assetIDs.count <= 512,
                           Set(input.assetIDs).count == input.assetIDs.count else { throw CancellationError() }
                     let cohort = Set(input.assetIDs.map { $0.uuidString.lowercased() })
                     observations["exactCohortExpected"] = cohort.count
@@ -376,11 +376,14 @@
                     observations["serverLatestMonthReturned"] = remote.count
                     observations["recentServerSample"] = expected.count
                     let originalBefore = session.media.probeGridOriginalReadCount
-                    var revealed = false
-                    for attempt in 0 ..< 75 {
+                    var decodedIDs = Set<String>(), deferredIDs = Set<String>()
+                    var target: String?, targetStarted = Date.distantPast
+                    var viewportMoves = 0
+                    let orderedIDs = input.assetIDs.map { $0.uuidString.lowercased() }
+                    for attempt in 0 ..< 110 {
                         try Task.checkCancellation()
                         guard !finished, session.media.scope == scope else { return }
-                        if attempt.isMultiple(of: 15) {
+                        if attempt.isMultiple(of: 22) {
                             await session.libraryIndex.discoverServerUpdates(visibleSummaries: session.photos.bucketSummaries)
                         }
                         let visible = Set(session.photos.semanticAssetsSnapshot().map(\.id))
@@ -388,23 +391,39 @@
                         observations["currentPhotosPageCount"] = visible.count
                         observations["exactCohortInCurrentPhotosPage"] = cohort.intersection(Set(visible.map { $0.lowercased() })).count
                         if !expected.isEmpty, expected.isSubset(of: visible), cohort.isSubset(of: Set(visible.map { $0.lowercased() })) {
-                            if !revealed, let target = input.assetIDs.first?.uuidString.lowercased() {
-                                revealed = revealArrival?(target) == true
+                            let visibleDecoded = decodedArrivals?(cohort) ?? []
+                            decodedIDs.formUnion(visibleDecoded)
+                            if let current = target, !decodedIDs.contains(current), Date().timeIntervalSince(targetStarted) >= 6 {
+                                deferredIDs.insert(current); target = nil
                             }
-                            let decoded = decodedArrivals?(cohort) ?? 0
-                            observations["reportedCohortGridRevealed"] = revealed
-                            observations["reportedCohortVisibleDecodedCells"] = decoded
+                            if target == nil || target.map(decodedIDs.contains) == true {
+                                target = orderedIDs.first { !decodedIDs.contains($0) && !deferredIDs.contains($0) }
+                                if target == nil {
+                                    deferredIDs.removeAll(); target = orderedIDs.first { !decodedIDs.contains($0) }
+                                }
+                                if let target, revealArrival?(target) == true {
+                                    viewportMoves += 1; targetStarted = Date()
+                                }
+                            }
+                            observations["reportedCohortGridRevealed"] = viewportMoves > 0
+                            observations["reportedCohortVisibleDecodedCells"] = visibleDecoded.count
+                            observations["reportedCohortUniqueDecodedCells"] = decodedIDs.count
+                            observations["reportedCohortViewportMoves"] = viewportMoves
                             observations["gridOriginalReaderCalls"] = session.media.probeGridOriginalReadCount - originalBefore
-                            if revealed, decoded > 0 {
+                            if decodedIDs == cohort {
                                 observations["acceptedGenerationOnly"] = false
                                 observations["wholeLibraryArrivalTested"] = false
                                 completeAfterLayout(passed: true); return
                             }
                         }
                         write(state: "waitingForCurrentPagePublication")
-                        try await Task.sleep(for: .seconds(1))
+                        try await Task.sleep(for: .milliseconds(700))
                     }
-                    observations["failure"] = "recentServerMembersMissingFromCurrentPage"; finish(passed: false)
+                    observations["failure"] = "cohortPageOrGridImagesIncomplete"
+                    let unresolved = orderedIDs.filter { !decodedIDs.contains($0) }
+                    let privateURL = URL.documentsDirectory.appendingPathComponent("remmich-arrival-unresolved-" + run.uuidString + ".json")
+                    try JSONEncoder().encode(unresolved).write(to: privateURL, options: .atomic)
+                    finish(passed: false)
                 } catch {
                     observations["failure"] = "arrivalReadOrPublicationFailed"
                     observations["errorDomain"] = (error as NSError).domain

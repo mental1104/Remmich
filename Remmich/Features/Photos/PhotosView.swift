@@ -782,7 +782,7 @@ struct PhotosView: View {
                     if probe.scenario == .arrivals, tabDestination == .photos {
                         libraryRange = .all
                         probe.arrivalViewport(reveal: { id in semanticRuntime.controller?.liveRevealArrival(assetID: id) ?? false },
-                                              decoded: { ids in semanticRuntime.controller?.liveArrivalImages(expectedIDs: ids) ?? 0 })
+                                              decoded: { ids in semanticRuntime.controller?.liveArrivalImages(expectedIDs: ids) ?? [] })
                     } else if probe.scenario == .metadata, tabDestination == .photos {
                         probe.startMetadataSelfcheck()
                     } else if probe.scenario == .cohort, tabDestination == .photos {
