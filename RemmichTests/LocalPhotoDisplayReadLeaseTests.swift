@@ -6,6 +6,57 @@ import Testing
 /// Real namespace SQLite and controller; no private Photos, originals, or external network.
 @Suite("Display read leases survive bounded cache eviction")
 @MainActor struct LocalPhotoDisplayReadLeaseTests {
+    @Test func viewportWarmRestoresAtMost128IdentitiesOfflineIn64ItemBatches() async throws {
+        try await withDisplayLease(count: 641) { f in
+            let cold = Array(f.links.dropFirst(512)), before = f.matches.revision
+            let descriptors = cold.map { MediaRequestDescriptor(assetID: $0.remoteID.uuidString, updatedAt: .distantFuture,
+                                                                derivative: .thumbnail, targetPixels: .init(width: 200, height: 200)) }
+            try await f.matches.warmDisplaySources(descriptors, using: f.manager)
+            for value in cold.prefix(128) {
+                #expect(f.matches.association(assetID: value.remoteID.uuidString, revision: .distantPast) == value)
+            }
+            let excluded = try #require(cold.last)
+            #expect(f.matches.association(assetID: excluded.remoteID.uuidString, revision: .distantPast) == nil)
+            #expect(f.matches.revision == before)
+            #expect(f.http.counts == [0, 0, 0, 0, 0] && f.inventory.enumerations == 0)
+            #if DEBUG
+                #expect(f.matches.displayLookupDiagnostics["batch.storedSourceLookup"] == 2)
+            #endif
+        }
+    }
+
+    @Test func viewportWarmDoesNotInventFallbackFromMissingRowsOrAnotherDisplayVersion() async throws {
+        try await withDisplayLease(count: 0) { f in
+            let version = Date(timeIntervalSince1970: 100), absent = UUID()
+            let fact = LocalPhotoDisplaySourceFact(assetID: displayLeaseServerOnlyID, displayRevision: version,
+                                                   observedAt: .now, access: .full)
+            _ = try await f.store.saveSourceFact(fact, scope: f.scope, permit: LocalMediaSavePermit())
+            func descriptor(_ id: UUID, _ revision: Date) -> MediaRequestDescriptor {
+                .init(assetID: id.uuidString, updatedAt: revision, derivative: .thumbnail, targetPixels: .init(width: 200, height: 200))
+            }
+            try await f.matches.warmDisplaySources([descriptor(absent, version), descriptor(fact.assetID, version.addingTimeInterval(1))], using: f.manager)
+            #expect(!f.matches.permitsImmichFallback(assetID: absent.uuidString, revision: version))
+            #expect(!f.matches.permitsImmichFallback(assetID: fact.assetID.uuidString, revision: version))
+            try await f.matches.warmDisplaySources([descriptor(fact.assetID, version)], using: f.manager)
+            #expect(f.matches.permitsImmichFallback(assetID: fact.assetID.uuidString, revision: version))
+            #expect(!f.matches.hasLocalPhotoIdentity(assetID: fact.assetID, revision: version))
+            #expect(f.http.counts == [0, 0, 0, 0, 0] && f.inventory.enumerations == 0)
+        }
+    }
+
+    @Test func cancelledViewportWarmCannotPublishColdIdentities() async throws {
+        try await withDisplayLease(count: 513) { f in
+            let value = try #require(f.links.last)
+            let descriptor = MediaRequestDescriptor(assetID: value.remoteID.uuidString, updatedAt: .distantPast,
+                                                    derivative: .thumbnail, targetPixels: .init(width: 200, height: 200))
+            let task = Task { @MainActor in try await f.matches.warmDisplaySources([descriptor], using: f.manager) }
+            task.cancel()
+            await #expect(throws: CancellationError.self) { try await task.value }
+            #expect(f.matches.association(assetID: value.remoteID.uuidString, revision: .distantPast) == nil)
+            #expect(f.http.counts == [0, 0, 0, 0, 0])
+        }
+    }
+
     @Test func coldKnownIdentityLoadsOfflineWithoutPublishingEveryHotFill() async throws {
         try await withDisplayLease(count: 513) { f in
             let value = try #require(f.links.last), before = f.matches.revision

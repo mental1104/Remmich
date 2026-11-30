@@ -1365,6 +1365,64 @@ nonisolated struct LocalPhotoDisplayReadLease: Sendable {
     }
 
     /// 旧版备份事实不包含浏览关联时，只恢复屏幕需要的资产；不扫描或重排整份备份队列。
+    /// Metadata-only viewport warming. The same persisted proofs and revocation epochs used
+    /// by visible reads apply; a missing row never grants an Immich fallback or starts HTTP.
+    func warmDisplaySources(_ descriptors: [MediaRequestDescriptor], using manager: LibraryManagementController) async throws {
+        guard requiresConfirmedPhotoSource, sourcePolicyReady, enabled, self.manager === manager,
+              let scope, managerGeneration == manager.generation,
+              inventory.authorization == .full || inventory.authorization == .limited,
+              displayAssociationsAccess == inventory.authorization else { return }
+        let owner = manager.generation, run = generation, permission = inventory.authorization
+        let lookupEpoch = displayIndexEpoch, negativeEpoch = fallbackDecisionEpoch
+        let validateContext: @MainActor () throws -> Void = {
+            try self.validate(manager, owner: owner, scope: scope, run: run, expectedAccess: permission, requireOnline: false)
+            guard self.sourcePolicyReady, self.displayIndexEpoch == lookupEpoch, self.fallbackDecisionEpoch == negativeEpoch else {
+                throw LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed
+            }
+        }
+        try validateContext()
+        var revisions: [UUID: Date] = [:], ids: [UUID] = []
+        for descriptor in descriptors.prefix(128) where descriptor.derivative == .thumbnail {
+            guard let id = UUID(uuidString: descriptor.assetID), revisions[id] == nil,
+                  !rejectedDisplayAssociationIDs.contains(id),
+                  association(assetID: descriptor.assetID, revision: descriptor.updatedAt) == nil,
+                  !permitsImmichFallback(assetID: descriptor.assetID, revision: descriptor.updatedAt) else { continue }
+            revisions[id] = descriptor.updatedAt; ids.append(id)
+        }
+        for start in stride(from: 0, to: ids.count, by: 64) {
+            try validateContext()
+            let batch = Array(ids[start ..< min(start + 64, ids.count)]), expected = Set(batch)
+            let rows = try await displayPersistence.lookup(remoteIDs: batch, scope: scope, access: permission)
+            try validateContext()
+            guard rows.count <= batch.count, Set(rows.map(\.remoteID)).count == rows.count,
+                  rows.allSatisfy({ expected.contains($0.remoteID) }) else { throw LocalMediaMetadataError.invalidBatch }
+            var newlyKnown = false
+            for row in rows where !rejectedDisplayAssociationIDs.contains(row.remoteID) {
+                newlyKnown = cacheDisplayAssociation(row) || newlyKnown
+                traceDisplayLookup("batch.restoredPhotosAssociation")
+            }
+            // Hot-cache fills of already known identities must not rebuild every visible cell.
+            if newlyKnown {
+                revision += 1
+            }
+            let negatives = batch.filter { !hasPositivePhotoIdentity($0) }
+            if !negatives.isEmpty {
+                let facts = try await displayPersistence.lookupSourceFacts(assetIDs: negatives, scope: scope, access: permission)
+                try validateContext()
+                let allowed = Set(negatives)
+                guard facts.count <= negatives.count, Set(facts.map(\.assetID)).count == facts.count,
+                      facts.allSatisfy({ allowed.contains($0.assetID) }) else { throw LocalMediaMetadataError.invalidBatch }
+                for fact in facts where fact.access == permission && fact.displayRevision == revisions[fact.assetID]
+                    && !hasPositivePhotoIdentity(fact.assetID) && !declaredPhotoIdentityIDs.contains(fact.assetID)
+                {
+                    cacheImmichUnlinked(fact)
+                    traceDisplayLookup("batch.restoredImmichSourceFact")
+                }
+            }
+            traceDisplayLookup("batch.storedSourceLookup")
+        }
+    }
+
     func resolveDisplayAssociation(assetID: String, revision: Date, using manager: LibraryManagementController) async throws -> LocalMediaAssociation? {
         if requiresConfirmedPhotoSource {
             guard sourcePolicyReady, enabled, self.manager === manager, let scope,

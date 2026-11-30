@@ -1498,20 +1498,33 @@ final class MediaLibraryController {
         let preloadGeneration = residencyPreloadGeneration
         activeResidencyPreloadGeneration = preloadGeneration
 
-        let work = Self.preloadAssets(in: plan).compactMap { asset -> (MediaRequestDescriptor, ImageRequest)? in
-            let descriptor = Self.thumbnailDescriptor(for: asset, targetPixels: targetPixels)
-            guard let request = imageRequest(for: descriptor, priority: .low, isSpeculative: true) else { return nil }
-            return (descriptor, request)
-        }
+        let assets = Self.preloadAssets(in: plan)
+        var seen = Set<String>()
+        let warmDescriptors = Array((plan.viewportAssets + plan.prefetchAssets).lazy
+            .filter { seen.insert($0.id).inserted }.prefix(128))
+            .map { Self.thumbnailDescriptor(for: $0, targetPixels: targetPixels) }
         let pipeline = pipeline
         let residency = timelineResidency
         let scopeGeneration = residencyScopeGeneration
+        let expectedScope = scope
         let startedAt = Date()
-        Self.logger.info(
-            "Timeline preload started generation=\(preloadGeneration) requested=\(work.count) targetWidth=\(targetPixels.width) targetHeight=\(targetPixels.height)"
-        )
         residencyLoadTask = Task { [weak self] in
             await residency.updatePlan(plan, scopeGeneration: scopeGeneration)
+            guard let self, !Task.isCancelled, scope == expectedScope,
+                  activeResidencyPreloadGeneration == preloadGeneration, residencyScopeGeneration == scopeGeneration else { return }
+            // Read only bounded persisted source metadata before creating speculative media
+            // requests. Real Photos/current-source validation still runs for every image.
+            try? await localMediaMatches.warmDisplaySources(Array(warmDescriptors), using: management)
+            guard !Task.isCancelled, scope == expectedScope,
+                  activeResidencyPreloadGeneration == preloadGeneration, residencyScopeGeneration == scopeGeneration else { return }
+            let work = assets.compactMap { asset -> (MediaRequestDescriptor, ImageRequest)? in
+                let descriptor = Self.thumbnailDescriptor(for: asset, targetPixels: targetPixels)
+                guard let request = imageRequest(for: descriptor, priority: .low, isSpeculative: true) else { return nil }
+                return (descriptor, request)
+            }
+            Self.logger.info(
+                "Timeline preload started generation=\(preloadGeneration) requested=\(work.count) targetWidth=\(targetPixels.width) targetHeight=\(targetPixels.height)"
+            )
             let summary: PreloadSummary = if let pipeline, !Task.isCancelled {
                 await Self.preload(
                     work,
@@ -1522,8 +1535,7 @@ final class MediaLibraryController {
             } else {
                 .cancelled(requested: work.count)
             }
-            guard let self,
-                  activeResidencyPreloadGeneration == preloadGeneration
+            guard activeResidencyPreloadGeneration == preloadGeneration
             else { return }
             let residencyEntries = await residency.count
             let residencyDecodedBytes = await residency.byteCount
