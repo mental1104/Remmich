@@ -180,13 +180,13 @@ final nonisolated class LibraryMutationClient: Sendable {
     private let session: URLSession
     private let identitySyncScope: MediaAccountScope?
     private let identitySyncDirectory: URL?
-    /// Debug真机通过隔离故障检查后才启用；正常发行版本默认启用同一实现。
+    /// 隔离故障检查与真机冷恢复通过后，两端正常启动默认启用同一实现。
     static var incrementalMetadataEnabled: Bool {
         #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-remmich-enable-metadata-incremental") {
                 UserDefaults.standard.set(true, forKey: "remmich.incremental-metadata-v1")
             }
-            return UserDefaults.standard.bool(forKey: "remmich.incremental-metadata-v1")
+            return UserDefaults.standard.object(forKey: "remmich.incremental-metadata-v1") as? Bool ?? true
         #else
             true
         #endif
