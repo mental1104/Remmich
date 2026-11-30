@@ -212,7 +212,8 @@ final nonisolated class LibraryMutationClient: Sendable {
     }
 
     init(apiURL: URL, token: String, userID: String, configuration: URLSessionConfiguration = .ephemeral,
-         identitySyncScope: MediaAccountScope? = nil)
+         identitySyncScope: MediaAccountScope? = nil, metadataIncrementalEnabled: Bool? = nil,
+         identitySyncDirectory: URL? = nil)
     {
         self.apiURL = apiURL
         self.token = token

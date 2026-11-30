@@ -18,6 +18,7 @@ nonisolated struct LocalPhotoDisplayMetadataSnapshot: Equatable, Sendable {
     let receipt: LocalPhotoDisplayStreamReceipt
     /// 已原子接受的累计事件数量；本轮增量receipt仍保留真实流计数。
     var acceptedEventCount: Int?
+    var pendingServerAcknowledgement = false
 }
 
 nonisolated struct LocalPhotoDisplayLocalWork: Codable, Equatable, Sendable {
