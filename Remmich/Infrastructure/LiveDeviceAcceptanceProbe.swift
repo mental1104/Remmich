@@ -377,10 +377,12 @@
                     observations["recentServerSample"] = expected.count
                     let originalBefore = session.media.probeGridOriginalReadCount
                     var revealed = false
-                    for _ in 0 ..< 75 {
+                    for attempt in 0 ..< 75 {
                         try Task.checkCancellation()
                         guard !finished, session.media.scope == scope else { return }
-                        await session.libraryIndex.discoverServerUpdates(visibleSummaries: session.photos.bucketSummaries)
+                        if attempt.isMultiple(of: 15) {
+                            await session.libraryIndex.discoverServerUpdates(visibleSummaries: session.photos.bucketSummaries)
+                        }
                         let visible = Set(session.photos.semanticAssetsSnapshot().map(\.id))
                         observations["recentSampleInCurrentPhotosPage"] = expected.intersection(visible).count
                         observations["currentPhotosPageCount"] = visible.count
