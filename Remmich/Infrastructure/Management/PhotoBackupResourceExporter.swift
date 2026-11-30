@@ -52,6 +52,36 @@ nonisolated struct PhotoBackupExportError: Error, Sendable {
 @MainActor struct PhotoKitBackupResourceExporter: PhotoBackupResourceExporting {
     private let rawJPEGReader: any PhotoBackupRawJPEGResourceReading
 
+    #if DEBUG
+        /// Explicit run-bound device inspection: public resource metadata only.
+        /// No Photos object, identifier, filename, path or media byte leaves this worker.
+        @concurrent static func inspectFailedResourceShapes(_ jobs: [PhotoBackupJob]) async throws -> [String: Int] {
+            let permission = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            guard permission == .authorized || permission == .limited else { throw PhotoBackupExportError(reason: .permission) }
+            var counts: [String: Int] = [:]
+            for job in jobs where job.stage == .failed {
+                try Task.checkCancellation()
+                let prefix = "\(job.failure?.rawValue ?? "unknown")|\(job.source.kind.rawValue)"
+                guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [job.source.localID], options: LocalPhotoExplicitAssetQuery.options()).firstObject else {
+                    counts[prefix + "|sourceMissing", default: 0] += 1
+                    continue
+                }
+                let resources = PHAssetResource.assetResources(for: asset)
+                let types = resources.map { String($0.type.rawValue) }.sorted().joined(separator: ",")
+                let primaryType: PHAssetResourceType = job.source.kind == .video ? .video : .photo
+                let primaryCount = resources.count { $0.type == primaryType }
+                let motionCount = resources.count { $0.type == .pairedVideo }
+                let alternateCount = resources.count { $0.type == .alternatePhoto }
+                let current = source(for: asset) == job.source
+                let shape = prefix + "|types=" + types + "|primary=\(primaryCount)|motion=\(motionCount)|alternate=\(alternateCount)|current=\(current)"
+                counts[shape, default: 0] += 1
+            }
+            try Task.checkCancellation()
+            guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == permission else { throw PhotoBackupExportError(reason: .permission) }
+            return counts
+        }
+    #endif
+
     /// 默认真实公开PhotoKit；隔离测试仅注入系统观察/读取端口，不替换资源选择、导出或Worker。
     init(rawJPEGReader: any PhotoBackupRawJPEGResourceReading = PhotoKitBackupRawJPEGResourceReader()) {
         self.rawJPEGReader = rawJPEGReader

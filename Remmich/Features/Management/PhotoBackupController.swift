@@ -142,6 +142,9 @@ import Photos
     @ObservationIgnored private var nativeChangedCount = 0
     @ObservationIgnored private var nativeAutomaticCycleCount = 0
     @ObservationIgnored private var nativeIdleCycleCount = 0
+    #if DEBUG
+        @ObservationIgnored private var resourceInspectionOwner: UUID?
+    #endif
     @ObservationIgnored private var automaticTask: Task<Void, Never>?
     @ObservationIgnored private weak var automaticManager: LibraryManagementController?
     @ObservationIgnored private var automaticManagerGeneration: UUID?
@@ -1597,6 +1600,22 @@ extension PhotoBackupController {
                     try validateAutomatic(manager, owner: owner, scope: scope, epoch: epoch, authorization: authorization)
                     let saved = try await store.loadPhotoBackups(scope: scope)
                     try validateAutomatic(manager, owner: owner, scope: scope, epoch: epoch, authorization: authorization)
+                    #if DEBUG
+                        if resourceInspectionOwner != owner,
+                           let flag = ProcessInfo.processInfo.arguments.firstIndex(of: "-remmich-inspect-backup-run"),
+                           ProcessInfo.processInfo.arguments.indices.contains(flag + 1),
+                           let inspectionRun = UUID(uuidString: ProcessInfo.processInfo.arguments[flag + 1])
+                        {
+                            resourceInspectionOwner = owner
+                            let shapes = try await PhotoKitBackupResourceExporter.inspectFailedResourceShapes(saved.jobs)
+                            try validateAutomatic(manager, owner: owner, scope: scope, epoch: epoch, authorization: authorization)
+                            let report: [String: Any] = ["version": 1, "run": inspectionRun.uuidString,
+                                                         "recordedAt": Date().timeIntervalSince1970,
+                                                         "metadataOnly": true, "originalsRead": 0, "resourceShapes": shapes]
+                            let data = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
+                            try data.write(to: URL.documentsDirectory.appendingPathComponent("remmich-backup-resource-inspection.json"), options: .atomic)
+                        }
+                    #endif
                     guard !running, !configuringAutomatic else { return }
                     guard saved.scanSource == .nativeLibrary, saved.nativeForegroundBackupEnabled == true else {
                         nativeForegroundBackupEnabled = false
