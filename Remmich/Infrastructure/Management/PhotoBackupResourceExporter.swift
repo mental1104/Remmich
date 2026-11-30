@@ -13,11 +13,15 @@ nonisolated struct PhotoBackupResources: Sendable {
     let modified: Date
     let favorite: Bool
     let jpeg: File?
+    let originalImagePair: PhotoBackupRawJPEGSource?
 
     /// rawJPEG时primary明确是RAW、jpeg是第二份原始图；旧媒体缺省nil，不挤占Live Photo motion字段。
-    init(directory: URL, primary: File, motion: File?, created: Date, modified: Date, favorite: Bool, jpeg: File? = nil) {
+    init(directory: URL, primary: File, motion: File?, created: Date, modified: Date, favorite: Bool, jpeg: File? = nil,
+         originalImagePair: PhotoBackupRawJPEGSource? = nil)
+    {
         self.directory = directory; self.primary = primary; self.motion = motion
         self.created = created; self.modified = modified; self.favorite = favorite; self.jpeg = jpeg
+        self.originalImagePair = originalImagePair
     }
 }
 
@@ -106,13 +110,20 @@ nonisolated struct PhotoBackupExportError: Error, Sendable {
             throw PhotoBackupExportError(reason: .sourceMissing)
         }
         try validate(asset, against: source)
+        if source.kind == .photo, let pair = try? Self.rawJPEGSource(for: asset) {
+            // Keep the old task/source identity; a temporary physical-resource source
+            // uses the existing complete RAW/JPEG exporter and fresh observations.
+            return try await exportRawJPEG(.init(localID: source.localID, modifiedAt: source.modifiedAt,
+                                                 kind: .rawJPEG, rawJPEG: pair), allowCloud: allowCloud)
+        }
         let resources = PHAssetResource.assetResources(for: asset)
         let primaryType: PHAssetResourceType = source.kind == .video ? .video : .photo
         let primaries = resources.filter { $0.type == primaryType }
         let motions = resources.filter { $0.type == .pairedVideo }
         guard !resources.contains(where: { $0.type == .alternatePhoto }), primaries.count == 1,
-              source.kind == .livePhoto ? motions.count == 1 : motions.isEmpty,
+              source.kind == .livePhoto ? motions.count == 1 : (source.kind == .photo ? motions.count <= 1 : motions.isEmpty),
               let primary = primaries.first else { throw PhotoBackupExportError(reason: .unsupportedResources) }
+        let originalSignatures = Self.originalResourceSignatures(primaries + motions)
         let directory = FileManager.default.temporaryDirectory.appending(path: "RemmichBackup-\(UUID())", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         do {
@@ -128,6 +139,10 @@ nonisolated struct PhotoBackupExportError: Error, Sendable {
                 throw PhotoBackupExportError(reason: .sourceMissing)
             }
             try validate(current, against: source)
+            let currentOriginals = PHAssetResource.assetResources(for: current).filter { $0.type == primaryType || $0.type == .pairedVideo }
+            guard originalSignatures == Self.originalResourceSignatures(currentOriginals) else {
+                throw PhotoBackupExportError(reason: .sourceChanged)
+            }
             let created = asset.creationDate ?? asset.modificationDate ?? Date()
             return .init(directory: directory, primary: file, motion: motion, created: created,
                          modified: asset.modificationDate ?? created, favorite: asset.isFavorite)
@@ -135,6 +150,34 @@ nonisolated struct PhotoBackupExportError: Error, Sendable {
             try? FileManager.default.removeItem(at: directory)
             throw error
         }
+    }
+
+    /// Worker-local comparison only; this description is never logged or persisted.
+    private nonisolated static func originalResourceSignatures(_ resources: [PHAssetResource]) -> [String] {
+        resources.map { "\($0.type.rawValue)|\($0.uniformTypeIdentifier)|\($0.originalFilename)|\($0.pixelWidth)|\($0.pixelHeight)" }.sorted()
+    }
+
+    /// Rechecks only pre-upload failures from the old still-only selector. The returned
+    /// source remains a photo; only its original pair becomes newly supported.
+    @concurrent static func recoverableOriginalPairs(_ jobs: [PhotoBackupJob]) async throws -> Set<PhotoBackupSource> {
+        let permission = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard permission == .authorized || permission == .limited else { throw PhotoBackupExportError(reason: .permission) }
+        var result = Set<PhotoBackupSource>()
+        for job in jobs where job.isUnwrittenResourceRejection {
+            try Task.checkCancellation()
+            guard let modified = job.source.modifiedAt, modified.timeIntervalSince1970.isFinite,
+                  let asset = PHAsset.fetchAssets(withLocalIdentifiers: [job.source.localID], options: LocalPhotoExplicitAssetQuery.options()).firstObject,
+                  asset.mediaType == .image, !asset.mediaSubtypes.contains(.photoLive),
+                  asset.modificationDate == job.source.modifiedAt else { continue }
+            let resources = PHAssetResource.assetResources(for: asset)
+            let motionPair = resources.count == 2 && resources.count(where: { $0.type == .photo }) == 1
+                && resources.count(where: { $0.type == .pairedVideo }) == 1
+            guard motionPair || (try? rawJPEGSource(for: asset)) != nil else { continue }
+            result.insert(job.source)
+        }
+        try Task.checkCancellation()
+        guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == permission else { throw PhotoBackupExportError(reason: .permission) }
+        return result
     }
 
     /// 扫描只读取公开资源描述；仅明确无调整双原图升级source类型，其他复杂形状仍走原有明确拒绝路径。
@@ -178,7 +221,7 @@ nonisolated struct PhotoBackupExportError: Error, Sendable {
             guard try rawJPEGReader.observe(source) == before else { throw PhotoBackupExportError(reason: .sourceChanged) }
             return .init(directory: directory, primary: .init(file: raw, name: pair.raw.originalFilename), motion: nil,
                          created: before.created, modified: before.modified, favorite: before.favorite,
-                         jpeg: .init(file: jpeg, name: pair.jpeg.originalFilename))
+                         jpeg: .init(file: jpeg, name: pair.jpeg.originalFilename), originalImagePair: pair)
         } catch { try? FileManager.default.removeItem(at: directory); throw error }
     }
 

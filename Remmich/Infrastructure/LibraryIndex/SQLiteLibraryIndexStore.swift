@@ -210,7 +210,7 @@ actor SQLiteLibraryIndexStore: LibraryIndexStoring, AlbumCatalogStoring, Partner
         let db = try photoBackupDatabase(scope: scope)
         try db.transaction {
             guard let header = try photoBackupHeader(scope: scope, database: db),
-                  job.source.kind != .rawJPEG || [3, 4, 5].contains(header.version),
+                  !job.requiresImagePair || [3, 4, 5].contains(header.version),
                   let saved = try db.queryOne("SELECT job_id,stage,payload FROM main.photo_backup_jobs WHERE scope=? AND job_id=?",
                                               [.text(scope.cacheNamespace), .text(job.id.uuidString)], map: Self.decodePhotoBackupJob),
                   saved.source == job.source else { throw PhotoBackupStateError.invalidTransition }
@@ -232,7 +232,7 @@ actor SQLiteLibraryIndexStore: LibraryIndexStoring, AlbumCatalogStoring, Partner
                 guard let saved = try db.queryOne("SELECT job_id,stage,payload FROM photo_backup_jobs WHERE scope=? AND job_id=?",
                                                   [.text(scope.cacheNamespace), .text(expected.id.uuidString)], map: Self.decodePhotoBackupJob),
                     saved.source == expected.source, saved.stage == .queued,
-                    saved.source.kind != .rawJPEG || [3, 4, 5].contains(header.version) else { throw PhotoBackupStateError.invalidTransition }
+                    !saved.requiresImagePair || [3, 4, 5].contains(header.version) else { throw PhotoBackupStateError.invalidTransition }
                 var matched = saved
                 try matched.confirmExistingMatch()
                 try matched.validate()

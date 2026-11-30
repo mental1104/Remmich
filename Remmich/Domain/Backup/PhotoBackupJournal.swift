@@ -72,6 +72,35 @@ nonisolated struct PhotoBackupJob: Codable, Identifiable, Sendable {
     private(set) var failure: PhotoBackupFailure?
     private(set) var rawReceipt: PhotoBackupImageReceipt?
     private(set) var jpegReceipt: PhotoBackupImageReceipt?
+    /// Photos may present a Live original as a still. This records the observed original
+    /// group without changing its display identity or replacing its immutable source.
+    private(set) var hasOriginalPairedVideo: Bool?
+    private(set) var originalImagePair: PhotoBackupRawJPEGSource?
+
+    var requiresMotion: Bool {
+        source.kind == .livePhoto || hasOriginalPairedVideo == true
+    }
+
+    var imagePair: PhotoBackupRawJPEGSource? {
+        originalImagePair ?? source.rawJPEG
+    }
+
+    var requiresImagePair: Bool {
+        source.kind == .rawJPEG || originalImagePair != nil
+    }
+
+    var completedPhysicalSource: PhotoBackupSource? {
+        guard stage == .completed, source.kind == .photo, let originalImagePair else { return nil }
+        return .init(localID: source.localID, modifiedAt: source.modifiedAt, kind: .rawJPEG, rawJPEG: originalImagePair)
+    }
+
+    /// Only the old pre-upload resource rejection can receive a narrowly scoped recheck.
+    /// Network/unknown/partial receipts, user cancellation and attempted recovery are excluded.
+    var isUnwrittenResourceRejection: Bool {
+        stage == .failed && failure == .unsupportedResources && source.kind == .photo
+            && attempts > 0 && hasOriginalPairedVideo == nil && originalImagePair == nil && primaryAssetID == nil && motionAssetID == nil
+            && primaryChecksum == nil && rawReceipt == nil && jpegReceipt == nil
+    }
 
     /// source为用户明确选中的当前版本；id为本地任务身份，不作为服务端资产ID使用。
     init(source: PhotoBackupSource, id: UUID = UUID()) {
@@ -84,8 +113,14 @@ nonisolated struct PhotoBackupJob: Codable, Identifiable, Sendable {
 
     /// 只验证当前任务的持久化不变量，供单项检查点使用；不把回执存在等同于已完成服务器验证。
     func validate() throws {
-        if source.kind == .rawJPEG {
-            guard let pair = source.rawJPEG, let modified = source.modifiedAt, modified.timeIntervalSince1970.isFinite,
+        guard hasOriginalPairedVideo == nil || (hasOriginalPairedVideo == true && source.kind == .photo) else {
+            throw PhotoBackupStateError.invalidJournal
+        }
+        if originalImagePair != nil, source.kind != .photo || requiresMotion {
+            throw PhotoBackupStateError.invalidJournal
+        }
+        if requiresImagePair {
+            guard let pair = imagePair, let modified = source.modifiedAt, modified.timeIntervalSince1970.isFinite,
                   primaryAssetID == nil, primaryChecksum == nil, motionAssetID == nil else { throw PhotoBackupStateError.invalidJournal }
             try pair.validate(); try rawReceipt?.validate(); try jpegReceipt?.validate()
             guard stage != .completed || (rawReceipt != nil && jpegReceipt != nil && rawReceipt?.assetID != jpegReceipt?.assetID && rawReceipt?.checksum != jpegReceipt?.checksum)
@@ -97,8 +132,8 @@ nonisolated struct PhotoBackupJob: Codable, Identifiable, Sendable {
             guard primaryAssetID != nil, let bytes = Data(base64Encoded: primaryChecksum), bytes.count == 20, bytes.base64EncodedString() == primaryChecksum else { throw PhotoBackupStateError.invalidJournal }
         }
         guard !source.localID.isEmpty, attempts >= 0,
-              motionAssetID == nil || source.kind == .livePhoto,
-              stage != .completed || source.kind == .rawJPEG || (primaryAssetID != nil && (source.kind != .livePhoto || motionAssetID != nil))
+              motionAssetID == nil || requiresMotion,
+              stage != .completed || requiresImagePair || (primaryAssetID != nil && (!requiresMotion || motionAssetID != nil))
         else { throw PhotoBackupStateError.invalidJournal }
     }
 
@@ -111,21 +146,31 @@ nonisolated struct PhotoBackupJob: Codable, Identifiable, Sendable {
     }
 
     /// 导出已完整验证当前源；Live Photo先传动态资源，其他类型直接传原始主体。
-    mutating func exported() throws {
-        guard stage == .exporting else { throw PhotoBackupStateError.invalidTransition }
-        stage = source.kind == .livePhoto ? .uploadingMotion : .uploadingPrimary
+    mutating func exported(hasOriginalPairedVideo: Bool = false, originalImagePair: PhotoBackupRawJPEGSource? = nil) throws {
+        guard stage == .exporting, !hasOriginalPairedVideo || source.kind == .photo,
+              self.hasOriginalPairedVideo != true || hasOriginalPairedVideo,
+              originalImagePair == nil || (source.kind == .photo && !hasOriginalPairedVideo),
+              self.originalImagePair == nil || self.originalImagePair == originalImagePair else { throw PhotoBackupStateError.invalidTransition }
+        try originalImagePair?.validate()
+        if hasOriginalPairedVideo {
+            self.hasOriginalPairedVideo = true
+        }
+        if let originalImagePair {
+            self.originalImagePair = originalImagePair
+        }
+        stage = requiresMotion ? .uploadingMotion : .uploadingPrimary
     }
 
     /// assetID为服务器已确认的动态资源；持久化后才允许提交引用它的静态帧。
     mutating func recordMotion(_ assetID: UUID) throws {
-        guard source.kind == .livePhoto, stage == .uploadingMotion else { throw PhotoBackupStateError.invalidTransition }
+        guard requiresMotion, stage == .uploadingMotion else { throw PhotoBackupStateError.invalidTransition }
         motionAssetID = assetID
         stage = .uploadingPrimary
     }
 
     /// assetID/duplicate为主体回执，checksum可附本次实际字节SHA1；nil保留旧调用兼容，尚不代表Live配对已核对。
     mutating func recordPrimary(_ assetID: UUID, duplicate: Bool, checksum: String? = nil) throws {
-        guard source.kind != .rawJPEG, stage == .uploadingPrimary, source.kind != .livePhoto || motionAssetID != nil else { throw PhotoBackupStateError.invalidTransition }
+        guard !requiresImagePair, stage == .uploadingPrimary, !requiresMotion || motionAssetID != nil else { throw PhotoBackupStateError.invalidTransition }
         primaryAssetID = assetID
         primaryChecksum = checksum
         primaryWasDuplicate = duplicate
@@ -134,8 +179,8 @@ nonisolated struct PhotoBackupJob: Codable, Identifiable, Sendable {
 
     /// 调用者已通过真实上传回执及必要的静态帧关联读取确认完整性；单独动态资源永不算完成。
     mutating func confirmVerifiedReceipt() throws {
-        guard source.kind != .rawJPEG, stage == .verifying, primaryAssetID != nil,
-              source.kind != .livePhoto || motionAssetID != nil else { throw PhotoBackupStateError.invalidTransition }
+        guard !requiresImagePair, stage == .verifying, primaryAssetID != nil,
+              !requiresMotion || motionAssetID != nil else { throw PhotoBackupStateError.invalidTransition }
         stage = .completed
         failure = nil
     }
@@ -148,7 +193,7 @@ nonisolated struct PhotoBackupJob: Codable, Identifiable, Sendable {
 
     /// receipt已由本轮完整文件与fresh远端信息核对；逐份落盘，重试仍须重导出和查重，旧回执不是跳过依据。
     mutating func recordImage(_ receipt: PhotoBackupImageReceipt, role: PhotoBackupImageRole) throws {
-        guard source.kind == .rawJPEG, stage == .uploadingPrimary else { throw PhotoBackupStateError.invalidTransition }
+        guard requiresImagePair, stage == .uploadingPrimary else { throw PhotoBackupStateError.invalidTransition }
         try receipt.validate()
         if role == .raw {
             rawReceipt = receipt
@@ -159,7 +204,7 @@ nonisolated struct PhotoBackupJob: Codable, Identifiable, Sendable {
 
     /// 本轮两份都已重新确认后进入最终核对；旧的部分回执不能通过此方法直接变成完成。
     mutating func imagesUploaded() throws {
-        guard source.kind == .rawJPEG, stage == .uploadingPrimary, rawReceipt != nil, jpegReceipt != nil else {
+        guard requiresImagePair, stage == .uploadingPrimary, rawReceipt != nil, jpegReceipt != nil else {
             throw PhotoBackupStateError.invalidTransition
         }
         stage = .verifying
@@ -167,7 +212,7 @@ nonisolated struct PhotoBackupJob: Codable, Identifiable, Sendable {
 
     /// 调用者完成两份独立fresh回读；要求不同远端资产，双原图作为一个完整逻辑任务计数。
     mutating func confirmVerifiedImages() throws {
-        guard source.kind == .rawJPEG, stage == .verifying, let rawReceipt, let jpegReceipt,
+        guard requiresImagePair, stage == .verifying, let rawReceipt, let jpegReceipt,
               rawReceipt.assetID != jpegReceipt.assetID, rawReceipt.checksum != jpegReceipt.checksum
         else {
             throw PhotoBackupStateError.invalidTransition
@@ -441,7 +486,7 @@ nonisolated struct PhotoBackupJournal: Codable, Sendable {
         else { throw PhotoBackupStateError.invalidTransition }
         let eligible = Set(scan.sources)
         let blockedIDs = PhotoBackupUnattemptedSummary(jobs: jobs).blockedLocalIDs
-        let existing = Set(jobs.map(\.source))
+        let existing = Set(jobs.map(\.source) + jobs.compactMap(\.completedPhysicalSource))
         for index in jobs.indices where jobs[index].stage == .queued || jobs[index].stage == .paused {
             let job = jobs[index]
             if !eligible.contains(job.source) {
@@ -486,7 +531,7 @@ nonisolated struct PhotoBackupJournal: Codable, Sendable {
     {
         try validate(namespace: namespace)
         guard !jobs.contains(where: \.stage.isInFlight) else { throw PhotoBackupStateError.invalidTransition }
-        let existing = Set(jobs.map(\.source))
+        let existing = Set(jobs.map(\.source) + jobs.compactMap(\.completedPhysicalSource))
         let preservesNativeConsent = version == 5 && scanSource == .nativeLibrary
         version = preservesNativeConsent ? 5 : 4; rawJPEGVersion = 1; scanSource = .nativeLibrary
         if !preservesNativeConsent {
@@ -512,7 +557,7 @@ nonisolated struct PhotoBackupJournal: Codable, Sendable {
               !jobs.contains(where: \.stage.isInFlight) else { throw PhotoBackupStateError.invalidTransition }
         let summary = PhotoBackupUnattemptedSummary(jobs: jobs)
         let candidates = Set(scan.sources.filter { !deferredSources.contains($0) && !summary.blockedLocalIDs.contains($0.localID) })
-        let existing = Set(jobs.map(\.source))
+        let existing = Set(jobs.map(\.source) + jobs.compactMap(\.completedPhysicalSource))
         for index in jobs.indices {
             let job = jobs[index]
             if candidates.contains(job.source), summary.eligibleJobIDs.contains(job.id) {
@@ -525,6 +570,27 @@ nonisolated struct PhotoBackupJournal: Codable, Sendable {
         jobs.append(contentsOf: additions.map { PhotoBackupJob(source: $0) })
         try validate(namespace: namespace)
         return additions.count
+    }
+
+    /// A fresh public-resource check may recheck only an old pre-upload unsupported pair.
+    /// Existing consent, unchanged source and unique history are required; all receipts,
+    /// IDs and attempt counters are retained. No network/unknown/cancelled work is revived.
+    mutating func recheckUnwrittenOriginalPairs(_ confirmed: Set<PhotoBackupSource>) throws -> Set<UUID> {
+        try validate(namespace: namespace)
+        guard version == 5, scanSource == .nativeLibrary, nativeForegroundBackupEnabled == true,
+              !jobs.contains(where: \.stage.isInFlight) else { throw PhotoBackupStateError.invalidTransition }
+        let histories = Dictionary(grouping: jobs, by: { $0.source.localID })
+        var ids = Set<UUID>()
+        for index in jobs.indices {
+            let job = jobs[index]
+            guard job.isUnwrittenResourceRejection, confirmed.contains(job.source),
+                  let modified = job.source.modifiedAt, modified.timeIntervalSince1970.isFinite,
+                  histories[job.source.localID]?.count == 1 else { continue }
+            jobs[index].queueForVerification()
+            ids.insert(job.id)
+        }
+        try validate(namespace: namespace)
+        return ids
     }
 
     /// Organization selection is configuration only in native mode; it never narrows the backup inventory or changes tasks.
@@ -570,7 +636,7 @@ nonisolated struct PhotoBackupJournal: Codable, Sendable {
               Set(jobs.map(\.source)).count == jobs.count else { throw PhotoBackupStateError.invalidJournal }
         for job in jobs {
             try job.validate()
-            guard version >= 3 || job.source.kind != .rawJPEG else { throw PhotoBackupStateError.invalidJournal }
+            guard version >= 3 || !job.requiresImagePair else { throw PhotoBackupStateError.invalidJournal }
         }
     }
 

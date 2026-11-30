@@ -33,7 +33,8 @@ nonisolated struct PhotoBackupRawJPEGSource: Codable, Hashable, Sendable {
     init(originals: [PhotoBackupOriginalImage], hasAdjustments: Bool, adjustmentTime: Date?) throws {
         guard !hasAdjustments, adjustmentTime == nil, originals.count == 2,
               Set(originals.map(\.kind)) == [.photo, .alternatePhoto],
-              originals.allSatisfy({ !$0.originalFilename.isEmpty && $0.pixelWidth > 0 && $0.pixelHeight > 0 }),
+              originals.allSatisfy({ !$0.originalFilename.isEmpty && $0.pixelWidth >= 0 && $0.pixelHeight >= 0
+                      && ($0.format == .raw || ($0.pixelWidth > 0 && $0.pixelHeight > 0)) }),
               originals.filter({ $0.format == .raw }).count == 1,
               originals.filter({ $0.format == .jpeg }).count == 1,
               let raw = originals.first(where: { $0.format == .raw }), let jpeg = originals.first(where: { $0.format == .jpeg })

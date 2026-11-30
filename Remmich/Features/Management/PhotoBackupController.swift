@@ -142,6 +142,7 @@ import Photos
     @ObservationIgnored private var nativeChangedCount = 0
     @ObservationIgnored private var nativeAutomaticCycleCount = 0
     @ObservationIgnored private var nativeIdleCycleCount = 0
+    @ObservationIgnored private var originalPairRecoveryCount = 0
     #if DEBUG
         @ObservationIgnored private var resourceInspectionOwner: UUID?
     #endif
@@ -913,6 +914,7 @@ import Photos
                     journal.recoverInterrupted()
                     var nativeCheckpoint: PhotoBackupNativeCheckpoint?
                     var invalidateNativeCheckpoint = false
+                    var originalPairVerificationIDs = Set<UUID>()
                     if self.usesNativeLibrarySource {
                         guard journal.scanSource == .nativeLibrary else { throw PhotoBackupStateError.invalidTransition }
                         if mode.isNativeAutomatic {
@@ -960,6 +962,19 @@ import Photos
                         invalidateNativeCheckpoint = true
                         if mode.isNativeAutomatic {
                             try journal.applyNativeAutomaticLibraryScan(scan, deferredSources: deferred)
+                            if self.usesProductionLibraryScanner, try await store.loadPhotoBackupHistory(scope: scope) == nil {
+                                let confirmed = try await PhotoKitBackupResourceExporter.recoverableOriginalPairs(journal.jobs)
+                                try validateNative()
+                                let currentByID = Dictionary(uniqueKeysWithValues: scan.sources.map { ($0.localID, $0) })
+                                let deferredIDs = Set(deferred.map(\.localID))
+                                let eligible = confirmed.filter { source in
+                                    guard let current = currentByID[source.localID] else { return false }
+                                    return current.modifiedAt == source.modifiedAt && !deferredIDs.contains(source.localID)
+                                        && (current.kind == .photo || current.kind == .rawJPEG)
+                                }
+                                originalPairVerificationIDs = try journal.recheckUnwrittenOriginalPairs(eligible)
+                                self.originalPairRecoveryCount += originalPairVerificationIDs.count
+                            }
                         } else if case .verification = mode {
                             try journal.applyLibraryScan(scan, allowCloud: journal.allowCloud, deferredSources: deferred)
                         }
@@ -1012,12 +1027,13 @@ import Photos
                     let cloud = journal.allowCloud
                     self.writeDiagnostics(phase: "preflighting", force: true)
                     // management占用整个执行周期，防止多个窗口同时通过同一写通道执行队列。
+                    let originalPairIDs = originalPairVerificationIDs
                     return try await manager.perform(publishChange: false) { [journal] _ in
                         let verificationIDs: Set<UUID> = if case let .verification(id) = mode {
                             // 明确“匹配并备份”包含选中的整批恢复；仍逐项重新导出/查重，不自动重放未知上传。
                             id.map { Set([$0]) } ?? Set(journal.jobs.filter { $0.stage == .queued }.map(\.id))
                         } else {
-                            []
+                            originalPairIDs
                         }
                         let plan = try await self.prepareContinuity(journal, manager: manager, owner: owner, scope: scope, client: client, verificationIDs: verificationIDs,
                                                                     keepWaiting: !mode.isBackground, explicitlyVerifyOriginals: self.usesNativeLibrarySource && !mode.isNativeAutomatic)
@@ -1210,7 +1226,7 @@ import Photos
             processed += jobs.count
             localMatches?.acceptBackupMatches(associations, using: manager)
             statusMessage = "已保存匹配进度 \(processed) 项；中断后可继续剩余项目。"
-        }, displayAliases: displayAliases, originalVerificationIDs: explicitlyVerifyOriginals ? Set(queued.map(\.id)) : [])
+        }, displayAliases: displayAliases, originalVerificationIDs: explicitlyVerifyOriginals ? Set(queued.map(\.id)) : (usesNativeLibrarySource ? verificationIDs : []))
         let plan = try await checker.plan(jobs: queued, scope: scope, client: reader, verificationIDs: verificationIDs, progress: { [self] done, total in
             phaseDone = done; phaseTotal = total
             continuityMessage = "正在核查 \(done) / \(total) 项，可随时暂停。"
@@ -1247,6 +1263,7 @@ import Photos
             diagnosticValues["nativeChangedCount"] = nativeChangedCount
             diagnosticValues["nativeAutomaticCycleCount"] = nativeAutomaticCycleCount
             diagnosticValues["nativeIdleCycleCount"] = nativeIdleCycleCount
+            diagnosticValues["originalPairRecoveryCount"] = originalPairRecoveryCount
             diagnosticValues["savedQueueTotal"] = queue.total
             diagnosticValues["savedQueueCompleted"] = queue.completed
             diagnosticValues["savedQueuePending"] = queue.pending

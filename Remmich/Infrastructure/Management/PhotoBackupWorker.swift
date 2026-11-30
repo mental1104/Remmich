@@ -92,14 +92,20 @@ nonisolated struct PhotoBackupRunResult: Sendable {
                     let resources = try await exporter.export(job.source, allowCloud: allowCloud)
                     defer { try? FileManager.default.removeItem(at: resources.directory) }
                     try checkContext(validateContext)
-                    guard (job.source.kind == .livePhoto) == (resources.motion != nil), (job.source.kind == .rawJPEG) == (resources.jpeg != nil) else {
+                    let motionSupported = resources.motion == nil || job.source.kind == .livePhoto || job.source.kind == .photo
+                    let imagePairSupported = job.source.kind == .rawJPEG || (job.source.kind == .photo && resources.originalImagePair != nil)
+                    guard motionSupported, !job.requiresMotion || resources.motion != nil,
+                          imagePairSupported == (resources.jpeg != nil), !job.requiresImagePair || resources.jpeg != nil,
+                          resources.jpeg == nil || resources.motion == nil
+                    else {
                         throw PhotoBackupExportError(reason: .unsupportedResources)
                     }
-                    try job.exported()
+                    try job.exported(hasOriginalPairedVideo: job.source.kind == .photo && resources.motion != nil,
+                                     originalImagePair: job.source.kind == .photo ? resources.originalImagePair : nil)
                     try await checkpoint(job, scope: scope, validateContext: validateContext)
                     progress(job, result)
                     try checkContext(validateContext)
-                    if job.source.kind == .rawJPEG {
+                    if job.requiresImagePair {
                         try await uploadImages(&job, resources: resources, scope: scope, userID: userID, client: client,
                                                metadata: preflight?.uploadMetadata[job.source], validateContext: validateContext,
                                                progress: { progress($0, result) })
@@ -111,6 +117,13 @@ nonisolated struct PhotoBackupRunResult: Sendable {
                             try checkContext(validateContext)
                         } else {
                             originalChecksum = nil
+                        }
+                        let motionChecksum: String?
+                        if job.hasOriginalPairedVideo == true, let motion = resources.motion {
+                            motionChecksum = try await Self.originalChecksum(motion.file)
+                            try checkContext(validateContext)
+                        } else {
+                            motionChecksum = nil
                         }
                         if let motion = resources.motion {
                             let receipt = try await client.upload(file: motion.file, filename: motion.name, created: resources.created,
@@ -148,7 +161,7 @@ nonisolated struct PhotoBackupRunResult: Sendable {
                                 throw LibraryWriteError.malformedResponse
                             }
                         }
-                        if job.source.kind == .livePhoto {
+                        if job.requiresMotion {
                             guard let motionID = job.motionAssetID,
                                   confirmed.livePhotoVideoId.flatMap(UUID.init(uuidString:)) == motionID
                             else {
@@ -158,7 +171,8 @@ nonisolated struct PhotoBackupRunResult: Sendable {
                             let motion = try await client.asset(motionID.uuidString)
                             try checkContext(validateContext)
                             guard UUID(uuidString: motion.id) == motionID, motion.ownerId == userID,
-                                  motion.type == "VIDEO", !motion.isTrashed
+                                  motion.type == "VIDEO", !motion.isTrashed,
+                                  motionChecksum == nil || (motion.checksum == motionChecksum && motion.isOffline == false)
                             else {
                                 throw LibraryWriteError.malformedResponse
                             }
@@ -176,7 +190,7 @@ nonisolated struct PhotoBackupRunResult: Sendable {
                     }
                     try await checkpoint(job, scope: scope, validateContext: validateContext)
                     result.completed += 1
-                    let duplicate = job.source.kind == .rawJPEG ? job.rawReceipt?.duplicate == true && job.jpegReceipt?.duplicate == true : job.primaryWasDuplicate
+                    let duplicate = job.requiresImagePair ? job.rawReceipt?.duplicate == true && job.jpegReceipt?.duplicate == true : job.primaryWasDuplicate
                     if duplicate {
                         result.duplicates += 1
                     }
@@ -217,7 +231,7 @@ nonisolated struct PhotoBackupRunResult: Sendable {
                               validateContext: @MainActor () throws -> Void,
                               progress: @MainActor (PhotoBackupJob) -> Void) async throws
     {
-        guard let pair = job.source.rawJPEG, let jpeg = resources.jpeg, resources.motion == nil,
+        guard let pair = job.imagePair, let jpeg = resources.jpeg, resources.motion == nil,
               resources.primary.name == pair.raw.originalFilename, jpeg.name == pair.jpeg.originalFilename
         else {
             throw PhotoBackupExportError(reason: .unsupportedResources)
