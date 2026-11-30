@@ -1582,3 +1582,10 @@ Aggregate evidence: outputs/ipad-no-system-ui-acceptance-20261129.json. Normal l
 - Show the last fully accepted metadata count separately from this refresh's streamed-row count. Refresh remains a complete identity dictionary read; no incremental server-sync ACK or false cumulative count is introduced.
 - A certified same-policy incremental index may retain an incomplete month and accept independent complete months. Scope changes, date edits, duplicates, wrong-month entries and explicit full verification retain strict failure behavior. Deferred months keep the result incomplete and stop the historical loop rather than spinning or claiming success.
 - Ordinary clear-loading grid thumbnails now deliver Nuke's source-validated response directly into a UIKit image view, with bounded pending-identity retries, cancellation and request-generation checks; grouped covers retain the existing path. Build/device verification is pending. The user reports video unavailable specifically on iPhone; iPad playback success does not close that reminder.
+
+
+## 2026-11-30: Recover initially broken native HLS video playback
+
+- Reproduced a new real iPad HLS format/segment failure; read-only server evidence includes zero-byte HTTP 200 initialization fragments. The viewer now makes one account/source-checked recovery through authenticated original byte ranges, retaining PhotoKit authority for known Photos media. No server changes or whole-original predownload.
+- A real 12.896-second sample recovered, rendered its first frame and advanced beyond one second without manual retry. Startup remains about 16 seconds in this sample. Eleven production failure-policy checks passed; no full suite, full-length/audio or original iPhone report acceptance is claimed.
+- iPhone's separate sampled failure was an offline source-evidence gate, before decoding. It is currently unavailable to developer services, so the new build is not yet installed there. The flagged video reminder stays open; previous iPad-only success was insufficient. See docs/fork-compatibility.md for exact evidence and other pending child-task acceptance.

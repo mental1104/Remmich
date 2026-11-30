@@ -806,7 +806,9 @@ final class VideoPlaybackSession {
     private func recoverNativeHLSTransport(_ error: any Error, generation expectedGeneration: Int) -> Bool {
         guard accepts(generation: expectedGeneration) else { return false }
         // KVO and FailedToPlayToEnd can report the same failed item before replacement.
-        if transportRecoveryTask != nil { return true }
+        if transportRecoveryTask != nil {
+            return true
+        }
         guard selectedNativeHLS, !attemptedOriginalRecovery,
               transportRecoveryTask == nil, timelineState.positionSeconds == 0,
               Self.canRecoverHLSFormatFailure(error), let media = preparationMedia,

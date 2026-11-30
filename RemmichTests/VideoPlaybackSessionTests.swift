@@ -4,14 +4,15 @@ import Testing
 
 struct VideoPlaybackSessionTests {
     @Test func hlsRecoveryExcludesAuthorizationNetworkAndPhotosFailures() {
-        #expect(VideoPlaybackSession.canRecoverHLSFormatFailure(NSError(domain: "CoreMediaErrorDomain", code: 1718449215)))
+        #expect(VideoPlaybackSession.canRecoverHLSFormatFailure(NSError(domain: "CoreMediaErrorDomain", code: 1_718_449_215)))
         #expect(VideoPlaybackSession.canRecoverHLSFormatFailure(NSError(domain: AVFoundationErrorDomain, code: -11828,
-            userInfo: [NSUnderlyingErrorKey: NSError(domain: "CoreMediaErrorDomain", code: -12318)])))
+                                                                        userInfo: [NSUnderlyingErrorKey: NSError(domain: "CoreMediaErrorDomain", code: -12318)])))
         #expect(!VideoPlaybackSession.canRecoverHLSFormatFailure(AuthenticatedVideoStreamError.unauthorized))
         #expect(!VideoPlaybackSession.canRecoverHLSFormatFailure(URLError(.notConnectedToInternet)))
         #expect(!VideoPlaybackSession.canRecoverHLSFormatFailure(LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed))
         #expect(!VideoPlaybackSession.canRecoverHLSFormatFailure(NSError(domain: "Unrelated", code: -12318)))
     }
+
     @Test func pendingPhotosSourceIsRetryableWithoutClaimingVideoIsMissing() {
         #expect(VideoPlaybackSession.normalizedFailure(for: LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed) == .photoSourcePending)
         #expect(VideoPlaybackSession.normalizedFailure(for: LocalPhotoDisplayEvidencePending.rejectedDisplayIdentity) == .photoSourcePending)
