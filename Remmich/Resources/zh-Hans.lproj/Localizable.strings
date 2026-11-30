@@ -1791,3 +1791,6 @@
 "Use Compact Grid" = "使用紧凑网格";
 
 "Checking %lld Photos changes; resuming the saved backup queue." = "正在核对 %lld 项照片变化，并继续已保存的备份队列。";
+
+"Saved Server Metadata Rows" = "已保存的完整服务端元数据行";
+"Metadata Rows Read This Refresh" = "本次刷新已读取行数";

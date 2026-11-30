@@ -1340,7 +1340,7 @@ final class LibraryIndexController {
                 try await validateDateContext?()
                 guard currentRunID == runID else { return }
                 publish(result, force: false)
-                while result.hasMoreHistory, !Task.isCancelled, !refreshOnly {
+                while result.hasMoreHistory, result.deferredBucketReadCount == 0, !Task.isCancelled, !refreshOnly {
                     await Task.yield()
                     result = try await synchronizer.resumeHistorical(scope: scope, progress: progress)
                     try await validateDateContext?()
@@ -1407,8 +1407,13 @@ final class LibraryIndexController {
                     lastSuccessfulSyncAt = completedAt
                     preferences.set(completedAt, forKey: successKey(scope))
                 }
-                status = result.isComplete ? .upToDate : .idle
-                indexFailedAt = nil
+                if result.deferredBucketReadCount > 0 {
+                    status = .failed(Self.message(for: PartnerTimelinePolicyError.incompleteMonths))
+                    indexFailedAt = completedAt
+                } else {
+                    status = result.isComplete ? .upToDate : .idle
+                    indexFailedAt = nil
+                }
                 let metadataBytes = storageReport.metadataBytes
                 Self.logger.info(
                     "Library index completed generation=\(result.generation) indexed=\(result.indexedAssetCount) expected=\(result.expectedAssetCount) elapsedMs=\(Self.elapsedMilliseconds(since: runStartedAt)) metadataBytes=\(metadataBytes)"

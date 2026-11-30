@@ -487,6 +487,40 @@ nonisolated struct PartnerTimelineIndexTests {
         #expect(failures.count == 1 && failure.stage == .selectedMonth && failure.reason == expectedReason)
     }
 
+    @Test func certifiedPartialCatalogAcceptsNewCompleteMonthsWithoutReplacingAShortMonth() async throws {
+        let fixture = try PartnerIndexFixture(); defer { fixture.cleanup() }
+        let original = try partnerIndexBatchedBuckets(partnerEnabled: false)
+        let source = PartnerIndexSource(scope: fixture.scope, buckets: original, enabled: false)
+        let store = SQLiteLibraryIndexStore(databaseURL: fixture.database)
+        let sync = LibraryIndexSynchronizer(source: source, store: store, batchSize: 2)
+        _ = try await sync.synchronizeRecent(scope: fixture.scope)
+        let before = try #require(try await store.snapshot(scope: fixture.scope))
+        var changed = original
+        let newID = "20000000-0000-4000-8000-000000000001"
+        try changed[partnerIndexRecentMonth, default: []].append(partnerIndexAsset(newID, month: "2026-11"))
+        await source.replace(buckets: changed, enabled: false)
+        try await source.retirePartnerTimelineIndexReads(scope: fixture.scope)
+        let summaries = changed.keys.sorted().map {
+            TimelineBucketSummary(id: .init(rawValue: $0), assetCount: changed[$0]!.count + ($0 == "2026-10-01" ? 1 : 0))
+        }
+        await source.overrideSummaryResponse(summaries)
+        let result = try await sync.synchronizeRecent(scope: fixture.scope)
+        let after = try #require(try await store.snapshot(scope: fixture.scope))
+        #expect(after.generation > before.generation)
+        #expect(after.assets.contains { $0.id == newID })
+        #expect(after.assets.filter { $0.bucketKey == "2026-10-01" } == before.assets.filter { $0.bucketKey == "2026-10-01" })
+        #expect(result.deferredBucketReadCount == 1 && result.hasPendingBucketChanges && !result.isComplete)
+        let certificate = try #require(try await store.loadPartnerTimelineCertificate(scope: fixture.scope))
+        let policy = try await source.partnerTimelinePolicy(scope: fixture.scope)
+        #expect(certificate.allowsIncrementalReuse(generation: after.generation, policy: policy, scope: fixture.scope))
+        #expect(!certificate.matches(generation: after.generation, policy: policy, scope: fixture.scope))
+        do {
+            _ = try await sync.fullSyncAndVerify(scope: fixture.scope)
+            Issue.record("Explicit full verification must still reject a short month.")
+        } catch PartnerTimelinePolicyError.incompleteMonths {}
+        #expect(try await store.snapshot(scope: fixture.scope)?.generation == after.generation)
+    }
+
     /// v1完整证书仍可读；v2只有明确acceptedMonths字段才能作为partial作用域凭据，永远不变成整库成功。
     @Test func partialCheckpointDoesNotMasqueradeAsACompleteOrLegacyCertificate() throws {
         let scope = MediaAccountScope(session: partnerIndexSession())

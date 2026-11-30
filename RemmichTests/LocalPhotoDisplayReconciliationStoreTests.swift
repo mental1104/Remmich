@@ -172,15 +172,16 @@ import Testing
         }
     }
 
-    @Test func sourceFactsDoNotCrossEvenUnchangedAcceptedSnapshotsOrSnapshotClear() async throws {
+    @Test func sourceFactsSurviveUnchangedCompleteRefreshButNeverSnapshotClear() async throws {
         try await withReconciliationStore { store, scope, directory in
             let fact = displaySourceFact(UUID()), permit = LocalMediaSavePermit()
             _ = try await acceptDisplaySnapshot(store, scope, [])
             #expect(try await store.saveSourceFact(fact, scope: scope, permit: permit))
             _ = try await acceptDisplaySnapshot(store, scope, [])
             let afterReplay = try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: scope, access: .full)
-            #expect(afterReplay.isEmpty)
-            #expect(try await store.saveSourceFact(fact, scope: scope, permit: permit))
+            #expect(afterReplay == [fact])
+            await store.close()
+            #expect(try await store.lookupSourceFacts(assetIDs: [fact.assetID], scope: scope, access: .full) == [fact])
             await store.close()
             let database = directory.appendingPathComponent(scope.cacheNamespace).appendingPathExtension("sqlite")
             try aliasFixtureSQL(database, "PRAGMA foreign_keys=ON; DELETE FROM snapshots")

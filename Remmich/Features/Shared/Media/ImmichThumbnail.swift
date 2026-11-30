@@ -25,6 +25,24 @@ struct ImmichThumbnail: View {
     @State private var pendingSourceRetries = 0
 
     var body: some View {
+        if loadingPresentation == .clear {
+            NativeGridThumbnail(request: media.imageRequest(for: descriptor, priority: priority),
+                                pipeline: media.pipeline ?? .shared, contentMode: contentMode,
+                                cornerRadius: imageCornerRadius, imageScale: imageScale,
+                                placeholder: placeholderImage,
+                                didLoad: { response in
+                                    media.recordThumbnailUICompletion(.success(response), descriptor: descriptor)
+                                    didLoad(response)
+                                }, didFail: { error in
+                                    media.recordThumbnailUICompletion(.failure(error), descriptor: descriptor)
+                                    didFail()
+                                })
+        } else {
+            lazyBody
+        }
+    }
+
+    private var lazyBody: some View {
         let request = media.imageRequest(for: descriptor, priority: priority)
         let isCacheOnly = request?.options.contains(.returnCacheDataDontLoad) == true
         LazyImage(
@@ -140,5 +158,142 @@ struct ImmichThumbnail: View {
                 .clipped()
         }
         .transition(animatesPresentation ? .opacity : .identity)
+    }
+}
+
+/// Grid pixels are delivered directly to UIKit. A hosted SwiftUI image's published state
+/// may wait for the tracking run loop to settle, leaving decoded cells blank during a drag.
+/// This view keeps the same authenticated, source-validated Nuke request and cancellation.
+private struct NativeGridThumbnail: UIViewRepresentable {
+    let request: ImageRequest?
+    let pipeline: ImagePipeline
+    let contentMode: ContentMode
+    let cornerRadius: CGFloat
+    let imageScale: CGFloat
+    let placeholder: UIImage?
+    let didLoad: (ImageResponse) -> Void
+    let didFail: (any Error) -> Void
+
+    func makeUIView(context _: Context) -> NativeGridThumbnailView {
+        NativeGridThumbnailView()
+    }
+
+    func updateUIView(_ view: NativeGridThumbnailView, context _: Context) {
+        view.configure(self)
+    }
+
+    static func dismantleUIView(_ view: NativeGridThumbnailView, coordinator _: ()) {
+        view.cancel()
+    }
+}
+
+@MainActor private final class NativeGridThumbnailView: UIView {
+    private let imageView = UIImageView()
+    private let retryButton = UIButton(type: .system)
+    private var configuration: NativeGridThumbnail?
+    private var identity: String?
+    private var task: Task<Void, Never>?
+    private var generation = UUID()
+    private var retries = 0
+    private var finished = false
+
+    init() {
+        super.init(frame: .zero)
+        clipsToBounds = true
+        isAccessibilityElement = false
+        imageView.clipsToBounds = true
+        addSubview(imageView)
+        retryButton.tintColor = .secondaryLabel
+        retryButton.accessibilityLabel = L10n.text("Retry image")
+        retryButton.isHidden = true
+        retryButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            retries = 0; finished = false; start()
+        }, for: .touchUpInside)
+        addSubview(retryButton)
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        imageView.transform = .identity
+        imageView.frame = bounds
+        let scale = configuration?.imageScale ?? 1
+        imageView.transform = CGAffineTransform(scaleX: scale, y: scale)
+        retryButton.frame = CGRect(x: bounds.midX - 22, y: bounds.midY - 22, width: 44, height: 44)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            cancel()
+        } else {
+            start()
+        }
+    }
+
+    func configure(_ value: NativeGridThumbnail) {
+        let request = value.request
+        let next = "\(request?.imageID ?? "missing")|\(request?.options.rawValue ?? 0)|\(String(describing: request?.thumbnail))|\(ObjectIdentifier(value.pipeline))"
+        configuration = value
+        imageView.contentMode = value.contentMode == .fill ? .scaleAspectFill : .scaleAspectFit
+        layer.cornerRadius = value.cornerRadius
+        if identity != next {
+            cancel(); identity = next; finished = false; retries = 0
+            imageView.image = value.placeholder
+            retryButton.isHidden = true
+        }
+        setNeedsLayout()
+        start()
+    }
+
+    func cancel() {
+        generation = UUID()
+        task?.cancel(); task = nil
+    }
+
+    private func start() {
+        guard window != nil, task == nil, !finished, let value = configuration, let request = value.request else { return }
+        let owner = UUID(); generation = owner
+        retryButton.isHidden = true
+        task = Task { [weak self] in
+            do {
+                let response = try await value.pipeline.imageTask(with: request).response
+                try Task.checkCancellation()
+                guard let self, generation == owner else { return }
+                task = nil; finished = true
+                imageView.image = response.image
+                value.didLoad(response)
+            } catch {
+                guard !Task.isCancelled, let self, generation == owner else { return }
+                task = nil
+                if error is CancellationError {
+                    return
+                }
+                if let error = error as? ImagePipeline.Error, case .cancelled = error {
+                    return
+                }
+                let pending = error is LocalPhotoDisplayEvidencePending
+                    || (error as? ImagePipeline.Error)?.dataLoadingError is LocalPhotoDisplayEvidencePending
+                if pending, retries < 3 {
+                    retries += 1
+                    task = Task { [weak self] in
+                        try? await Task.sleep(for: .milliseconds(250 * (1 << (self?.retries ?? 0))))
+                        guard !Task.isCancelled, let self, generation == owner else { return }
+                        task = nil; start()
+                    }
+                } else {
+                    finished = true
+                    let offline = request.options.contains(.returnCacheDataDontLoad)
+                    retryButton.setImage(UIImage(systemName: offline ? "icloud.slash" : "arrow.clockwise"), for: .normal)
+                    retryButton.isHidden = false
+                    value.didFail(error)
+                }
+            }
+        }
     }
 }

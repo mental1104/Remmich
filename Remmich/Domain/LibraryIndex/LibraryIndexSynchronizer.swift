@@ -19,11 +19,13 @@ nonisolated struct LibraryIndexSyncResult: Sendable {
     var hasPendingBucketChanges = false
     var removedBucketKeys: [String] = []
     var removedBucketAssetCount = 0
+    /// Incomplete months were retained, never accepted as complete replacements.
+    var deferredBucketReadCount = 0
     /// 只有完整默认时间线accept成功且持久证书与此代际一致时返回；不代表SwiftUI已经完成绘制。
     var appliedPartnerPolicy: PartnerTimelinePolicy?
 
     var isComplete: Bool {
-        !hasMoreHistory && !hasPendingBucketChanges
+        !hasMoreHistory && !hasPendingBucketChanges && deferredBucketReadCount == 0
     }
 }
 
@@ -140,6 +142,7 @@ actor LibraryIndexSynchronizer {
             var forceFreshAllMonths = false
             var forceFreshAcceptedMonths = false
             var needsFreshPartnerRead = false
+            var canRetainIncompleteMonths = false
             if let policyReader {
                 guard let certificateStore else { throw PartnerTimelinePolicyError.unavailableStore }
                 let current = try await policyReader.partnerTimelinePolicy(scope: scope)
@@ -148,6 +151,8 @@ actor LibraryIndexSynchronizer {
                 try await validateContext?()
                 needsFreshPartnerRead = certificate?.allowsIncrementalReuse(generation: previous?.generation, policy: current, scope: scope) != true
                 let hasPartialHistory = previous?.syncState.historicalCursor != nil
+                canRetainIncompleteMonths = current.isKnown && !needsFreshPartnerRead && previous != nil
+                    && !fullReconciliation && dateProjections.isEmpty
                 // 旧partial无凭据或策略改变时，fresh重核所有已接受月份再续小批；未读月份并无旧行可复用。
                 // 完整旧目录或未知策略仍保留原全量校验，不能凭同计数猜作用域一致。
                 forceFreshAllMonths = !current.isKnown || (previous != nil && needsFreshPartnerRead && !hasPartialHistory)
@@ -206,6 +211,8 @@ actor LibraryIndexSynchronizer {
             // only after every requested bucket has successfully loaded.
             var replacements = Dictionary(uniqueKeysWithValues: removedBuckets.map { ($0, [LibraryIndexAssetRecord]()) })
             var dateMembers: [TimelineAssetSummary] = []
+            var deferredBucketReadCount = 0
+            var verifiedBucketReadCount = 0
             for summary in selected {
                 try Task.checkCancellation()
                 let assets = try await reader.assets(in: summary.id, query: .init())
@@ -222,18 +229,32 @@ actor LibraryIndexSynchronizer {
                                 : uniqueIDCount != assets.count ? .duplicateIDs : .wrongMonth
                             await failureReporter?(.init(stage: .selectedMonth, reason: reason, expectedCount: summary.assetCount,
                                                          actualCount: assets.count, uniqueIDCount: uniqueIDCount, wrongMonthCount: wrongMonthCount))
+                            if canRetainIncompleteMonths, reason == .countMismatch,
+                               assets.count < summary.assetCount, uniqueIDCount == assets.count, wrongMonthCount == 0
+                            {
+                                // A short historical response must not hide independently complete new
+                                // months. Retain the old month under its already certified policy;
+                                // the final result stays incomplete and the controller stops its loop.
+                                deferredBucketReadCount += 1
+                                continue
+                            }
                             throw PartnerTimelinePolicyError.incompleteMonths
                         }
                         throw AssetMetadataError.dateProjectionChanged
                     }
                     dateMembers.append(contentsOf: assets)
                 }
+                verifiedBucketReadCount += 1
                 let records = assets.map {
                     LibraryIndexAssetRecord(asset: $0, bucketID: summary.id)
                 }
                 replacements[summary.id.rawValue] = records
                 progressCounts = progressCounts.replacing(acceptedBuckets[summary.id.rawValue] ?? [], with: records)
                 await progress?(progressCounts)
+            }
+
+            if deferredBucketReadCount > 0, verifiedBucketReadCount == 0 {
+                throw PartnerTimelinePolicyError.incompleteMonths
             }
 
             // 同query缺少stack子项不允许手工插入；任何目标日期变化/半桶都保留原accepted代际。
@@ -282,9 +303,9 @@ actor LibraryIndexSynchronizer {
                 replacing: replacements
             )
             let stagedCounts = Dictionary(grouping: stagedAssets, by: \.bucketKey).mapValues(\.count)
-            let hasPendingBucketChanges = recentOnly && summaries.contains {
+            let hasPendingBucketChanges = deferredBucketReadCount > 0 || (recentOnly && summaries.contains {
                 stagedCounts[$0.id.rawValue, default: 0] != $0.assetCount
-            }
+            })
             try await store.replace(
                 groups: LibraryIndexCatalogBuilder.build(from: stagedAssets),
                 generation: generation,
@@ -328,7 +349,7 @@ actor LibraryIndexSynchronizer {
                 expectedAssetCount: expectedCount,
                 scope: scope
             )
-            try await store.setLastError(nil, scope: scope)
+            try await store.setLastError(deferredBucketReadCount > 0 ? Self.message(for: PartnerTimelinePolicyError.incompleteMonths) : nil, scope: scope)
             return .init(
                 mode: mode,
                 generation: generation,
@@ -341,6 +362,7 @@ actor LibraryIndexSynchronizer {
                 hasPendingBucketChanges: hasPendingBucketChanges,
                 removedBucketKeys: removedBuckets.sorted(),
                 removedBucketAssetCount: removedAssetCount,
+                deferredBucketReadCount: deferredBucketReadCount,
                 appliedPartnerPolicy: appliedPartnerPolicy
             )
         } catch {

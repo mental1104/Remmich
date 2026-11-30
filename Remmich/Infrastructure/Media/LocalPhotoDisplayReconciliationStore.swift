@@ -102,6 +102,11 @@ actor LocalPhotoDisplayReconciliationStore: LocalPhotoDisplayReconciliationStori
                 try db.execute("DELETE FROM local_work WHERE local_id IN (SELECT local_id FROM alias_links WHERE " + invalidAliases + ")", [.text(snapshotID.uuidString)])
                 try db.execute("DELETE FROM alias_links WHERE " + invalidAliases, [.text(snapshotID.uuidString)])
                 try db.execute("DELETE FROM display_links WHERE " + invalidDisplay, [.text(snapshotID.uuidString)])
+                // Preserve a previously verified server-only display fact only when the new
+                // complete dictionary still declares no Photos identity for this asset. Account,
+                // Photos access and display revision remain bound by the fact and its lookup.
+                // Any identity declaration (including malformed values) revokes the fact.
+                try db.execute("UPDATE source_facts SET snapshot_id=? WHERE snapshot_id=(SELECT value FROM meta WHERE key='active') AND NOT EXISTS(SELECT 1 FROM metadata_rows m WHERE m.snapshot_id=? AND m.asset_id=source_facts.remote_id) AND NOT EXISTS(SELECT 1 FROM alias_links a WHERE a.remote_id=source_facts.remote_id) AND NOT EXISTS(SELECT 1 FROM display_links d WHERE d.remote_id=source_facts.remote_id)", [.text(snapshotID.uuidString), .text(snapshotID.uuidString)])
                 try db.execute("UPDATE snapshots SET completed=1,evidence_version=?,receipt=? WHERE id=?", [.text(version), .blob(encoded), .text(snapshotID.uuidString)])
                 try db.set("active", snapshotID.uuidString)
                 try db.execute("DELETE FROM meta WHERE key='replay'")

@@ -47,6 +47,8 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
     typealias ReverseCloudIDs = @Sendable (Set<String>) async throws -> [String: String]
     typealias RetryDelay = @Sendable (Int) async throws -> Void
 
+    /// Last fully accepted dictionary, independent of the current refresh's byte/row counters.
+    private(set) var acceptedMetadataRows = 0
     private(set) var running = false
     private(set) var state = LocalPhotoDisplayReconcilerState.idle
     private var statusMessage: String.LocalizationValue = "Waiting to reconcile Photos identities."
@@ -133,6 +135,7 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
                     try check(validateContext)
                     screenLease.acquire()
                     progress = try await store.progress(scope: scope)
+                    acceptedMetadataRows = try await store.metadataSnapshot(scope: scope)?.receipt.rawRowCount ?? 0
                     try check(validateContext)
                     writeDiagnostics(force: true)
                     let previousCheckpoint = try await store.checkpoint(scope: scope)
@@ -162,6 +165,7 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
                     writeDiagnostics(force: true)
                     let snapshot = try await readSnapshot(scope: scope, remote: remote, permit: writePermit, validate: checkBatch)
                     try checkBatch()
+                    acceptedMetadataRows = snapshot.receipt.rawRowCount
                     await onSnapshotAccepted?()
                     try checkBatch()
                     let sameInventory = previousCheckpoint.map {
@@ -296,6 +300,8 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
     /// Cold restoration reads only durable counters, including when the user has paused matching.
     func restoreSavedProgress(scope: MediaAccountScope) async throws {
         let saved = try await store.progress(scope: scope)
+        try Task.checkCancellation()
+        acceptedMetadataRows = try await store.metadataSnapshot(scope: scope)?.receipt.rawRowCount ?? 0
         try Task.checkCancellation()
         progress = saved
         writeDiagnostics(force: true)

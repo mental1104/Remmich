@@ -294,7 +294,11 @@ struct PhotoBackupView: View {
                     if reconciler.running, reconciler.state != .paused {
                         ProgressView("Preparing Photo Identities")
                     }
-                    LabeledContent("Server Metadata Rows Read") { Text(progress.rawMetadataRows, format: .number) }
+                    if reconciler.acceptedMetadataRows > 0 {
+                        LabeledContent("Saved Server Metadata Rows") { Text(reconciler.acceptedMetadataRows, format: .number) }
+                            .accessibilityIdentifier("photo-sync-saved-metadata-rows")
+                    }
+                    LabeledContent("Metadata Rows Read This Refresh") { Text(progress.rawMetadataRows, format: .number) }
                         .accessibilityIdentifier("photo-sync-metadata-rows")
                     Text("The server identity dictionary is being read. Photo matching counts update after it is complete.")
                         .font(.footnote).foregroundStyle(.secondary)
