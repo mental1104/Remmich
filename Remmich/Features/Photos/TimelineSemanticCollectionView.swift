@@ -1351,11 +1351,10 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         /// 只操作本App现有网格定位；用于观察真实cell图像，不合成系统触摸或打开详情。
         func liveRevealArrival(assetID: String) -> Bool {
             guard gesture == nil, animator == nil, input?.isActive == true, scale.isAssets,
-                  let catalog, let index = catalog.assetIndexes[assetID], let projection,
-                  let item = projection.items.first(where: { !$0.isHeader && $0.assetRange.contains(index) }) else { return false }
-            let maximum = max(-collection.contentInset.top, layout.height - collection.bounds.height + collection.contentInset.bottom)
-            let y = min(maximum, max(-collection.contentInset.top, item.frame.minY - layout.pinnedHeaderTopInset))
-            collection.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+                  let catalog, let index = catalog.assetIndexes[assetID], lastSize.width > 0 else { return false }
+            // 和普通日期跳转一样先物化目标窗口，不能只在当前屏附近的projection里查找。
+            install(makeProjection(scale: scale, focus: index), focusing: index,
+                    viewportY: collection.bounds.height / 2, latest: false, refreshContents: true)
             collection.layoutIfNeeded()
             return true
         }

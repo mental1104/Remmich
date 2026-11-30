@@ -780,6 +780,7 @@ struct PhotosView: View {
                     guard isTabContentActivated, let probe = LiveDeviceAcceptanceProbe.current,
                           let assets = semanticCatalog?.assets, !assets.isEmpty else { return }
                     if probe.scenario == .arrivals, tabDestination == .photos {
+                        libraryRange = .all
                         probe.arrivalViewport(reveal: { id in semanticRuntime.controller?.liveRevealArrival(assetID: id) ?? false },
                                               decoded: { ids in semanticRuntime.controller?.liveArrivalImages(expectedIDs: ids) ?? 0 })
                     } else if probe.scenario == .metadata, tabDestination == .photos {
