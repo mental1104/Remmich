@@ -1567,10 +1567,11 @@ final class MediaLibraryController {
     }
 
     func videoStreamConfiguration(
-        assetID: String
+        assetID: String,
+        original: Bool = false
     ) throws -> AuthenticatedVideoStreamConfiguration {
         guard let session,
-              let url = downloadURL(assetID: assetID, derivative: .videoPlayback)
+              let url = downloadURL(assetID: assetID, derivative: original ? .original : .videoPlayback)
         else {
             throw AuthenticatedVideoStreamError.invalidRequest
         }

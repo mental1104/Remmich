@@ -106,6 +106,12 @@ final class VideoPlaybackSession {
     private var notificationTokens: [NSObjectProtocol] = []
     private var periodicTimeObserver: Any?
     private var metadataTask: Task<Void, Never>?
+    private var transportRecoveryTask: Task<Void, Never>?
+    private weak var preparationMedia: MediaLibraryController?
+    private var preparationScope: MediaAccountScope?
+    private var preparationAccountGeneration = 0
+    private var selectedNativeHLS = false
+    private var attemptedOriginalRecovery = false
     private var audioActivationTask: Task<Void, Never>?
     private var intendedPlayback = true
     private var savedPosition: Double = 0
@@ -162,10 +168,18 @@ final class VideoPlaybackSession {
     }
 
     func prepare(using media: MediaLibraryController, autoplay: Bool = true) async {
+        attemptedOriginalRecovery = false
+        await prepareItem(using: media, autoplay: autoplay, originalTransport: false)
+    }
+
+    private func prepareItem(using media: MediaLibraryController, autoplay: Bool, originalTransport: Bool) async {
         guard !isClosed else { return }
         generation += 1
         let preparationGeneration = generation
         resetItem()
+        preparationMedia = media
+        preparationScope = media.scope
+        preparationAccountGeneration = media.management.generation
         phase = .preparing
         intendedPlayback = autoplay
         resumesPreparationAfterSuspension = false
@@ -194,9 +208,10 @@ final class VideoPlaybackSession {
                 item = local
             } else {
                 try Task.checkCancellation()
-                let configuration = try media.videoStreamConfiguration(assetID: assetID)
-                if let hls = try await AuthenticatedVideoStreamSource.nativeHLSAssetIfNeeded(configuration: configuration) {
+                let configuration = try media.videoStreamConfiguration(assetID: assetID, original: originalTransport)
+                if !originalTransport, let hls = try await AuthenticatedVideoStreamSource.nativeHLSAssetIfNeeded(configuration: configuration) {
                     item = AVPlayerItem(asset: hls)
+                    selectedNativeHLS = true
                     #if DEBUG
                         LiveDeviceAcceptanceProbe.current?.videoTransportSelected("nativeAuthenticatedHLS")
                     #endif
@@ -217,7 +232,7 @@ final class VideoPlaybackSession {
                     item = AVPlayerItem(asset: source.asset)
                     streamSource = source
                     #if DEBUG
-                        LiveDeviceAcceptanceProbe.current?.videoTransportSelected("authenticatedByteRanges")
+                        LiveDeviceAcceptanceProbe.current?.videoTransportSelected(originalTransport ? "authenticatedOriginalByteRanges" : "authenticatedByteRanges")
                     #endif
                 }
             }
@@ -523,12 +538,8 @@ final class VideoPlaybackSession {
                     as? any Error
                     ?? item?.error
                     ?? AuthenticatedVideoStreamError.invalidResponse
-                guard let failure = Self.normalizedFailure(for: error) else { return }
                 MainActor.assumeIsolated {
-                    self?.fail(
-                        failure,
-                        generation: generation
-                    )
+                    self?.fail(error, generation: generation)
                 }
             },
             center.addObserver(
@@ -782,8 +793,44 @@ final class VideoPlaybackSession {
                 }
             }
         #endif
+        if recoverNativeHLSTransport(error, generation: generation) { return }
         guard let failure = Self.normalizedFailure(for: error) else { return }
         fail(failure, generation: generation)
+    }
+
+    /// A broken HLS initialization segment does not prove the original is unplayable.
+    /// Retry once through authenticated, bounded byte reads. Photos source selection is
+    /// performed again by prepareItem; a known Photos object can never reach this fallback.
+    private func recoverNativeHLSTransport(_ error: any Error, generation expectedGeneration: Int) -> Bool {
+        guard accepts(generation: expectedGeneration), selectedNativeHLS, !attemptedOriginalRecovery,
+              transportRecoveryTask == nil, timelineState.positionSeconds == 0,
+              Self.canRecoverHLSFormatFailure(error), let media = preparationMedia,
+              media.scope == preparationScope, media.management.generation == preparationAccountGeneration,
+              let revision, media.localMediaMatches.permitsImmichFallback(assetID: assetID, revision: revision)
+        else { return false }
+        attemptedOriginalRecovery = true
+        phase = .preparing
+        player.pause()
+        let scope = preparationScope, accountGeneration = preparationAccountGeneration
+        transportRecoveryTask = Task { @MainActor [weak self, weak media] in
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            guard let self, let media, accepts(generation: expectedGeneration),
+                  phase != .suspended, !phase.isFailed,
+                  media.scope == scope, media.management.generation == accountGeneration else { return }
+            transportRecoveryTask = nil
+            await prepareItem(using: media, autoplay: intendedPlayback, originalTransport: true)
+        }
+        return true
+    }
+
+    nonisolated static func canRecoverHLSFormatFailure(_ error: any Error) -> Bool {
+        var current: NSError? = error as NSError
+        for _ in 0 ..< 5 {
+            guard let value = current else { return false }
+            if value.domain == "CoreMediaErrorDomain", [1718449215, -12318, -12889].contains(value.code) { return true }
+            current = value.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
     }
 
     private func fail(_ failure: VideoPlaybackFailure, generation: Int) {
@@ -805,6 +852,9 @@ final class VideoPlaybackSession {
     }
 
     private func resetItem() {
+        transportRecoveryTask?.cancel()
+        transportRecoveryTask = nil
+        selectedNativeHLS = false
         audioActivationTask?.cancel()
         audioActivationTask = nil
         metadataTask?.cancel()
