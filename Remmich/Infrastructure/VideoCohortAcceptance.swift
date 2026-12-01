@@ -9,7 +9,7 @@
         /// 单个私人样本；group 仅接受两个公开分组代号，不接收文件名或路径。
         struct Sample: Decodable { let id: UUID; let group: String }
         /// 与启动 UUID 绑定的有界清单；network 只是报告标签，不改变网络行为。
-        struct Input: Decodable { let run: UUID; let network: String; let samples: [Sample] }
+        struct Input: Decodable { let run: UUID; let network: String; let samples: [Sample]; let panorama: Bool? }
         static var current: VideoCohortAcceptance?
         private let run: UUID
         private var rows: [[String: Any]] = []
@@ -65,7 +65,7 @@
                     guard input.run == run, ["lan", "weak"].contains(input.network),
                           !input.samples.isEmpty, input.samples.count <= 40,
                           Set(input.samples.map(\.id)).count == input.samples.count,
-                          input.samples.allSatisfy({ ["huangshan", "sun"].contains($0.group) }) else { throw CancellationError() }
+                          input.samples.allSatisfy({ ["huangshan", "sun", "panorama-mp4", "panorama-insv"].contains($0.group) }) else { throw CancellationError() }
                     let owner = media.management.generation
                     let endpoint = media.activeAPIURL
                     let wanted = Set(input.samples.map { $0.id.uuidString.lowercased() })
@@ -94,12 +94,19 @@
                         var maximumPosition = 0.0, playbackFailure = false, elapsed = 0.0, target = 12.0
                         report["currentIndex"] = index + 1; report["currentGroup"] = sample.group
                         write("running")
-                        while elapsed < 45 {
+                        var explicitPlayRequested = false
+                        var noGenerationBeforePlay = false
+                        while elapsed < (input.panorama == true ? 180 : 45) {
                             try await Task.sleep(for: .milliseconds(200))
                             guard media.scope == scope, media.management.generation == owner,
                                   media.activeAPIURL == endpoint, UIApplication.shared.applicationState == .active else { throw CancellationError() }
                             elapsed = Date().timeIntervalSince(openedAt)
                             if let session {
+                                if input.panorama == true, !explicitPlayRequested, elapsed >= 3, session.phase == .paused {
+                                    noGenerationBeforePlay = session.panoramaWindowRequests == 0
+                                    explicitPlayRequested = true
+                                    await session.play()
+                                }
                                 if case .failed = session.phase {
                                     playbackFailure = true; break
                                 }
@@ -109,7 +116,7 @@
                                 }
                                 let duration = session.timelineState.durationSeconds
                                 if duration > 0 {
-                                    target = min(12, max(0.1, duration - 0.3))
+                                    target = min(input.panorama == true ? 36 : 12, max(0.1, duration - 0.3))
                                 }
                                 if firstFrame != nil, maximumPosition >= target {
                                     break
@@ -119,13 +126,46 @@
                         let events = session?.player.currentItem?.accessLog()?.events ?? []
                         let stalls = events.reduce(0) { $0 + $1.numberOfStalls }
                         let observed = events.last?.observedBitrate ?? 0
+                        var panoramaEvidence: [String: Any] = [:]
+                        if input.panorama == true, let session, firstFrame != nil {
+                            session.pause()
+                            let before = session.panoramaWindowRequests
+                            try await Task.sleep(for: .seconds(4))
+                            panoramaEvidence["noGenerationBeforePlay"] = noGenerationBeforePlay
+                            panoramaEvidence["pauseStopsWindowRequests"] = before == session.panoramaWindowRequests
+                            panoramaEvidence["windowRequests"] = before
+                            panoramaEvidence["itemInstalls"] = session.panoramaItemInstallCount
+                            panoramaEvidence["samePlayerItem"] = session.panoramaItemInstallCount == 1
+                            for step in 0 ..< 3 {
+                                if step == 1 {
+                                    session.panoramaViewport = session.panoramaViewport.dragged(x: 0.22, y: -0.06)
+                                }
+                                if step == 2 {
+                                    session.panoramaViewport = session.panoramaViewport.zoomed(scale: 1.8)
+                                }
+                                let name = "panorama-\(run.uuidString)-\(index)-\(step).png"
+                                let url = URL.documentsDirectory.appending(path: name)
+                                session.panoramaCaptureURL = url
+                                for _ in 0 ..< 100 where session.panoramaCapturedURL != url {
+                                    try await Task.sleep(for: .milliseconds(50))
+                                }
+                                panoramaEvidence["capture\(step)"] = session.panoramaCapturedURL == url
+                            }
+                        }
                         let passed = firstFrame != nil && maximumPosition >= target && !playbackFailure
+                            && (input.panorama != true || (panoramaEvidence["noGenerationBeforePlay"] as? Bool == true
+                                    && panoramaEvidence["pauseStopsWindowRequests"] as? Bool == true
+                                    && panoramaEvidence["samePlayerItem"] as? Bool == true))
                         var row: [String: Any] = ["index": index + 1, "group": sample.group, "assetID": id,
                                                   "passed": passed, "elapsedSeconds": elapsed, "positionSeconds": maximumPosition,
                                                   "targetPositionSeconds": target, "playerFailed": playbackFailure, "stalls": stalls,
                                                   "observedBitrate": observed, "indicatedBitrate": events.last?.indicatedBitrate ?? 0,
                                                   "bytes": events.reduce(Int64(0)) { $0 + $1.numberOfBytesTransferred },
                                                   "origin": selectedOrigin, "transport": selectedTransport]
+                        row["panorama"] = panoramaEvidence
+                        row["audioCodec"] = session?.metadata?.audioCodec ?? "unknown"
+                        row["playerMuted"] = session?.player.isMuted ?? true
+                        row["audioCategory"] = AVAudioSession.sharedInstance().category.rawValue
                         if let firstFrame {
                             row["openToFirstFrameSeconds"] = firstFrame
                         }

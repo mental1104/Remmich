@@ -1,3 +1,5 @@
+原生全景集成（2026-12-01，本地特性分支）：复用同一 AVPlayer，经 VideoOutput/Metal 绘制单目等距柱状视频；INSV 只在显式播放后消费独立按需 HLS 接口，普通 AVKit/PiP 保留。无官方 API/SDK/mobile/、数据库或 NAS 部署变化。实际验证与边界见 [原生全景播放](panorama-playback.md) 和本次 change.log，未执行的设备/网络验收不能推断通过。
+
 ## Compact thumbnail chrome, 2026-12-01
 
 Source ribbons are now small circular glyphs with an on-demand legend; Photos identity and source-routing policy are unchanged. Favorites use a contrasting filled heart. The iPad grid/detail/return favorite sample and the source legend were visibly checked in Device Hub. No favorite mutation, source classification, upload, download or official API behavior was changed by this visual revision. Filmstrip and long-press preview favorite marks are not part of this acceptance claim.

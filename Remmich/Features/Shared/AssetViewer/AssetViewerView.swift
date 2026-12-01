@@ -291,7 +291,7 @@ struct AssetViewerView: View {
                             shownInfoBottomInset: shownInfoBottomInset
                         ))
                 let viewerRect = dismissalViewerRect ?? fittedViewerRect
-                let selectedMediaRect = selectedMediaRect(
+                let selectedMediaRect = videoPlaybackSession?.isPanorama == true && !showsInfo ? viewerRect : selectedMediaRect(
                     in: viewerRect,
                     infoProgress: infoProgress,
                     isLandscape: isLandscape
@@ -631,19 +631,39 @@ struct AssetViewerView: View {
     }
 
     /// 原有启动、视频、地点与详情任务保持修饰顺序和task身份；返回类型与主体/观察器分开推断。
-    private var viewerLoading: some View {
+    private var viewerPlaybackLoading: some View {
         viewerPresentation
             .task {
                 await session.start()
                 updateViewerPrefetch()
                 resetMemoryAutoRotation()
             }
-            .task(id: openingBlocksInput ? nil : videoPlaybackSession?.assetID) {
+            // 同一资产在端点退休后会创建新会话；对象身份确保重新准备并取消旧任务。
+            .task(id: openingBlocksInput ? nil : videoPlaybackSession.map { ObjectIdentifier($0) }) {
                 guard !openingBlocksInput, !isDismissing, let videoPlaybackSession else { return }
                 updateVideoNowPlayingTitle()
                 seedVideoNowPlayingArtwork()
-                await videoPlaybackSession.prepare(using: media)
+                // 先读取只读详情确认 INSV 身份；详情失败时禁止猜测为普通鱼眼视频。
+                await loadAssetDetail(videoPlaybackSession.assetID)
+                guard !Task.isCancelled, session.selectedAssetID == videoPlaybackSession.assetID,
+                      let detail = selectedAssetDetail
+                else {
+                    if !Task.isCancelled {
+                        videoPlaybackSession.sourceMetadataFailed()
+                    }
+                    return
+                }
+                guard let selected = session.selectedAsset else { return }
+                let kind = await media.panoramaVideoKind(for: selected, filename: detail.originalFileName)
+                guard !Task.isCancelled, session.selectedAssetID == videoPlaybackSession.assetID else { return }
+                videoPlaybackSession.configurePanorama(kind)
+                await videoPlaybackSession.prepare(using: media, autoplay: !videoPlaybackSession.isPanorama)
             }
+    }
+
+    /// 将播放准备与其余加载修饰符分开推断，保留原任务的顺序与取消身份。
+    private var viewerLoading: some View {
+        viewerPlaybackLoading
             .task(id: "\(session.selectedAssetID)|\(session.selectedAsset?.thumbnailRevision.timeIntervalSinceReferenceDate ?? 0)|\(openingIsActive)|\(isDismissing)") {
                 guard !openingIsActive, !isDismissing, let asset = session.selectedAsset, asset.mediaKind != .video else { return }
                 // 只升级当前停留的单张图片；快速翻页取消，不让相邻预取下载原片。
@@ -659,7 +679,15 @@ struct AssetViewerView: View {
                 guard !openingIsActive, !isDismissing, let asset = session.selectedAsset else { return }
                 await favorite.refresh(asset, manager: media.management, local: media.savedPhotosLibrary)
             }
-            .onChange(of: media.management.generation) { _, _ in favorite.reset() }
+            .onChange(of: media.management.generation) { _, _ in
+                favorite.reset()
+                videoPlaybackSession?.close()
+            }
+            .onChange(of: media.activeAPIURL) { _, _ in
+                videoPlaybackSession?.close()
+                videoPlaybackSession = nil
+                syncVideoPlaybackSession()
+            }
             .task(id: PlaceLoadRequest(assetID: session.selectedAssetID,
                                        coordinate: selectedPlaceCoordinate,
                                        revision: locations?.revision ?? 0,
@@ -874,7 +902,8 @@ struct AssetViewerView: View {
             .scrollTargetBehavior(.paging)
             .scrollPosition(id: $pagerPosition)
             .scrollDisabled(
-                !session.allowsHorizontalPaging
+                (videoPlaybackSession?.isPanorama == true && videoFirstFrameReady && !showsInfo)
+                    || !session.allowsHorizontalPaging
                     || zoomedAssetID == session.selectedAssetID
                     || isDismissalInteractionActive || openingBlocksInput
                     || viewerDragAxis == .vertical
@@ -961,7 +990,8 @@ struct AssetViewerView: View {
                             )
                         },
                         visibilityChanged: videoControlVisibilityChanged,
-                        routePresentationChanged: videoRoutePresentationChanged
+                        routePresentationChanged: videoRoutePresentationChanged,
+                        showInfo: { setInfoVisible(true) }
                     )
                     .environment(\.colorScheme, .dark)
                     .frame(
@@ -2093,7 +2123,7 @@ struct AssetViewerView: View {
     private func verticalDragChanged(translation: CGSize, startLocation: CGPoint, viewportSize: CGSize,
                                      viewportOrigin: CGPoint, viewerRect: CGRect, mediaRect: CGRect)
     {
-        guard !isDismissing, interactiveMapFrame?.offsetBy(dx: -viewportOrigin.x, dy: -viewportOrigin.y).contains(startLocation) != true else { return }
+        guard !(videoPlaybackSession?.isPanorama == true && videoFirstFrameReady && !showsInfo), !isDismissing, interactiveMapFrame?.offsetBy(dx: -viewportOrigin.x, dy: -viewportOrigin.y).contains(startLocation) != true else { return }
         viewerDragAxis = AssetViewerDragAxis.resolve(translation, lockedAxis: viewerDragAxis)
         guard viewerDragAxis == .vertical else { return }
         if openingIsActive, !isMemoryViewer, !showsInfo, translation.height > 0 {
@@ -2175,6 +2205,7 @@ struct AssetViewerView: View {
     private func verticalDragEnded(translation: CGSize, predictedEndTranslation: CGSize, startLocation: CGPoint,
                                    viewportSize: CGSize, viewportOrigin: CGPoint, viewerRect _: CGRect, mediaRect: CGRect)
     {
+        guard !(videoPlaybackSession?.isPanorama == true && videoFirstFrameReady && !showsInfo) else { return }
         let axis = viewerDragAxis ?? AssetViewerDragAxis.resolve(translation)
         defer { viewerDragAxis = nil; verticalDragRoute = nil }
         guard !isDismissing else { return }
@@ -3172,12 +3203,17 @@ struct AssetViewerView: View {
             }
             if case let .failed(failure) = session.phase {
                 VStack(spacing: 10) {
-                    Text(videoPlaybackFailureMessage(failure))
+                    Text(session.panoramaMessage ?? videoPlaybackFailureMessage(failure))
                         .font(.footnote)
                         .multilineTextAlignment(.center)
                     if failure.allowsRetry {
                         Button("Retry") {
                             Task { @MainActor in
+                                await loadAssetDetail(session.assetID)
+                                guard let detail = selectedAssetDetail, detail.id == session.assetID, let selected = self.session.selectedAsset else { return }
+                                let kind = await media.panoramaVideoKind(for: selected, filename: detail.originalFileName)
+                                guard !Task.isCancelled, self.session.selectedAssetID == session.assetID else { return }
+                                session.configurePanorama(kind)
                                 await session.retry(using: media)
                             }
                         }
@@ -3190,9 +3226,32 @@ struct AssetViewerView: View {
                 .frame(maxWidth: min(320, mediaRect.width - 48))
                 .position(x: mediaRect.midX, y: mediaRect.midY)
             }
+            if session.isPanorama, session.phase == .paused {
+                Button {
+                    Task { await session.play() }
+                } label: {
+                    Label("播放全景视频", systemImage: "play.fill")
+                        .padding(18)
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("asset-viewer-panorama-play")
+                .position(x: mediaRect.midX, y: mediaRect.midY)
+            }
+            if session.isPanorama, session.phase == .preparing {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text(session.panoramaMessage ?? "正在准备全景视频…")
+                        .font(.footnote)
+                    Button("暂停") { session.pause() }
+                        .buttonStyle(.bordered)
+                }
+                .padding(18)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .position(x: mediaRect.midX, y: mediaRect.midY)
+            }
             RemmichLoadingOverlay(
-                isLoading: ViewerVideoReadiness.showsLoading(isReadyForDisplay: videoFirstFrameReady,
-                                                             hasFailed: hasFailed),
+                isLoading: !session.isPanorama && session.phase != .paused && ViewerVideoReadiness.showsLoading(isReadyForDisplay: videoFirstFrameReady,
+                                                                                                                hasFailed: hasFailed),
                 label: "Preparing video"
             )
             .position(x: mediaRect.midX, y: mediaRect.midY)
