@@ -278,6 +278,9 @@ struct NativeAppTabShell: UIViewControllerRepresentable {
     let months: AnyView
     let weeks: AnyView
     let search: AnyView
+    /// Explicit handoff across the retained search UIHostingController boundary.
+    var searchNavigationRequestID: UUID?
+    var searchAccountGeneration: UUID?
     var locations: AssetLocationStore?
 
     func makeCoordinator() -> Coordinator {
@@ -522,6 +525,14 @@ struct NativeAppTabShell: UIViewControllerRepresentable {
                 yearsController.rootView = hostedRoot(next.years)
                 monthsController.rootView = hostedRoot(next.months)
                 weeksController.rootView = hostedRoot(next.weeks)
+            }
+
+            if previous.searchNavigationRequestID != next.searchNavigationRequestID
+                || previous.searchAccountGeneration != next.searchAccountGeneration
+            {
+                // Replace the value snapshot, keeping this hosting controller and
+                // the SearchView structural identity (query/scroll State) intact.
+                searchController.rootView = hostedRoot(next.search)
             }
 
             accountController.rootView = hostedRoot(next.account)

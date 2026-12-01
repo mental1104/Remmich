@@ -7,6 +7,16 @@ struct SearchView: View {
     let media: MediaLibraryController
     let assetDetails: any AssetDetailReading
     let showAccount: () -> Void
+    private var sidebarRequest: LibrarySidebarSearchRequest?
+    private var sidebarRequestConsumed: (UUID) -> Void = { _ in }
+    @State private var handledSidebarRequest: UUID?
+    @State private var presetExpansionRequest: UUID?
+    @State private var searchRequestRevision = UUID()
+    private struct SearchExecutionKey: Equatable {
+        let query: NativeSearchQuery
+        let revision: UUID
+    }
+
     private let searchReader: (any NativeSearchReading)?
     #if DEBUG
         private var searchCompletion: ((NativeSearchQuery) -> Void)?
@@ -34,13 +44,16 @@ struct SearchView: View {
     /// source保留账号候选读取，media/assetDetails复用原生显示，showAccount打开账号入口。
     /// searchReader仅供显式依赖注入；正常调用省略它，仍使用真实账号仓库，不产生演示结果。
     init(source: ImmichTimelineRepository?, media: MediaLibraryController, assetDetails: any AssetDetailReading,
-         showAccount: @escaping () -> Void, searchReader: (any NativeSearchReading)? = nil)
+         showAccount: @escaping () -> Void, searchReader: (any NativeSearchReading)? = nil,
+         sidebarRequest: LibrarySidebarSearchRequest? = nil, sidebarRequestConsumed: @escaping (UUID) -> Void = { _ in })
     {
         self.source = source
         self.media = media
         self.assetDetails = assetDetails
         self.showAccount = showAccount
         self.searchReader = searchReader
+        self.sidebarRequest = sidebarRequest
+        self.sidebarRequestConsumed = sidebarRequestConsumed
     }
 
     #if DEBUG
@@ -102,7 +115,7 @@ struct SearchView: View {
                 if let reference = query.queryAssetID {
                     referenceCard(reference)
                 }
-                SearchPresetsPanel(query: $query, manager: activePresetManager).padding(.horizontal)
+                SearchPresetsPanel(query: $query, manager: activePresetManager, expansionRequest: presetExpansionRequest).padding(.horizontal)
                 DisclosureGroup {
                     VStack {
                         Picker("Search mode", selection: Binding(get: { query.mode }, set: { mode in
@@ -291,12 +304,29 @@ struct SearchView: View {
             referencePreview = nil
         }), isPresented: $isSearchPresented, placement: .navigationBarDrawer(displayMode: .always), prompt: Text(L10n.string(query.mode.title)))
         .toolbar { AccountToolbarButton(action: showAccount) }
-        .task(id: query) { await search() }
+        .task(id: SearchExecutionKey(query: query, revision: searchRequestRevision)) { await search() }
+        .task(id: sidebarRequest?.id) {
+            guard let request = sidebarRequest, request.owner == media.management.generation,
+                  handledSidebarRequest != request.id else { return }
+            handledSidebarRequest = request.id
+            if let restored = request.query {
+                selection = nil
+                referencePreview = nil
+                query = restored
+                searchRequestRevision = request.id
+            }
+            if request.showsPresets {
+                presetExpansionRequest = request.id
+            }
+            sidebarRequestConsumed(request.id)
+        }
         .onChange(of: media.management.generation) { _, _ in
             store.invalidate()
             selection = nil
             referencePreview = nil
             query = .init()
+            handledSidebarRequest = nil
+            presetExpansionRequest = nil
             isSearchPresented = false
             people = []
             peopleError = nil

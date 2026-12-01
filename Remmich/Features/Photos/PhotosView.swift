@@ -384,6 +384,7 @@ struct PhotosView: View {
     var libraryMemories: [TimelineMemorySummary]?
     var loadOlderMemories: (() async -> Void)?
     let showAccount: (() -> Void)?
+    var sidebarNavigation: ((LibrarySidebarAction, UUID) -> Void)?
 
     @Namespace private var viewerNamespace
     @State private var viewportRuntime = TimelineViewportRuntime()
@@ -424,6 +425,7 @@ struct PhotosView: View {
     @State private var scenes = PhotosSceneState()
     @State private var sceneReloadRequest = 0
     @State private var selection = TimelineAssetSelection()
+    @State private var sidebarPresented = false
 
     private var isSelectingAssets: Bool {
         assetSelectionActive || selection.active
@@ -448,6 +450,29 @@ struct PhotosView: View {
         collectionTitle == nil && libraryMemories == nil && navigationPath.isEmpty
             && libraryRange == .all && isTabContentActivated && viewerRoute == nil && !hasInteractivePreview
             && (tabDestination == .photos || tabDestination == .videos)
+    }
+
+    private var showsSidebarControl: Bool {
+        sidebarNavigation != nil && showsSelectionControl
+    }
+
+    private var sidebarButton: some View {
+        Button { sidebarPresented = true } label: {
+            Image(systemName: "sidebar.left").frame(width: 44, height: 44)
+        }
+        .buttonStyle(.glass).buttonBorderShape(.circle)
+        .disabled(isSelectingAssets)
+        .accessibilityLabel("Library navigation")
+        .accessibilityIdentifier("library-sidebar-toggle")
+        .popover(isPresented: $sidebarPresented, arrowEdge: .top) {
+            LibraryNavigationSidebar(manager: media.management, destination: tabDestination,
+                                     navigate: { action, owner in
+                                         sidebarPresented = false
+                                         guard owner == media.management.generation else { return }
+                                         sidebarNavigation?(action, owner)
+                                     }, close: { sidebarPresented = false },
+                                     sceneControl: isSceneRoot ? AnyView(PhotosSceneControl(state: scenes, reload: reloadScenes)) : nil)
+        }
     }
 
     init(
@@ -480,7 +505,8 @@ struct PhotosView: View {
         loadTimeline: (() async -> Void)? = nil,
         libraryMemories: [TimelineMemorySummary]? = nil,
         loadOlderMemories: (() async -> Void)? = nil,
-        showAccount: (() -> Void)? = nil
+        showAccount: (() -> Void)? = nil,
+        sidebarNavigation: ((LibrarySidebarAction, UUID) -> Void)? = nil
     ) {
         self.store = store
         self.presentation = presentation
@@ -516,6 +542,7 @@ struct PhotosView: View {
         self.assetSelectionActive = assetSelectionActive
         self.libraryTimelineClearance = libraryTimelineClearance
         self.showAccount = showAccount
+        self.sidebarNavigation = sidebarNavigation
     }
 
     /// 场景只接主Photos根页；相簿、Library、视频、回忆及范围页保持原始独立生命周期。
@@ -563,11 +590,12 @@ struct PhotosView: View {
     private var sceneAwareTimeline: some View {
         timelineWithNavigationBar
             .task(id: sceneContext) { scheduleScenes() }
-            .onChange(of: media.management.generation) { _, _ in scenes.invalidate(); selection.cancel() }
+            .onChange(of: media.management.generation) { _, _ in scenes.invalidate(); selection.cancel(); sidebarPresented = false }
             .onChange(of: store.semanticContentRevision) { _, _ in selection.cancel() }
             .onChange(of: isTabContentActivated) {
                 _, active in if !active {
                     selection.cancel()
+                    sidebarPresented = false
                 }
             }
             .onChange(of: media.management.revision) { _, _ in scenes.reloadEvidence(); scheduleScenes() }
@@ -769,6 +797,10 @@ struct PhotosView: View {
                 ToolbarItem(placement: .principal) {
                     TimelineRangeNavigationTitle(title: title)
                 }
+            }
+            if UIDevice.current.userInterfaceIdiom == .pad, showsSidebarControl {
+                ToolbarItem(placement: .topBarLeading) { sidebarButton }
+                    .sharedBackgroundVisibility(.hidden)
             }
             if UIDevice.current.userInterfaceIdiom == .pad, showsSelectionControl {
                 ToolbarItem(placement: .topBarTrailing) { selectionToggle }
@@ -1256,7 +1288,9 @@ struct PhotosView: View {
                 }
             }
             .overlay(alignment: .topLeading) {
-                if showsSceneControl {
+                if UIDevice.current.userInterfaceIdiom == .phone, showsSidebarControl {
+                    sidebarButton.padding(.leading, 16).padding(.top, topInset + 8)
+                } else if sidebarNavigation == nil, showsSceneControl {
                     PhotosSceneControl(state: scenes, reload: reloadScenes)
                         .disabled(isSelectingAssets).padding(.leading, 16).padding(.top, topInset + 8)
                 }

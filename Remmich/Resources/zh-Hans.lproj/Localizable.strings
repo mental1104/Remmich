@@ -1826,3 +1826,19 @@
 "Original photos and videos will be saved to Photos. Items already in Photos will be skipped." = "将原始照片和视频保存到系统照片，已存在的项目会跳过。";
 
 "%lld selected" = "已选择 %lld 项";
+
+"Library navigation" = "图库导航";
+
+"Manage saved searches" = "管理已保存的搜索";
+
+"No saved searches" = "暂无已保存的搜索";
+
+"Display" = "显示";
+
+"Connection changed" = "连接已变更";
+
+"Open the collection again from the sidebar." = "请从侧栏重新打开此集合。";
+
+"Unable to open collection" = "无法打开集合";
+
+"Please open the sidebar and try again." = "请打开侧栏并重试。";

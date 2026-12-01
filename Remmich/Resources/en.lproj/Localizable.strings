@@ -1826,3 +1826,19 @@
 "Original photos and videos will be saved to Photos. Items already in Photos will be skipped." = "Original photos and videos will be saved to Photos. Items already in Photos will be skipped.";
 
 "%lld selected" = "%lld selected";
+
+"Library navigation" = "Library navigation";
+
+"Manage saved searches" = "Manage saved searches";
+
+"No saved searches" = "No saved searches";
+
+"Display" = "Display";
+
+"Connection changed" = "Connection changed";
+
+"Open the collection again from the sidebar." = "Open the collection again from the sidebar.";
+
+"Unable to open collection" = "Unable to open collection";
+
+"Please open the sidebar and try again." = "Please open the sidebar and try again.";

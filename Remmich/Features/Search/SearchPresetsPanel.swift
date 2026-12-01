@@ -4,6 +4,8 @@ import SwiftUI
 struct SearchPresetsPanel: View {
     @Binding var query: NativeSearchQuery
     let manager: LibraryManagementController
+    var expansionRequest: UUID?
+    @State private var expanded = false
     @State private var store = NativeSearchPresetStore()
     @State private var name = ""
     @State private var editing: NativeSearchPreset?
@@ -17,7 +19,7 @@ struct SearchPresetsPanel: View {
     }
 
     var body: some View {
-        DisclosureGroup("Saved searches") {
+        DisclosureGroup("Saved searches", isExpanded: $expanded) {
             VStack(alignment: .leading, spacing: 12) {
                 Button(L10n.string(store.busy ? "Loading" : "Reload saved searches")) { Task { conversionError = nil; await store.load(manager: manager) } }
                     .disabled(store.busy)
@@ -58,6 +60,11 @@ struct SearchPresetsPanel: View {
                         .accessibilityIdentifier("saved-search-error")
                 }
             }
+        }
+        .task(id: expansionRequest) {
+            guard expansionRequest != nil else { return }
+            expanded = true
+            await store.load(manager: manager)
         }
         .onChange(of: manager.generation) { _, _ in
             store.invalidate()

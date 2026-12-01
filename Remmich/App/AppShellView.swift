@@ -66,18 +66,20 @@ struct AppShellView: View {
     @State private var libraryPushGeneration = 0
     @State private var libraryCardAfterPathRecovery: LibraryHubDestination?
     @State private var searchPath = NavigationPath()
+    @State private var sidebarSearchRequest: LibrarySidebarSearchRequest?
+    @State private var sidebarCollectionRequest: LibrarySidebarCollectionRequest?
+    @State private var sidebarOwnsLibraryPath = false
+    @State private var sidebarNavigationFailed = false
     @State private var legacyViewerPresented = false
     @State private var viewerPresentations = AssetViewerPresentationStore()
     @State private var photosContentLoading = true
     @State private var videosContentLoading = true
 
-    var body: some View {
+    private var tabShell: some View {
         @Bindable var navigation = tabSelectionState
         // The native tab retains its hosting root across selections.
         let overviewState = albumsOverview
-        let inventoryContext = downloadsInventoryContext
-        let historyCoverID = inventoryContext == nil ? nil : media.exports.latestCompletedDownload?.id
-        NativeAppTabShell(
+        return NativeAppTabShell(
             selection: $navigation.selection,
             tabBarTop: $tabBarTop,
             rotationState: timelineRotationState,
@@ -155,7 +157,8 @@ struct AppShellView: View {
                             tabSelectionState: tabSelectionState,
                             tabDestination: .photos,
                             viewerPresentations: viewerPresentations,
-                            showAccount: showAccount
+                            showAccount: showAccount,
+                            sidebarNavigation: navigateSidebar
                         )
                     }
                 }
@@ -199,7 +202,8 @@ struct AppShellView: View {
                                     await videos.load()
                                 }
                             },
-                            showAccount: showAccount
+                            showAccount: showAccount,
+                            sidebarNavigation: navigateSidebar
                         )
                     }
                 }
@@ -342,232 +346,268 @@ struct AppShellView: View {
                 ) {
                     NavigationStack(path: $searchPath) {
                         SearchView(source: albumSource as? ImmichTimelineRepository, media: media,
-                                   assetDetails: assetDetails, showAccount: showAccount)
+                                   assetDetails: assetDetails, showAccount: showAccount,
+                                   sidebarRequest: sidebarSearchRequest, sidebarRequestConsumed: { id in
+                                       if sidebarSearchRequest?.id == id {
+                                           sidebarSearchRequest = nil
+                                       }
+                                   })
                     }
                 }
             ),
+            searchNavigationRequestID: sidebarSearchRequest?.id,
+            searchAccountGeneration: media.management.generation,
             locations: sessionController?.locations
         )
-        .nativeEdgeBackRoot()
-        .ignoresSafeArea(.container, edges: .all)
-        .background {
-            TimelineWindowSafeAreaReader { inset in
-                guard overviewState.windowTopInset != inset else { return }
-                overviewState.windowTopInset = inset
-            }
-        }
-        .environment(\.accountAvatarMedia, media)
-        // 同一管理观察器交付日期/伙伴索引核对，并通知原备份Controller；两条消费路径共用原账号上下文。
-        .onChange(of: media.management.revision) { _, _ in
-            sessionController?.libraryIndex.syncNow(metadataDates: media.management.takeMetadataDateProjections(),
-                                                    partnerTimelineRefresh: media.management.takePartnerTimelineRefreshRequest(), manager: media.management)
-            media.photoBackups.automaticLibraryChanged()
-            media.photoBackupAlbumAutomation.managementChanged(media.management.revision)
-        }
-        .onChange(of: media.photoBackups.running) {
-            _, running in if !running {
-                media.photoBackupAlbumAutomation.contentsChanged()
-            }
-        }
-        .onChange(of: media.localMediaMatches.revision) { _, _ in media.photoBackupAlbumAutomation.contentsChanged() }
-        .onChange(of: media.localMediaMatches.running) {
-            _, running in if !running {
-                media.photoBackupAlbumAutomation.contentsChanged()
-            }
-        }
-        .onChange(of: media.photoBackupAlbumSync.state.mappings) { _, _ in media.photoBackupAlbumAutomation.contentsChanged() }
-        .onAppear { media.logShellPresented() }
-        .task(id: "\(exportScenePhase):\(routeStatus):\(activeRoute?.endpoint.absoluteString ?? ""):\(session.userID)") {
-            guard exportScenePhase == .active, routeStatus == .connected else { return }
-            while !Task.isCancelled {
-                await libraryIndex.discoverServerUpdates(visibleSummaries: photos.bucketSummaries)
-                do { try await Task.sleep(for: .seconds(15)) } catch { return }
-            }
-        }
-        .task(id: media.hasShownStartupPhoto || photos.loadState == .empty) {
-            #if DEBUG
-                guard media.hasShownStartupPhoto || photos.loadState == .empty,
-                      let probe = LiveDeviceAcceptanceProbe.current, probe.claimShellNavigation() else { return }
-                tabSelectionState.selection = probe.scenario == .cache ? .account : probe.scenario == .video ? .videos : .photos
-                if probe.scenario == .arrivals, let sessionController {
-                    probe.startArrivals(session: sessionController)
+    }
+
+    private var sidebarShell: some View {
+        let overviewState = albumsOverview
+        return tabShell
+            .task(id: sidebarCollectionRequest?.id) { await openSidebarCollection() }
+            .onChange(of: media.management.generation) { _, _ in
+                sidebarSearchRequest = nil
+                sidebarCollectionRequest = nil
+                sidebarNavigationFailed = false
+                if sidebarOwnsLibraryPath {
+                    libraryCardAfterPathRecovery = nil
+                    libraryPushGeneration &+= 1
+                    clearLibraryNavigationPath()
+                    sidebarOwnsLibraryPath = false
                 }
-            #endif
-        }
-        .onChange(of: media.photoBackups.backgroundAutomaticEnabled) { _, _ in
-            // 冷恢复或明确修改同意后更新原系统请求；不会移动已排请求的最早日期。
-            LibraryBackgroundSyncCoordinator.shared.scheduleNextSync()
-        }
-        .onChange(of: media.scope, initial: true) { _, _ in media.exports.detailReader = assetDetails }
-        .onChange(of: exportScenePhase, initial: true) { _, phase in
-            media.exports.sceneActivityChanged(active: phase == .active)
-            media.photoBackups.automaticConditionsChanged(using: media.management, scope: media.scope, active: phase == .active)
-            media.photoBackupAlbumAutomation.conditionsChanged(using: media.management, scope: media.scope, active: phase == .active)
-            if phase == .active {
-                // 恢复当前账号本机关联；只检查已有权限，重复前台事件复用当前扫描，不主动弹授权框。
-                media.localMediaMatches.restoreAndRefresh(using: media.management, scope: media.scope)
-                Task { await media.exports.reconcile() }
             }
-        }
-        .onChange(of: isPrimaryContentLoading, initial: true) { _, loading in
-            primaryContentLoadingChanged?(loading)
-        }
-        .overlay(alignment: .topLeading) {
-            #if DEBUG
-                if ProcessInfo.processInfo.arguments.contains("-ui-testing-range-library") {
-                    Text(String(describing: tabBarTop))
-                        .frame(width: 1, height: 1)
-                        .opacity(0.01)
-                        .allowsHitTesting(false)
-                        .accessibilityIdentifier("timeline-test-tab-bar-top")
+            .alert("Unable to open collection", isPresented: $sidebarNavigationFailed) {
+                Button("OK", role: .cancel) {}
+            } message: { Text("Please open the sidebar and try again.") }
+            .nativeEdgeBackRoot()
+            .ignoresSafeArea(.container, edges: .all)
+            .background {
+                TimelineWindowSafeAreaReader { inset in
+                    guard overviewState.windowTopInset != inset else { return }
+                    overviewState.windowTopInset = inset
                 }
-            #endif
-        }
-        .accessibilityHidden(viewerPresentations.activeID != nil)
-        .overlay { AssetViewerPresentationOverlay(presentations: viewerPresentations) }
-        .onChange(of: viewerPresented || !viewerPresentations.entries.isEmpty) { _, presented in
-            libraryIndex.setTimelinePublicationDeferred(presented)
-        }
-        .task(id: media.hasShownStartupPhoto || photos.loadState == .empty) {
-            guard let sessionController, media.hasShownStartupPhoto || photos.loadState == .empty else { return }
-            if !tabContentActivationState.isHydrated(.search) {
-                tabContentActivationState.prepare(.search)
             }
-            async let videoOpening: Void = prepareVideosOpening(using: sessionController)
-            if !tabContentActivationState.isHydrated(.library) {
-                tabContentActivationState.prepare(.library)
+            .environment(\.accountAvatarMedia, media)
+            // 同一管理观察器交付日期/伙伴索引核对，并通知原备份Controller；两条消费路径共用原账号上下文。
+            .onChange(of: media.management.revision) { _, _ in
+                sessionController?.libraryIndex.syncNow(metadataDates: media.management.takeMetadataDateProjections(),
+                                                        partnerTimelineRefresh: media.management.takePartnerTimelineRefreshRequest(), manager: media.management)
+                media.photoBackups.automaticLibraryChanged()
+                media.photoBackupAlbumAutomation.managementChanged(media.management.revision)
             }
-            await prepareAlbumsOpening(in: overviewState, preloading: true)
-            await videoOpening
-        }
-        .task(id: libraryCoverRequest) {
-            guard libraryCoverRequest.isActive, let source = sessionController?.timeline, let window = openingWindow else { return }
-            await libraryOpening.prepareCovers(source: source, media: media, viewport: .init(window: window), camera: libraryCameraMetadata)
-            if !Task.isCancelled, libraryCoverRequest.endpoint != nil {
+            .onChange(of: media.photoBackups.running) {
+                _, running in if !running {
+                    media.photoBackupAlbumAutomation.contentsChanged()
+                }
+            }
+            .onChange(of: media.localMediaMatches.revision) { _, _ in media.photoBackupAlbumAutomation.contentsChanged() }
+            .onChange(of: media.localMediaMatches.running) {
+                _, running in if !running {
+                    media.photoBackupAlbumAutomation.contentsChanged()
+                }
+            }
+            .onChange(of: media.photoBackupAlbumSync.state.mappings) { _, _ in media.photoBackupAlbumAutomation.contentsChanged() }
+            .onAppear { media.logShellPresented() }
+    }
+
+    private var lifecycleShell: some View {
+        sidebarShell
+            .task(id: "\(exportScenePhase):\(routeStatus):\(activeRoute?.endpoint.absoluteString ?? ""):\(session.userID)") {
+                guard exportScenePhase == .active, routeStatus == .connected else { return }
+                while !Task.isCancelled {
+                    await libraryIndex.discoverServerUpdates(visibleSummaries: photos.bucketSummaries)
+                    do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                }
+            }
+            .task(id: media.hasShownStartupPhoto || photos.loadState == .empty) {
+                #if DEBUG
+                    guard media.hasShownStartupPhoto || photos.loadState == .empty,
+                          let probe = LiveDeviceAcceptanceProbe.current, probe.claimShellNavigation() else { return }
+                    tabSelectionState.selection = probe.scenario == .cache ? .account : probe.scenario == .video ? .videos : .photos
+                    if probe.scenario == .arrivals, let sessionController {
+                        probe.startArrivals(session: sessionController)
+                    }
+                #endif
+            }
+            .onChange(of: media.photoBackups.backgroundAutomaticEnabled) { _, _ in
+                // 冷恢复或明确修改同意后更新原系统请求；不会移动已排请求的最早日期。
+                LibraryBackgroundSyncCoordinator.shared.scheduleNextSync()
+            }
+            .onChange(of: media.scope, initial: true) { _, _ in media.exports.detailReader = assetDetails }
+            .onChange(of: exportScenePhase, initial: true) { _, phase in
+                media.exports.sceneActivityChanged(active: phase == .active)
+                media.photoBackups.automaticConditionsChanged(using: media.management, scope: media.scope, active: phase == .active)
+                media.photoBackupAlbumAutomation.conditionsChanged(using: media.management, scope: media.scope, active: phase == .active)
+                if phase == .active {
+                    // 恢复当前账号本机关联；只检查已有权限，重复前台事件复用当前扫描，不主动弹授权框。
+                    media.localMediaMatches.restoreAndRefresh(using: media.management, scope: media.scope)
+                    Task { await media.exports.reconcile() }
+                }
+            }
+            .onChange(of: isPrimaryContentLoading, initial: true) { _, loading in
+                primaryContentLoadingChanged?(loading)
+            }
+            .overlay(alignment: .topLeading) {
+                #if DEBUG
+                    if ProcessInfo.processInfo.arguments.contains("-ui-testing-range-library") {
+                        Text(String(describing: tabBarTop))
+                            .frame(width: 1, height: 1)
+                            .opacity(0.01)
+                            .allowsHitTesting(false)
+                            .accessibilityIdentifier("timeline-test-tab-bar-top")
+                    }
+                #endif
+            }
+            .accessibilityHidden(viewerPresentations.activeID != nil)
+            .overlay { AssetViewerPresentationOverlay(presentations: viewerPresentations) }
+            .onChange(of: viewerPresented || !viewerPresentations.entries.isEmpty) { _, presented in
+                libraryIndex.setTimelinePublicationDeferred(presented)
+            }
+    }
+
+    private var preparedShell: some View {
+        let overviewState = albumsOverview
+        return lifecycleShell
+            .task(id: media.hasShownStartupPhoto || photos.loadState == .empty) {
+                guard let sessionController, media.hasShownStartupPhoto || photos.loadState == .empty else { return }
+                if !tabContentActivationState.isHydrated(.search) {
+                    tabContentActivationState.prepare(.search)
+                }
+                async let videoOpening: Void = prepareVideosOpening(using: sessionController)
+                if !tabContentActivationState.isHydrated(.library) {
+                    tabContentActivationState.prepare(.library)
+                }
+                await prepareAlbumsOpening(in: overviewState, preloading: true)
+                await videoOpening
+            }
+            .task(id: libraryCoverRequest) {
+                guard libraryCoverRequest.isActive, let source = sessionController?.timeline, let window = openingWindow else { return }
+                await libraryOpening.prepareCovers(source: source, media: media, viewport: .init(window: window), camera: libraryCameraMetadata)
+                if !Task.isCancelled, libraryCoverRequest.endpoint != nil {
+                    libraryIndex.collections.start()
+                }
+            }
+            .task(id: libraryPath.isEmpty && mayWarmLibraryCovers ? libraryIndex.collections.publicationRevision : nil) {
+                guard libraryPath.isEmpty, libraryIndex.collections.publicationRevision > 0, mayWarmLibraryCovers,
+                      let source = sessionController?.timeline, let window = openingWindow else { return }
+                await libraryOpening.refreshIndexedCovers(revision: libraryIndex.collections.publicationRevision,
+                                                          source: source, media: media, viewport: .init(window: window),
+                                                          camera: libraryCameraMetadata)
+            }
+            .task(id: libraryIndex.collections.featureRevision) {
+                guard libraryIndex.collections.featureRevision > 0, let source = sessionController?.timeline else { return }
+                await libraryOpening.refreshIndexedPreferences(source: source)
+            }
+            .task(id: libraryCoverEndpoint == nil ? nil : libraryIndex.thumbnailWarmingLastUpdatedAt) {
+                guard libraryCoverEndpoint != nil, libraryIndex.thumbnailWarmingLastUpdatedAt != nil,
+                      let scale = openingWindow?.traitCollection.displayScale else { return }
+                await libraryOpening.refreshIncompleteTakenCover(media: media, scale: scale)
+            }
+            .task(id: libraryPlacesCoverRequest) {
+                guard let request = libraryPlacesCoverRequest, let sessionController, let scale = openingWindow?.traitCollection.displayScale else {
+                    libraryOpening.placesCover.stop()
+                    return
+                }
+                await libraryOpening.placesCover.prepare(store: sessionController.libraryIndexStore, scope: MediaAccountScope(session: session),
+                                                         locations: sessionController.locations, dark: request.dark, scale: scale)
+            }
+            .task(id: libraryDestinationRequest) {
+                guard libraryDestinationRequest.isActive else {
+                    libraryOpening.stopDestinationImages()
+                    return
+                }
+                guard let window = openingWindow else { return }
+                let viewport = LibraryOpeningViewport(window: window)
+                if let source = sessionController?.timeline {
+                    await libraryOpening.prepareDestinations(source: source, media: media, viewport: viewport, camera: libraryCameraMetadata)
+                }
+            }
+            .onChange(of: libraryIndex.lastUpdatedAt) {
+                guard libraryCoverEndpoint != nil else { return }
                 libraryIndex.collections.start()
             }
-        }
-        .task(id: libraryPath.isEmpty && mayWarmLibraryCovers ? libraryIndex.collections.publicationRevision : nil) {
-            guard libraryPath.isEmpty, libraryIndex.collections.publicationRevision > 0, mayWarmLibraryCovers,
-                  let source = sessionController?.timeline, let window = openingWindow else { return }
-            await libraryOpening.refreshIndexedCovers(revision: libraryIndex.collections.publicationRevision,
-                                                      source: source, media: media, viewport: .init(window: window),
-                                                      camera: libraryCameraMetadata)
-        }
-        .task(id: libraryIndex.collections.featureRevision) {
-            guard libraryIndex.collections.featureRevision > 0, let source = sessionController?.timeline else { return }
-            await libraryOpening.refreshIndexedPreferences(source: source)
-        }
-        .task(id: libraryCoverEndpoint == nil ? nil : libraryIndex.thumbnailWarmingLastUpdatedAt) {
-            guard libraryCoverEndpoint != nil, libraryIndex.thumbnailWarmingLastUpdatedAt != nil,
-                  let scale = openingWindow?.traitCollection.displayScale else { return }
-            await libraryOpening.refreshIncompleteTakenCover(media: media, scale: scale)
-        }
-        .task(id: libraryPlacesCoverRequest) {
-            guard let request = libraryPlacesCoverRequest, let sessionController, let scale = openingWindow?.traitCollection.displayScale else {
-                libraryOpening.placesCover.stop()
-                return
+            .onChange(of: mayWarmLibraryCovers, initial: true) { _, active in
+                if active {
+                    savedPhotos.startObserving()
+                } else {
+                    savedPhotos.stopObserving()
+                }
             }
-            await libraryOpening.placesCover.prepare(store: sessionController.libraryIndexStore, scope: MediaAccountScope(session: session),
-                                                     locations: sessionController.locations, dark: request.dark, scale: scale)
-        }
-        .task(id: libraryDestinationRequest) {
-            guard libraryDestinationRequest.isActive else {
-                libraryOpening.stopDestinationImages()
-                return
+            .onDisappear { savedPhotos.stopObserving() }
+    }
+
+    private var inventoryShell: some View {
+        let inventoryContext = downloadsInventoryContext
+        let historyCoverID = inventoryContext == nil ? nil : media.exports.latestCompletedDownload?.id
+        return preparedShell
+            .task(id: inventoryContext) {
+                guard let context = inventoryContext else { return }
+                await prepareSavedPhotosInventory(context)
+                if !Task.isCancelled, let item = savedPhotos.items.first, let scale = openingWindow?.traitCollection.displayScale {
+                    await savedPhotos.prepareCardCover(.init(item: item, pixels: LibraryCollectionCardMetrics.coverPixels(scale: scale)))
+                }
             }
-            guard let window = openingWindow else { return }
-            let viewport = LibraryOpeningViewport(window: window)
-            if let source = sessionController?.timeline {
-                await libraryOpening.prepareDestinations(source: source, media: media, viewport: viewport, camera: libraryCameraMetadata)
+            .task(id: tabSelectionState.selection == .library ? inventoryContext : nil) {
+                guard tabSelectionState.selection == .library, let context = inventoryContext, let window = openingWindow else { return }
+                let viewport = LibraryOpeningViewport(window: window)
+                libraryOpening.prepareHistoryRows(media: media, viewport: viewport)
+                await prepareSavedPhotosInventory(context)
+                guard !Task.isCancelled else { return }
+                await libraryOpening.prepareDownloads(library: savedPhotos, scope: context.scope, viewport: viewport)
             }
-        }
-        .onChange(of: libraryIndex.lastUpdatedAt) {
-            guard libraryCoverEndpoint != nil else { return }
-            libraryIndex.collections.start()
-        }
-        .onChange(of: mayWarmLibraryCovers, initial: true) { _, active in
-            if active {
-                savedPhotos.startObserving()
-            } else {
-                savedPhotos.stopObserving()
+            .task(id: historyCoverID) {
+                guard let id = historyCoverID, let job = media.exports.latestCompletedDownload, job.id == id,
+                      let context = inventoryContext, let scale = openingWindow?.traitCollection.displayScale else { return }
+                await prepareSavedPhotosInventory(context)
+                guard !Task.isCancelled else { return }
+                await libraryOpening.prepareHistoryCover(job, savedPhotos: savedPhotos, media: media, scale: scale)
             }
-        }
-        .onDisappear { savedPhotos.stopObserving() }
-        .task(id: inventoryContext) {
-            guard let context = inventoryContext else { return }
-            await prepareSavedPhotosInventory(context)
-            if !Task.isCancelled, let item = savedPhotos.items.first, let scale = openingWindow?.traitCollection.displayScale {
-                await savedPhotos.prepareCardCover(.init(item: item, pixels: LibraryCollectionCardMetrics.coverPixels(scale: scale)))
+    }
+
+    var body: some View {
+        let overviewState = albumsOverview
+        return inventoryShell
+            .task(id: tabSelectionState.selection) {
+                guard tabSelectionState.selection == .albums else { return }
+                await prepareAlbumsOpening(in: overviewState, preloading: false)
             }
-        }
-        .task(id: tabSelectionState.selection == .library ? inventoryContext : nil) {
-            guard tabSelectionState.selection == .library, let context = inventoryContext, let window = openingWindow else { return }
-            let viewport = LibraryOpeningViewport(window: window)
-            libraryOpening.prepareHistoryRows(media: media, viewport: viewport)
-            await prepareSavedPhotosInventory(context)
-            guard !Task.isCancelled else { return }
-            await libraryOpening.prepareDownloads(library: savedPhotos, scope: context.scope, viewport: viewport)
-        }
-        .task(id: historyCoverID) {
-            guard let id = historyCoverID, let job = media.exports.latestCompletedDownload, job.id == id,
-                  let context = inventoryContext, let scale = openingWindow?.traitCollection.displayScale else { return }
-            await prepareSavedPhotosInventory(context)
-            guard !Task.isCancelled else { return }
-            await libraryOpening.prepareHistoryCover(job, savedPhotos: savedPhotos, media: media, scale: scale)
-        }
-        .task(id: tabSelectionState.selection) {
-            guard tabSelectionState.selection == .albums else { return }
-            await prepareAlbumsOpening(in: overviewState, preloading: false)
-        }
-        .task(id: albumsPath.count) {
-            // The tab host retains its content. Observe the cleared path from the shell.
-            guard albumsPath.isEmpty, let albumAfterPathRecovery else { return }
-            await Task.yield()
-            guard !Task.isCancelled, albumsPath.isEmpty, self.albumAfterPathRecovery == albumAfterPathRecovery else { return }
-            self.albumAfterPathRecovery = nil
-            guard tabSelectionState.canActivateContent(in: .albums) else { return }
-            pushAlbum(albumAfterPathRecovery)
-        }
-        .task(id: libraryPath.count) {
-            guard libraryPath.isEmpty else { return }
-            libraryOpening.places.dismissSelectedPlace()
-            guard let card = libraryCardAfterPathRecovery else { return }
-            await Task.yield()
-            guard !Task.isCancelled, libraryPath.isEmpty, libraryCardAfterPathRecovery == card else { return }
-            libraryCardAfterPathRecovery = nil
-            guard tabSelectionState.canActivateContent(in: .library) else { return }
-            pushLibraryCard(card)
-        }
-        .onChange(of: tabSelectionState.selection) { previous, current in
-            if current == .albums || current == .library {
-                librarySection = current
+            .task(id: albumsPath.count) { await recoverAlbumNavigation() }
+            .task(id: libraryPath.count) { await recoverLibraryNavigation() }
+            .onChange(of: tabSelectionState.selection) { previous, current in
+                if current != .library {
+                    sidebarCollectionRequest = nil
+                }
+                if current != .search {
+                    sidebarSearchRequest = nil
+                }
+                if current == .albums || current == .library {
+                    librarySection = current
+                }
+                if previous == .albums, current != .albums {
+                    albumAfterPathRecovery = nil
+                    media.cancelPrefetching()
+                }
+                if previous == .library, current != .library {
+                    libraryCardAfterPathRecovery = nil
+                }
+                if current == .library {
+                    reconcileLibraryNavigationRoot()
+                }
+                if current != .photos, current != .videos {
+                    media.resumeOpeningPhotosHydration()
+                }
+                guard current == .years || current == .months || current == .weeks else { return }
+                if previous == .photos {
+                    photosTimelineRuntime.beginGrouping()
+                } else if previous == .videos {
+                    videosTimelineRuntime.beginGrouping()
+                }
             }
-            if previous == .albums, current != .albums {
-                albumAfterPathRecovery = nil
-                media.cancelPrefetching()
+            .onDisappear {
+                tabSelectionState.isPageInteractionActive = false
+                viewerPresentations.removeAll()
             }
-            if previous == .library, current != .library {
-                libraryCardAfterPathRecovery = nil
-            }
-            if current == .library {
-                reconcileLibraryNavigationRoot()
-            }
-            if current != .photos, current != .videos {
-                media.resumeOpeningPhotosHydration()
-            }
-            guard current == .years || current == .months || current == .weeks else { return }
-            if previous == .photos {
-                photosTimelineRuntime.beginGrouping()
-            } else if previous == .videos {
-                videosTimelineRuntime.beginGrouping()
-            }
-        }
-        .onDisappear {
-            tabSelectionState.isPageInteractionActive = false
-            viewerPresentations.removeAll()
-        }
-        .environment(\.assetLocations, sessionController?.locations)
+            .environment(\.assetLocations, sessionController?.locations)
     }
 
     private func retapAlbums() {
@@ -601,6 +641,92 @@ struct AppShellView: View {
 
     private func pushAlbum(_ album: AlbumSummary) {
         withAnimation { albumsPath.append(album) }
+    }
+
+    private func recoverAlbumNavigation() async {
+        // The tab host retains its content. Observe the cleared path from the shell.
+        guard albumsPath.isEmpty, let album = albumAfterPathRecovery else { return }
+        await Task.yield()
+        guard !Task.isCancelled, albumsPath.isEmpty, albumAfterPathRecovery == album else { return }
+        albumAfterPathRecovery = nil
+        guard tabSelectionState.canActivateContent(in: .albums) else { return }
+        pushAlbum(album)
+    }
+
+    private func recoverLibraryNavigation() async {
+        guard libraryPath.isEmpty else { return }
+        libraryOpening.places.dismissSelectedPlace()
+        guard let card = libraryCardAfterPathRecovery else { return }
+        await Task.yield()
+        guard !Task.isCancelled, libraryPath.isEmpty, libraryCardAfterPathRecovery == card else { return }
+        libraryCardAfterPathRecovery = nil
+        guard tabSelectionState.canActivateContent(in: .library) else { return }
+        pushLibraryCard(card)
+    }
+
+    /// Navigation only: Photos/Videos retain their original runtime and scroll position.
+    private func navigateSidebar(_ action: LibrarySidebarAction, owner: UUID) {
+        guard owner == media.management.generation else { return }
+        sidebarNavigationFailed = false
+        switch action {
+        case .photos: tabSelectionState.selection = .photos
+        case .videos: tabSelectionState.selection = .videos
+        case .albums:
+            librarySection = .albums
+            tabSelectionState.selection = .albums
+        case let .savedSearch(query):
+            searchPath = NavigationPath()
+            sidebarSearchRequest = LibrarySidebarSearchRequest(owner: owner, query: query, showsPresets: false)
+            tabSelectionState.selection = .search
+        case .savedSearches:
+            searchPath = NavigationPath()
+            sidebarSearchRequest = LibrarySidebarSearchRequest(owner: owner, query: nil, showsPresets: true)
+            tabSelectionState.selection = .search
+        case .favorites, .archive, .trash:
+            sidebarCollectionRequest = LibrarySidebarCollectionRequest(owner: owner, action: action)
+            librarySection = .library
+            tabSelectionState.selection = .library
+        }
+    }
+
+    private func openSidebarCollection() async {
+        guard let request = sidebarCollectionRequest,
+              request.owner == media.management.generation,
+              let collection = request.action.collection else { return }
+        libraryCardAfterPathRecovery = nil
+        libraryPushGeneration &+= 1
+        if !libraryPath.isEmpty {
+            clearLibraryNavigationPath()
+        }
+        // Wait only for the native tab/navigation transition, never a full-library read.
+        for _ in 0 ..< 100 {
+            guard !Task.isCancelled, sidebarCollectionRequest?.id == request.id,
+                  request.owner == media.management.generation else { return }
+            if tabSelectionState.canActivateContent(in: .library), libraryNavigationRoot.isSettledRoot {
+                let source: any TimelineReading = if let sessionController {
+                    sessionController.timeline
+                } else {
+                    albumSource
+                }
+                let card = LibraryHubDestination(id: request.id) {
+                    AnyView(SidebarLibraryCollection(owner: request.owner, collection: collection, source: source,
+                                                     media: media, assetDetails: assetDetails,
+                                                     navigation: tabSelectionState, viewerPresentations: viewerPresentations,
+                                                     tabBarTop: $tabBarTop))
+                }
+                sidebarOwnsLibraryPath = true
+                pushLibraryCard(card)
+                if sidebarCollectionRequest?.id == request.id {
+                    sidebarCollectionRequest = nil
+                }
+                return
+            }
+            do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+        }
+        guard !Task.isCancelled, sidebarCollectionRequest?.id == request.id,
+              request.owner == media.management.generation else { return }
+        sidebarCollectionRequest = nil
+        sidebarNavigationFailed = true
     }
 
     private func openLibraryCard(_ card: LibraryHubDestination) {
