@@ -59,6 +59,7 @@ final class MediaLibraryController {
     @ObservationIgnored private let localLivePhotoRemote: (any LocalMediaMatchingReading)?
     @ObservationIgnored private var mediaReadOrigins: [MediaReadOriginKey: MediaReadOriginBox] = [:]
     @ObservationIgnored private var mediaReadOriginClock: UInt64 = 0
+    @ObservationIgnored private var hlsCapability: (owner: UUID, endpoint: URL, enabled: Bool, expires: Date)?
     private struct HLSFallbackKey: Hashable {
         let assetID: String
         let revision: Date
@@ -1634,6 +1635,32 @@ final class MediaLibraryController {
             targetPixels: nil
         )
         return Self.mediaURL(for: descriptor, apiURL: activeAPIURL)
+    }
+
+    /// 查询账号/地址绑定的能力，构造本次打开的单会话 HLS URL；旧服务端返回 nil。
+    /// - Parameters: assetID 为资产 UUID；playbackID 在同一详情重试前保持稳定。
+    /// - Returns: 不触发转码的配置；网络/鉴权故障抛出，不自动转读原片。
+    func forkHLSPlayback(assetID: String, playbackID: UUID) async throws -> ForkHLSPlayback? {
+        guard let session, let endpoint = activeAPIURL, let scope, UUID(uuidString: assetID) != nil else {
+            throw AuthenticatedVideoStreamError.invalidRequest
+        }
+        let owner = management.generation
+        let enabled: Bool
+        if let cached = hlsCapability, cached.owner == owner, cached.endpoint == endpoint, cached.expires > Date() {
+            enabled = cached.enabled
+        } else {
+            enabled = try await ForkHLSPlayback.supported(baseURL: endpoint, authorization: "Bearer \(session.accessToken)")
+            try validateLocalMediaContext(scope: scope, accountGeneration: owner)
+            guard activeAPIURL == endpoint else { throw CancellationError() }
+            hlsCapability = (owner, endpoint, enabled, Date().addingTimeInterval(60))
+        }
+        try Task.checkCancellation()
+        try validateLocalMediaContext(scope: scope, accountGeneration: owner)
+        guard activeAPIURL == endpoint else { throw CancellationError() }
+        guard enabled else { return nil }
+        return ForkHLSPlayback(stream: .init(assetID: assetID,
+                                             url: endpoint.appending(path: "fork/video-playback/\(assetID)/\(playbackID.uuidString.lowercased())/main.m3u8"),
+                                             authorization: "Bearer \(session.accessToken)"), assetRoot: endpoint.appending(path: "assets/\(assetID)"))
     }
 
     func videoStreamConfiguration(

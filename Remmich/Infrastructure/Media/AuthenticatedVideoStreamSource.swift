@@ -245,7 +245,6 @@ final nonisolated class AuthenticatedVideoStreamSource: NSObject, @unchecked Sen
             throw AuthenticatedVideoStreamError.invalidResponse
         }
         bytes.task.cancel()
-        try await validateHLSInitialization(configuration: configuration, playlistURL: target, session: session)
         let cookie = try playbackCookie(configuration: configuration)
         return AVURLAsset(url: target, options: [
             AVURLAssetHTTPCookiesKey: [cookie],

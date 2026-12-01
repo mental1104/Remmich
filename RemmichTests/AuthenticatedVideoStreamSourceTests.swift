@@ -5,22 +5,14 @@ import Testing
 
 struct AuthenticatedVideoStreamSourceTests {
     @Test(arguments: ["empty", "timeout", "drip", "valid", "no-map", "external-map", "oversize", "mp4"])
-    func validatesOnlyBoundedScopedHLSInitialization(_ mode: String) async throws {
+    func legacyClassificationDoesNotPreflightAnotherSession(_ mode: String) async throws {
         let session = URLSessionConfiguration.ephemeral
         session.protocolClasses = [HLSInitializationFixtureProtocol.self]
         let url = try #require(URL(string: "https://hls-init-fixture.invalid/api/assets/\(mode)/video/playback"))
         let configuration = AuthenticatedVideoStreamConfiguration(assetID: mode, url: url, authorization: "Bearer fixture")
-        let started = ContinuousClock.now
-        do {
-            let asset = try await AuthenticatedVideoStreamSource.nativeHLSAssetIfNeeded(configuration: configuration, sessionConfiguration: session)
-            #expect(mode != "empty" && mode != "timeout" && mode != "drip")
-            #expect((asset == nil) == (mode == "mp4"))
-        } catch AuthenticatedVideoStreamError.emptyHLSInitialization {
-            #expect(mode == "empty")
-        } catch AuthenticatedVideoStreamError.hlsInitializationTimedOut {
-            #expect(mode == "timeout" || mode == "drip")
-            #expect(started.duration(to: .now) < .seconds(3))
-        }
+        // 兼容入口只分类响应，不为预热另建 HLS 会话或读取初始化分片。
+        let asset = try await AuthenticatedVideoStreamSource.nativeHLSAssetIfNeeded(configuration: configuration, sessionConfiguration: session)
+        #expect((asset == nil) == (mode == "mp4"))
     }
 
     @Test func initializationProbesCannotEscapeTheAssetOrOrigin() throws {
