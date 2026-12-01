@@ -11,6 +11,9 @@
             let origin: String?
             let heartbeatSamples: Int
             let maximumMainActorHeartbeatGapMilliseconds: Double
+            let playbackPositionSeconds: Double
+            let durationSeconds: Double
+            let bufferedSecondsAhead: Double
         }
 
         private static var latestRun: UUID?
@@ -22,6 +25,9 @@
         private var origin: String?
         private var sampleCount = 0
         private var maximumGap = 0.0
+        private var playbackPosition = 0.0
+        private var duration = 0.0
+        private var bufferedAhead = 0.0
         private var heartbeat: Task<Void, Never>?
 
         init() {
@@ -45,8 +51,15 @@
 
         deinit { heartbeat?.cancel() }
 
+        /// Sample existing player observations; the two-second writer owns disk I/O.
+        func samplePlayback(position: Double, duration: Double, bufferedAhead: Double) {
+            playbackPosition = position.isFinite ? max(0, position) : 0
+            self.duration = duration.isFinite ? max(0, duration) : 0
+            self.bufferedAhead = bufferedAhead.isFinite ? max(0, bufferedAhead) : 0
+        }
+
         func mark(_ stage: String, origin: String? = nil) {
-            guard Self.latestRun == run else { return }
+            guard Self.latestRun == run, stages[stage] == nil || (origin != nil && self.origin != origin) else { return }
             if stages[stage] == nil {
                 stages[stage] = Self.milliseconds(started.duration(to: .now))
             }
@@ -64,7 +77,9 @@
         private func write() {
             let snapshot = Snapshot(run: run, startedAt: startedAt, millisecondsFromPreparation: stages,
                                     origin: origin, heartbeatSamples: sampleCount,
-                                    maximumMainActorHeartbeatGapMilliseconds: maximumGap)
+                                    maximumMainActorHeartbeatGapMilliseconds: maximumGap,
+                                    playbackPositionSeconds: playbackPosition, durationSeconds: duration,
+                                    bufferedSecondsAhead: bufferedAhead)
             Self.writer.async {
                 let directory = URL.applicationSupportDirectory
                 guard let data = try? JSONEncoder().encode(snapshot) else { return }

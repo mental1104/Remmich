@@ -5,6 +5,8 @@ import Testing
 struct VideoPlaybackSessionTests {
     @Test func hlsRecoveryExcludesAuthorizationNetworkAndPhotosFailures() {
         #expect(VideoPlaybackSession.canRecoverHLSFormatFailure(NSError(domain: "CoreMediaErrorDomain", code: 1_718_449_215)))
+        #expect(VideoPlaybackSession.canRecoverHLSFormatFailure(AuthenticatedVideoStreamError.emptyHLSInitialization))
+        #expect(VideoPlaybackSession.canRecoverHLSFormatFailure(AuthenticatedVideoStreamError.hlsInitializationTimedOut))
         #expect(VideoPlaybackSession.canRecoverHLSFormatFailure(NSError(domain: AVFoundationErrorDomain, code: -11828,
                                                                         userInfo: [NSUnderlyingErrorKey: NSError(domain: "CoreMediaErrorDomain", code: -12318)])))
         #expect(!VideoPlaybackSession.canRecoverHLSFormatFailure(AuthenticatedVideoStreamError.unauthorized))

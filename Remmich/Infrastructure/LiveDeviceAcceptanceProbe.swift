@@ -488,7 +488,8 @@
                 try? await Task.sleep(for: .milliseconds(200))
             }
             guard let snapshot = try? await SQLiteLibraryIndexStore().snapshot(scope: scope) else { return nil }
-            let candidates = snapshot.assets.filter { $0.kind == .video && (1000 ... 20000).contains($0.durationMilliseconds ?? 0)
+            let durationBounds = ProcessInfo.processInfo.arguments.contains("-remmich-video-long") ? 120_000 ... 600_000 : 1000 ... 20000
+            let candidates = snapshot.assets.filter { $0.kind == .video && durationBounds.contains($0.durationMilliseconds ?? 0)
                 && !media.localMediaMatches.hasLocalPhotoIdentity(assetID: $0.id, revision: $0.updatedAt)
             }
             .sorted { ($0.durationMilliseconds ?? 0) < ($1.durationMilliseconds ?? 0) }
@@ -497,6 +498,12 @@
                 _ = try? await media.localMediaMatches.resolveDisplayAssociation(assetID: asset.id, revision: asset.updatedAt, using: media.management)
                 if media.localMediaMatches.permitsImmichFallback(assetID: asset.id, revision: asset.updatedAt) {
                     observations["serverOnlyVideoRequested"] = true
+                    // Explicit Debug acceptance only: exercise the ordinary original recovery
+                    // transport after the same live account/Photos source gate has passed.
+                    if ProcessInfo.processInfo.arguments.contains("-remmich-video-original") {
+                        media.deferHLSVideoTransport(assetID: asset.id, revision: asset.updatedAt)
+                        observations["originalTransportRequested"] = true
+                    }
                     return asset.timelineAssetSummary
                 }
             }

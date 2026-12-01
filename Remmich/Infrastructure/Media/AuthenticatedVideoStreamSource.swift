@@ -13,6 +13,8 @@ nonisolated enum AuthenticatedVideoStreamError: LocalizedError, Equatable {
     case invalidRequest
     case invalidResponse
     case invalidRange
+    case emptyHLSInitialization
+    case hlsInitializationTimedOut
     case unauthorized
     case unavailable(statusCode: Int)
     case network(retryable: Bool)
@@ -26,6 +28,10 @@ nonisolated enum AuthenticatedVideoStreamError: LocalizedError, Equatable {
             "The video server returned an invalid response."
         case .invalidRange:
             "The video server returned an invalid byte range."
+        case .emptyHLSInitialization:
+            "The video server returned an empty HLS initialization segment."
+        case .hlsInitializationTimedOut:
+            "The HLS initialization did not become available promptly."
         case .unauthorized:
             "The video session is no longer authorized."
         case let .unavailable(statusCode):
@@ -52,6 +58,10 @@ nonisolated struct VideoStreamBufferPolicy {
     private(set) var secondsAhead = 0.0
     private(set) var isThrottled = false
 
+    var pumpDelayMilliseconds: Int {
+        secondsAhead < Self.resumeSeconds ? 0 : 20
+    }
+
     mutating func update(duration: Double, ahead: Double) {
         durationSeconds = duration.isFinite && duration > 0 ? duration : 0
         secondsAhead = ahead.isFinite ? max(0, ahead) : 0
@@ -63,7 +73,7 @@ nonisolated struct VideoStreamBufferPolicy {
     }
 
     func chunkBytes(contentLength: Int64?) -> Int64 {
-        guard let contentLength, contentLength > 0, durationSeconds > 0 else { return 65536 }
+        guard let contentLength, contentLength > 0, durationSeconds > 0 else { return 262_144 }
         let seconds = min(2, max(0.25, Self.targetSeconds - secondsAhead))
         let estimate = Double(contentLength) / durationSeconds * seconds
         return Int64(min(2_097_152, max(1, estimate.rounded(.up))))
@@ -212,13 +222,15 @@ final nonisolated class AuthenticatedVideoStreamSource: NSObject, @unchecked Sen
     }
 
     /// HLS playlists must retain HTTP(S) so AVFoundation can resolve variants and segments.
-    /// Read response headers only; a server ignoring Range must not download the whole movie.
-    static func nativeHLSAssetIfNeeded(configuration: AuthenticatedVideoStreamConfiguration) async throws -> AVURLAsset? {
-        let settings = URLSessionConfiguration.ephemeral
+    /// Probe media headers only, then bounded HLS playlists/init bytes. Never predownload a movie.
+    @concurrent static func nativeHLSAssetIfNeeded(configuration: AuthenticatedVideoStreamConfiguration,
+                                                   sessionConfiguration: URLSessionConfiguration = .ephemeral) async throws -> AVURLAsset?
+    {
+        let settings = sessionConfiguration
         settings.httpCookieStorage = nil
         settings.httpShouldSetCookies = false
         settings.urlCache = nil
-        settings.timeoutIntervalForRequest = 20
+        settings.timeoutIntervalForRequest = 8
         let session = URLSession(configuration: settings, delegate: MediaRedirectAuthorizationDelegate(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let (bytes, rawResponse) = try await session.bytes(for: request(configuration: configuration, range: 0 ..< 2))
@@ -232,11 +244,118 @@ final nonisolated class AuthenticatedVideoStreamSource: NSObject, @unchecked Sen
         guard let target = response.url, sameOrigin(configuration.url, target) else {
             throw AuthenticatedVideoStreamError.invalidResponse
         }
+        bytes.task.cancel()
+        try await validateHLSInitialization(configuration: configuration, playlistURL: target, session: session)
         let cookie = try playbackCookie(configuration: configuration)
         return AVURLAsset(url: target, options: [
             AVURLAssetHTTPCookiesKey: [cookie],
             AVURLAssetOverrideMIMETypeKey: "application/vnd.apple.mpegurl",
         ])
+    }
+
+    /// A successful but empty init.mp4 otherwise costs AVPlayer its entire startup timeout.
+    /// Empty or slow initialization triggers one recovery; other uninspected HLS stays native.
+    private static func validateHLSInitialization(configuration: AuthenticatedVideoStreamConfiguration,
+                                                  playlistURL: URL, session: URLSession) async throws
+    {
+        var playlist = playlistURL
+        var visited = Set<URL>()
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(1500))
+        // URLSession request timeouts measure inactivity. Stop even a slowly trickling body
+        // at the shared wall-clock deadline, without waiting for another 4096-byte check.
+        let expiration = Task {
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            session.invalidateAndCancel()
+        }
+        defer { expiration.cancel() }
+        func remainingTime() throws -> Double {
+            let duration = ContinuousClock.now.duration(to: deadline).components
+            let seconds = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
+            guard seconds > 0 else { throw AuthenticatedVideoStreamError.hlsInitializationTimedOut }
+            return seconds
+        }
+        for _ in 0 ..< 3 {
+            try Task.checkCancellation()
+            guard visited.insert(playlist).inserted else { return }
+            var query = request(configuration: configuration, range: nil)
+            query.url = playlist
+            query.timeoutInterval = try remainingTime()
+            let data: Data
+            do {
+                let (body, raw) = try await session.bytes(for: query)
+                defer { body.task.cancel() }
+                guard let response = raw as? HTTPURLResponse,
+                      response.statusCode == 200, let final = response.url,
+                      scopedHLSURL(final.absoluteString, relativeTo: playlist, configuration: configuration) != nil,
+                      isHLS(mimeType: response.mimeType) else { return }
+                var buffer = Data()
+                for try await byte in body {
+                    guard buffer.count < 262_144 else { return }
+                    if buffer.count.isMultiple(of: 4096) {
+                        _ = try remainingTime()
+                    }
+                    buffer.append(byte)
+                }
+                data = buffer
+            } catch is CancellationError { throw CancellationError() }
+            catch let error as AuthenticatedVideoStreamError { throw error }
+            catch {
+                try Task.checkCancellation()
+                _ = try remainingTime()
+                if (error as? URLError)?.code == .timedOut {
+                    throw AuthenticatedVideoStreamError.hlsInitializationTimedOut
+                }
+                return
+            }
+            guard let text = String(data: data, encoding: .utf8), text.hasPrefix("#EXTM3U") else { return }
+            let lines = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let line = lines.first(where: { $0.hasPrefix("#EXT-X-MAP:") }),
+               let start = line.range(of: "URI=\""),
+               let end = line[start.upperBound...].firstIndex(of: "\""),
+               let initialization = scopedHLSURL(String(line[start.upperBound ..< end]), relativeTo: playlist, configuration: configuration)
+            {
+                var probe = request(configuration: configuration, range: 0 ..< 2)
+                probe.url = initialization
+                probe.timeoutInterval = try remainingTime()
+                let isEmpty: Bool
+                do {
+                    let (body, raw) = try await session.bytes(for: probe)
+                    defer { body.task.cancel() }
+                    guard let response = raw as? HTTPURLResponse, [200, 206].contains(response.statusCode),
+                          let final = response.url,
+                          scopedHLSURL(final.absoluteString, relativeTo: initialization, configuration: configuration) != nil else { return }
+                    var iterator = body.makeAsyncIterator()
+                    isEmpty = try await iterator.next() == nil
+                } catch is CancellationError { throw CancellationError() }
+                catch {
+                    try Task.checkCancellation()
+                    _ = try remainingTime()
+                    if (error as? URLError)?.code == .timedOut {
+                        throw AuthenticatedVideoStreamError.hlsInitializationTimedOut
+                    }
+                    return
+                }
+                if isEmpty {
+                    throw AuthenticatedVideoStreamError.emptyHLSInitialization
+                }
+                return
+            }
+            guard let variant = lines.firstIndex(where: { $0.hasPrefix("#EXT-X-STREAM-INF:") }),
+                  let uri = lines.dropFirst(variant + 1).first(where: { !$0.isEmpty && !$0.hasPrefix("#") }),
+                  let next = scopedHLSURL(uri, relativeTo: playlist, configuration: configuration) else { return }
+            playlist = next
+        }
+    }
+
+    static func scopedHLSURL(_ value: String, relativeTo playlist: URL,
+                             configuration: AuthenticatedVideoStreamConfiguration) -> URL?
+    {
+        let root = configuration.url.deletingLastPathComponent().deletingLastPathComponent().path + "/"
+        guard let url = URL(string: value, relativeTo: playlist)?.absoluteURL.standardized,
+              sameOrigin(configuration.url, url), url.user == nil, url.password == nil,
+              !url.pathComponents.contains(".."), !url.pathComponents.contains("."),
+              url.path.hasPrefix(root) else { return nil }
+        return url
     }
 
     static func isHLS(mimeType: String?) -> Bool {
@@ -246,6 +365,18 @@ final nonisolated class AuthenticatedVideoStreamSource: NSObject, @unchecked Sen
 
     /// Per-player session cookie: never in a URL, persistent cookie jar or another asset's path.
     static func playbackCookie(configuration: AuthenticatedVideoStreamConfiguration) throws -> HTTPCookie {
+        try playbackCookie(configuration: configuration,
+                           path: configuration.url.deletingLastPathComponent().deletingLastPathComponent().path + "/")
+    }
+
+    /// Native progressive playback owns its own range scheduling/connection reuse. This
+    /// remains streaming after a detail open, with no export receipt or permanent movie cache.
+    static func nativeOriginalAsset(configuration: AuthenticatedVideoStreamConfiguration) throws -> AVURLAsset {
+        let cookie = try playbackCookie(configuration: configuration, path: configuration.url.deletingLastPathComponent().path + "/")
+        return AVURLAsset(url: configuration.url, options: [AVURLAssetHTTPCookiesKey: [cookie]])
+    }
+
+    private static func playbackCookie(configuration: AuthenticatedVideoStreamConfiguration, path: String) throws -> HTTPCookie {
         let prefix = "Bearer "
         guard configuration.authorization.hasPrefix(prefix),
               ["http", "https"].contains(configuration.url.scheme?.lowercased() ?? ""),
@@ -254,7 +385,6 @@ final nonisolated class AuthenticatedVideoStreamSource: NSObject, @unchecked Sen
         guard !token.isEmpty, token.utf8.allSatisfy({ byte in
             byte == 0x21 || (0x23 ... 0x2B).contains(byte) || (0x2D ... 0x3A).contains(byte) || (0x3C ... 0x5B).contains(byte) || (0x5D ... 0x7E).contains(byte)
         }) else { throw AuthenticatedVideoStreamError.invalidRequest }
-        let path = configuration.url.deletingLastPathComponent().deletingLastPathComponent().path + "/"
         let secure = configuration.url.scheme?.lowercased() == "https" ? "; Secure" : ""
         let cookies = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": "immich_access_token=\(token); Path=\(path); HttpOnly\(secure)"], for: configuration.url)
         guard let cookie = cookies.first, cookie.name == "immich_access_token", cookie.value == token else {
@@ -427,14 +557,15 @@ final nonisolated class AuthenticatedVideoStreamSource: NSObject, @unchecked Sen
     }
 
     private func schedulePump() {
-        let shouldSchedule = lock.withLock {
-            guard !isInvalidated, !pumpScheduled else { return false }
+        let delay = lock.withLock { () -> Int? in
+            guard !isInvalidated, !pumpScheduled else { return nil }
             pumpScheduled = true
-            return true
+            return bufferPolicy.pumpDelayMilliseconds
         }
-        guard shouldSchedule else { return }
-        // Let AVFoundation publish playable ranges before admitting another bounded read.
-        delegateQueue.asyncAfter(deadline: .now() + .milliseconds(20)) { [weak self] in self?.pump() }
+        guard let delay else { return }
+        // Starving playback must not pay a fixed delay for every small range. Buffered
+        // playback still yields for range publication and retains the ten-second gate.
+        delegateQueue.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in self?.pump() }
     }
 
     private func pump() {
@@ -453,7 +584,7 @@ final nonisolated class AuthenticatedVideoStreamSource: NSObject, @unchecked Sen
                 // Small finite probes and EOF metadata remain serviceable while media is paced.
                 let metadata = isMetadata(context)
                 guard metadata || !bufferPolicy.isThrottled else { continue }
-                let count = metadata ? Int64(65536) : bufferPolicy.chunkBytes(contentLength: contentLength)
+                let count = metadata ? Int64(262_144) : bufferPolicy.chunkBytes(contentLength: contentLength)
                 guard let range = context.beginChunk(maxBytes: count) else { continue }
                 let task = session.dataTask(with: Self.request(configuration: configuration, range: range))
                 contextsByTaskID[task.taskIdentifier] = context

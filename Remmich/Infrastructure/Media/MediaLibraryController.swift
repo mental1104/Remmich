@@ -59,6 +59,14 @@ final class MediaLibraryController {
     @ObservationIgnored private let localLivePhotoRemote: (any LocalMediaMatchingReading)?
     @ObservationIgnored private var mediaReadOrigins: [MediaReadOriginKey: MediaReadOriginBox] = [:]
     @ObservationIgnored private var mediaReadOriginClock: UInt64 = 0
+    private struct HLSFallbackKey: Hashable {
+        let assetID: String
+        let revision: Date
+        let owner: UUID
+        let endpoint: URL
+    }
+
+    @ObservationIgnored private var hlsFallbackUntil: [HLSFallbackKey: Date] = [:]
     #if DEBUG
         @ObservationIgnored private var thumbnailRouteCounts: [String: Int] = [:]
         @ObservationIgnored private var mediaRequestFactoryCounts: [String: Int] = [:]
@@ -1642,6 +1650,24 @@ final class MediaLibraryController {
             url: url,
             authorization: "Bearer \(session.accessToken)"
         )
+    }
+
+    /// Short account/endpoint/version-bound transport hint; Photos selection still runs first.
+    func prefersOriginalVideoTransport(assetID: String, revision: Date) -> Bool {
+        guard scope != nil, let endpoint = activeAPIURL else { return false }
+        let key = HLSFallbackKey(assetID: assetID, revision: revision, owner: management.generation, endpoint: endpoint)
+        return hlsFallbackUntil[key].map { $0 > Date() } ?? false
+    }
+
+    func deferHLSVideoTransport(assetID: String, revision: Date) {
+        guard scope != nil, let endpoint = activeAPIURL else { return }
+        let now = Date()
+        hlsFallbackUntil = hlsFallbackUntil.filter { $0.value > now }
+        if hlsFallbackUntil.count >= 64, let oldest = hlsFallbackUntil.min(by: { $0.value < $1.value })?.key {
+            hlsFallbackUntil[oldest] = nil
+        }
+        let key = HLSFallbackKey(assetID: assetID, revision: revision, owner: management.generation, endpoint: endpoint)
+        hlsFallbackUntil[key] = now.addingTimeInterval(120)
     }
 
     func livePhotoPlayerItem(assetID: String) async throws -> AVPlayerItem {
