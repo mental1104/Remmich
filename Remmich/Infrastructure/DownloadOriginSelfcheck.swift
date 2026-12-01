@@ -1,4 +1,5 @@
 #if DEBUG
+    import AVFoundation
     import CryptoKit
     import Foundation
     import Synchronization
@@ -59,6 +60,17 @@
                                              userID: owner.uuidString, userEmail: "fixture@example.invalid", name: "Fixture", isAdmin: false,
                                              serverVersion: .init(major: 3, minor: 4, patch: 2, prerelease: nil))
                 let scope = MediaAccountScope(session: account)
+                let svg = root.appendingPathComponent("synthetic.svg")
+                try Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#.utf8).write(to: svg)
+                let svgJob = MediaExportJob(id: UUID(), assetID: asset.uuidString, revision: now, capturedAt: now, localOffsetHours: 0,
+                                            video: false, motionID: nil, tier: .original, metadata: .init(assetID: "synthetic", detail: nil))
+                do {
+                    _ = try await MediaExportFiles().prepareImage(svg, job: svgJob)
+                    checks["svgOriginalNeverBecomesPreviewInstance"] = false
+                } catch let MediaExportFailure.message(message) {
+                    checks["svgOriginalNeverBecomesPreviewInstance"] = try message == "SVG originals cannot be saved to Photos. Share the original file to Files instead."
+                        && (FileManager.default.contentsOfDirectory(atPath: root.path)) == ["synthetic.svg"]
+                } catch { checks["svgOriginalNeverBecomesPreviewInstance"] = false }
                 let bytes = Data("a synthetic preview, deliberately different from original".utf8)
                 let digest = Data(Insecure.SHA1.hash(data: bytes)).base64EncodedString()
                 let original = Data(Insecure.SHA1.hash(data: Data("synthetic original".utf8))).base64EncodedString()
@@ -143,6 +155,34 @@
                 let restored = try await cold.downloadBindings(scope: scope)
                 checks["coldBindingAvailableBeforeCloudID"] = restored == [binding] && restored.first?.identity?.localIdentifier == receipt.photosID
                 checks["receiptAndBindingCommitTogether"] = try await cold.loadMediaExports(scope: scope).jobs.first?.stage == .completed
+                // Real controller + temporary SQLite, with a Photos port that cannot create assets.
+                let statusMedia = MediaLibraryController()
+                for verified in [true, false] {
+                    let statusPhotos = DownloadStatusReadOnlyPhotos(verified: verified)
+                    let status = MediaExportController(store: cold, photos: statusPhotos)
+                    status.configure(media: statusMedia, scope: scope)
+                    for _ in 0 ..< 60 {
+                        if status.ready, !verified || status.verifiedReceiptKeys.contains(receipt.key) {
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(50))
+                    }
+                    let item = TimelineAssetSummary(id: job.assetID, ownerID: scope.userID, capturedAt: now, uploadedAt: now,
+                                                    localOffsetHours: 0, mediaKind: .image, durationMilliseconds: nil, aspectRatio: 1,
+                                                    isFavorite: false, visibility: .timeline, livePhotoVideoID: nil,
+                                                    stack: nil, projectionType: nil, thumbhash: nil, thumbnailRevision: now)
+                    let before = status.jobs.count
+                    let isDownloaded = status.saved(item)
+                    status.enqueue(asset: item, tier: .original, expectedNamespace: scope.cacheNamespace)
+                    if verified {
+                        checks["legacyReceiptCountsAsDownloaded"] = status.ready && isDownloaded
+                        checks["originalRequestReusesLegacyReceipt"] = status.jobs.count == before
+                    } else {
+                        checks["unknownPhotosReceiptDoesNotDuplicate"] = status.ready && !isDownloaded && status.jobs.count == before && status.message != nil
+                    }
+                    checks["downloadStatusNeverWritesPhotos.\(verified)"] = await statusPhotos.authorizationRequests == 0
+                    status.reset()
+                }
                 let exporter = OriginExporter(root: root, bytes: bytes, filename: base.filenamePrefix + "preview.jpg")
                 let remote = OriginRemote(asset: asset, owner: owner, checksum: original)
                 for mismatch in [false, true] {
@@ -173,6 +213,42 @@
             } catch {
                 throw MetadataIncrementalSelfcheck.Failure(checks: Dictionary(uniqueKeysWithValues: checks.map { ("downloadOrigin." + $0.key, $0.value) }), domain: String(describing: error), code: (error as NSError).code)
             }
+        }
+    }
+
+    private actor DownloadStatusReadOnlyPhotos: MediaPhotosWriting {
+        let verified: Bool
+        var authorizationRequests = 0
+        init(verified: Bool) {
+            self.verified = verified
+        }
+
+        func authorize() async throws {
+            authorizationRequests += 1; throw CancellationError()
+        }
+
+        func album(savedID _: String?) async throws -> String {
+            throw CancellationError()
+        }
+
+        func validateLivePhoto(still _: URL, motion _: URL) async throws {
+            throw CancellationError()
+        }
+
+        func save(job _: MediaExportJob, file _: URL, motion _: URL?, albumID _: String) async throws -> MediaPhotosReceipt {
+            throw CancellationError()
+        }
+
+        func verifiedKeys(_ receipts: [MediaPhotosReceipt]) async -> MediaPhotosVerification {
+            .init(verified: verified ? Set(receipts.map(\.key)) : [])
+        }
+
+        func localImageData(receipt _: MediaPhotosReceipt) async throws -> Data? {
+            nil
+        }
+
+        func localVideoAsset(receipt _: MediaPhotosReceipt) async throws -> AVURLAsset? {
+            nil
         }
     }
 

@@ -1808,3 +1808,15 @@
 "Image loading details" = "图像加载详情";
 
 "Only originals can be saved to Photos. Previews stay in the app cache." = "仅将原片保存到系统照片。预览图只保留在应用缓存中。";
+
+"Downloaded" = "已下载";
+
+"Download to Photos" = "下载到照片";
+
+"A saved copy may already exist in Photos. Check Photos access before downloading again." = "系统照片中可能已有此项目，请检查照片访问权限后再下载。";
+
+"Checking Photos" = "正在检查系统照片";
+
+"Checking Photos availability. Try again shortly." = "正在恢复系统照片关联，请稍后重试。";
+
+"SVG originals cannot be saved to Photos. Share the original file to Files instead." = "SVG 原文件无法保存到系统照片，请通过分享将原文件存入“文件”。";

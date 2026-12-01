@@ -23,6 +23,6 @@ nonisolated enum AssetViewerExportAction: String {
     }
 
     var unavailableHint: String {
-        self == .download ? "Choose a quality and save to Photos" : "Share the displayed resolution"
+        self == .download ? "Download to Photos" : "Share the displayed resolution"
     }
 }

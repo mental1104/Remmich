@@ -154,7 +154,13 @@ actor MediaExportFiles {
     func prepareImage(_ sourceURL: URL, job: MediaExportJob, preserveCompression: Bool = false) throws -> URL {
         guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
               let sourceType = CGImageSourceGetType(source)
-        else { throw MediaExportFailure.message("The downloaded file is not a readable image.") }
+        else {
+            let ext = (job.metadata.filename as NSString).pathExtension.lowercased()
+            if job.tier == .original, ext == "svg" || sourceURL.pathExtension.lowercased() == "svg" {
+                throw MediaExportFailure.message("SVG originals cannot be saved to Photos. Share the original file to Files instead.")
+            }
+            throw MediaExportFailure.message("The downloaded file is not a readable image.")
+        }
         let type = UTType(sourceType as String)
         let preserveBytes = job.tier == .original
         let compatible = type.map { [UTType.jpeg, .png, .heic, .tiff].contains($0) } ?? false

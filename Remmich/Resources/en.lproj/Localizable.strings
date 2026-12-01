@@ -1808,3 +1808,15 @@
 "Image loading details" = "Image loading details";
 
 "Only originals can be saved to Photos. Previews stay in the app cache." = "Only originals can be saved to Photos. Previews stay in the app cache.";
+
+"Downloaded" = "Downloaded";
+
+"Download to Photos" = "Download to Photos";
+
+"A saved copy may already exist in Photos. Check Photos access before downloading again." = "A saved copy may already exist in Photos. Check Photos access before downloading again.";
+
+"Checking Photos" = "Checking Photos";
+
+"Checking Photos availability. Try again shortly." = "Checking Photos availability. Try again shortly.";
+
+"SVG originals cannot be saved to Photos. Share the original file to Files instead." = "SVG originals cannot be saved to Photos. Share the original file to Files instead.";

@@ -29,6 +29,12 @@
                 let observed = try await metadata.snapshots(for: [binding.photosID], validateContext: validate)
                 guard let identity = observed.first?.identity else { checks[prefix + "photosObjectReadable"] = false; continue }
                 checks[prefix + "photosObjectReadable"] = true
+                let item = TimelineAssetSummary(id: id.uuidString, ownerID: scope.userID, capturedAt: binding.origin.remoteRevision,
+                                                uploadedAt: binding.origin.remoteRevision, localOffsetHours: 0,
+                                                mediaKind: binding.origin.video ? .video : .image, durationMilliseconds: nil, aspectRatio: 1,
+                                                isFavorite: false, visibility: .timeline, livePhotoVideoID: nil, stack: nil,
+                                                projectionType: nil, thumbhash: nil, thumbnailRevision: binding.origin.remoteRevision)
+                checks[prefix + "downloadButtonAlreadyDownloaded"] = media.exports.saved(item)
                 let kind: PhotoBackupSource.Kind = identity.mediaKind == .video ? .video : identity.mediaKind == .livePhoto ? .livePhoto : .photo
                 let source = PhotoBackupSource(localID: identity.localIdentifier, modifiedAt: identity.modificationDate, kind: kind)
                 let store = SQLiteLibraryIndexStore(databaseURL: root.appendingPathComponent("copy-\(index).sqlite"))

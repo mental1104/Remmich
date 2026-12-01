@@ -365,7 +365,7 @@ struct TimelineAssetPreview: View {
     private func actionButton(_ action: AssetViewerExportAction, rowHeight: CGFloat) -> some View {
         if action == .download {
             MediaDownloadButton(asset: session.asset, media: media) { saved in
-                Label(L10n.string(saved ? "Saved to Photos" : "Save to Photos"), systemImage: saved ? "checkmark" : action.systemImage)
+                Label(L10n.string(saved ? "Downloaded" : "Download"), systemImage: saved ? "checkmark" : action.systemImage)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .frame(height: rowHeight).padding(.horizontal, 16).contentShape(.rect)
             }.buttonStyle(.plain).accessibilityIdentifier("timeline-preview-download")

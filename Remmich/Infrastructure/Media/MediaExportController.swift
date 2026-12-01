@@ -373,7 +373,9 @@ final class MediaExportController: NSObject {
     }
 
     func saved(_ asset: TimelineAssetSummary) -> Bool {
-        savedAssetRevisions.contains("\(asset.id)|\(asset.thumbnailRevision.timeIntervalSince1970)")
+        _ = media?.localMediaMatches.revision
+        return savedAssetRevisions.contains("\(asset.id)|\(asset.thumbnailRevision.timeIntervalSince1970)")
+            || media?.localMediaMatches.hasLocalPhotoIdentity(assetID: asset.id, revision: asset.thumbnailRevision) == true
     }
 
     func isDownloading(_ asset: TimelineAssetSummary) -> Bool {
@@ -429,26 +431,29 @@ final class MediaExportController: NSObject {
         }
         guard ready else { message = "Downloads are still loading. Try again shortly."; return }
         guard MediaExportTier.choices(video: asset.mediaKind == .video, live: asset.livePhotoVideoID != nil).contains(tier) else { return }
+        guard !saved(asset) else { message = nil; return }
+        if let matching = media?.localMediaMatches, matching.requiresConfirmedPhotoSource, !matching.sourcePolicyReady {
+            message = "Checking Photos availability. Try again shortly."
+            return
+        }
         let job = MediaExportJob(id: UUID(), assetID: asset.id, revision: asset.thumbnailRevision, capturedAt: asset.capturedAt,
                                  localOffsetHours: asset.localOffsetHours, video: asset.mediaKind == .video,
                                  motionID: asset.livePhotoVideoID, tier: tier, metadata: .init(assetID: asset.id, detail: detail),
                                  sourceMode: tier.requestSourceMode)
-        guard !journal.jobs.contains(where: { $0.key == job.key && ($0.stage.isActive || $0.stage == .paused || $0.stage == .uncertain) }) else {
+        guard !journal.jobs.contains(where: { $0.assetID == job.assetID && $0.revision == job.revision && ($0.stage.isActive || $0.stage == .paused || $0.stage == .uncertain) }) else {
             message = "This save is already tracked in Downloads."
             return
         }
-        // An inaccessible Photos receipt is unknown, not a reason to reimport.
-        if let receipt = journal.receipts.first(where: { $0.key == job.key }) {
-            if deletedReceiptKeys.contains(job.key) {
-                journal.receipts.removeAll { $0.key == job.key }
-                deletedReceiptKeys.remove(job.key)
-            } else {
-                message = tier.requiredDisplaySourceMode != nil && receipt.sourceMode != tier.requiredDisplaySourceMode
-                    ? "A saved copy already exists, but its editing state is unknown. Open Saved Photos to view it. No duplicate was created."
-                    : verifiedReceiptKeys.contains(job.key) ? nil : "This quality was saved before. Check Photos and full library access. If you removed it only from Remmich, add it back to that album in Photos."
-                return
-            }
+        // Downloaded is one asset-level state, including older saved qualities. Unknown
+        // Photos access must not turn an old receipt into permission to create a second copy.
+        let receipts = journal.receipts.filter { $0.assetID == job.assetID && $0.revision == job.revision }
+        if receipts.contains(where: { !deletedReceiptKeys.contains($0.key) }) {
+            message = "A saved copy may already exist in Photos. Check Photos access before downloading again."
+            return
         }
+        let deleted = Set(receipts.map(\.key))
+        journal.receipts.removeAll { deleted.contains($0.key) }
+        deletedReceiptKeys.subtract(deleted)
         journal.jobs.insert(job, at: 0)
         permissionIntents.insert(job.id)
         Self.logger.info("Export job=\(job.id.uuidString, privacy: .public) enqueue tier=\(tier.rawValue, privacy: .public) video=\(job.video) live=\(job.motionID != nil)")
@@ -776,7 +781,7 @@ final class MediaExportController: NSObject {
               Set(receipts.map(\.photosID)) == Set(journal.receipts.map(\.photosID)) else { return }
         verifiedReceiptKeys = verified.verified
         deletedReceiptKeys = verified.deleted
-        savedAssetRevisions = Set(receipts.filter { $0.tier.canSaveToPhotos && verified.verified.contains($0.key) }.map { "\($0.assetID)|\($0.revision.timeIntervalSince1970)" })
+        savedAssetRevisions = Set(receipts.filter { verified.verified.contains($0.key) }.map { "\($0.assetID)|\($0.revision.timeIntervalSince1970)" })
     }
 
     private func observePhotosIfAuthorized() {

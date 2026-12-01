@@ -268,7 +268,7 @@ struct DownloadsView: View {
                         .truncationMode(.middle)
                         .contentTransition(.opacity)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(L10n.string(job.tier.rawValue))
+                    Text(L10n.string(job.stage == .completed ? "Downloaded" : "Download"))
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize()
                 }
@@ -376,280 +376,61 @@ struct MediaDownloadButton<Content: View>: View {
     let asset: TimelineAssetSummary
     let media: MediaLibraryController
     @ViewBuilder var label: (Bool) -> Content
-    @State private var presentation: MediaExportPresentation?
-    @State private var qualityHeight: CGFloat = 350
-    @State private var historyHeight: CGFloat = 350
-    @State private var showsHistory = false
-    @State private var historyExpanded = false
-    @State private var sheetSizing = MediaExportSheetSizing()
+    @State private var requested = false
+    @State private var failure: String?
 
     var body: some View {
         let saved = media.exports.saved(asset)
+        let active = media.exports.activeJob(assetID: asset.id)
+        let checking = !saved && media.localMediaMatches.requiresConfirmedPhotoSource && !media.localMediaMatches.sourcePolicyReady
+        let latest = media.exports.jobs.first { $0.assetID == asset.id && $0.revision == asset.thumbnailRevision }
         Button {
-            guard let namespace = media.scope?.cacheNamespace else { return }
-            showsHistory = false
-            historyExpanded = false
-            sheetSizing.reset(compactDetent)
-            withAnimation(panelAnimation) {
-                presentation = .init(asset: asset, namespace: namespace, cachedTiers: media.registeredExportTiers(for: asset))
+            guard !saved, let namespace = media.scope?.cacheNamespace else { return }
+            requested = true
+            media.exports.enqueue(asset: asset, tier: .original, expectedNamespace: namespace)
+            if let message = media.exports.message {
+                failure = message
             }
         } label: {
-            label(saved)
-                .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
-                .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: saved)
-        }
-        .accessibilityLabel(L10n.string(saved ? "Saved to Photos" : "Save to Photos"))
-        .sheet(item: $presentation) { selection in
-            GeometryReader { container in
-                ZStack {
-                    if !showsHistory {
-                        MediaExportQualityView(selection: selection, media: media, contentHeight: measuredHeight) {
-                            setHistoryVisible(true)
-                        }
-                        .frame(width: container.size.width)
-                        .transition(reduceMotion ? .opacity : .offset(y: -24).combined(with: .opacity))
-                    }
-                    if showsHistory {
-                        DownloadsView(exports: media.exports, backAction: { setHistoryVisible(false) },
-                                      contentHeightChanged: { height in
-                                          guard abs(historyHeight - height) > 1 else { return }
-                                          historyHeight = height
-                                          if showsHistory, !historyExpanded {
-                                              sheetSizing.select(historyDetent, animation: panelAnimation)
-                                          }
-                                      }, headerDrag: { direction in
-                                          if direction == .up {
-                                              sheetSizing.select(.large, animation: panelAnimation) { historyExpanded = true }
-                                          } else {
-                                              presentation = nil
-                                          }
-                                      })
-                                      .frame(width: container.size.width)
-                                      .transition(reduceMotion ? .opacity : .offset(y: 24).combined(with: .opacity))
-                    }
-                }
-                .frame(width: container.size.width, height: container.size.height)
-            }
-            .background(MediaExportOutsideTap { presentation = nil })
-            .nativeEdgeBackAction(active: !showsHistory, priority: 300, animatesContent: false) {
-                presentation = nil
-            }
-            .font(.body)
-            .fontWeight(.regular)
-            .buttonStyle(.automatic)
-            .controlSize(.regular)
-            .presentationDetents(sheetSizing.detents, selection: .constant(sheetSizing.selection))
-            .presentationDragIndicator(.hidden)
-            .presentationContentInteraction(.scrolls)
-            .interactiveDismissDisabled()
-            .onChange(of: media.scope?.cacheNamespace) { _, current in
-                if current != selection.namespace {
-                    presentation = nil
+            ZStack {
+                label(saved).opacity(active == nil && !checking ? 1 : 0)
+                if active != nil || checking {
+                    ProgressView().tint(.primary).allowsHitTesting(false)
                 }
             }
+            .foregroundStyle(saved ? Color.green : Color.primary)
+            .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+            .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: saved)
         }
-    }
-
-    private var compactDetent: PresentationDetent {
-        .height(max(220, qualityHeight))
-    }
-
-    private var historyDetent: PresentationDetent {
-        .height(historyHeight)
-    }
-
-    private var panelAnimation: Animation? {
-        reduceMotion ? nil : .default
-    }
-
-    private var measuredHeight: Binding<CGFloat> {
-        Binding(get: { qualityHeight }, set: { height in
-            guard abs(qualityHeight - height) > 1 else { return }
-            qualityHeight = height
-            if !showsHistory {
-                sheetSizing.select(compactDetent, animation: panelAnimation)
+        .disabled(saved || checking || !media.exports.ready || active != nil)
+        .accessibilityLabel(L10n.string(saved ? "Downloaded" : "Download"))
+        .accessibilityValue(L10n.string(checking ? "Checking Photos" : active?.stage.title ?? ""))
+        .alert(L10n.string("Download"), isPresented: Binding(get: { failure != nil }, set: {
+            if !$0 {
+                failure = nil
             }
-        })
-    }
-
-    private func setHistoryVisible(_ visible: Bool) {
-        sheetSizing.select(visible ? historyDetent : compactDetent, animation: panelAnimation) {
-            showsHistory = visible
-            historyExpanded = false
-        }
-    }
-}
-
-private struct MediaExportPresentation: Identifiable {
-    let id = UUID()
-    let asset: TimelineAssetSummary
-    let namespace: String
-    let cachedTiers: Set<MediaExportTier>
-}
-
-private struct MediaExportQualityView: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.dismiss) private var dismiss
-    let asset: TimelineAssetSummary
-    let media: MediaLibraryController
-    let namespace: String
-    @Binding var contentHeight: CGFloat
-    let openDownloads: () -> Void
-    @State private var cached: Set<MediaExportTier>
-    @State private var headerHeight: CGFloat = 0
-    @State private var bodyHeight: CGFloat = 0
-
-    init(selection: MediaExportPresentation, media: MediaLibraryController,
-         contentHeight: Binding<CGFloat>, openDownloads: @escaping () -> Void)
-    {
-        asset = selection.asset
-        namespace = selection.namespace
-        self.media = media
-        _contentHeight = contentHeight
-        self.openDownloads = openDownloads
-        _cached = State(initialValue: selection.cachedTiers)
-    }
-
-    var body: some View {
-        VStack(spacing: 16) {
-            VStack(spacing: 4) {
-                MediaExportSheetGrabber()
-                HStack(spacing: 12) {
-                    doneButton.hidden().allowsHitTesting(false).accessibilityHidden(true)
-                    Text("Save to Photos").font(.headline).frame(maxWidth: .infinity)
-                        .multilineTextAlignment(.center)
-                    doneButton
-                }.frame(minHeight: 44)
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 8)
-            .fixedSize(horizontal: false, vertical: true)
-            .modifier(MediaExportHeaderGesture(action: { direction in
-                if direction == .up {
-                    openDownloads()
-                } else {
-                    dismiss()
-                }
-            }))
-            .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { headerHeight = $0 }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    VStack(spacing: 0) {
-                        Text("Only originals can be saved to Photos. Previews stay in the app cache.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.bottom, 8)
-                        let tiers = MediaExportTier.choices(video: asset.mediaKind == .video, live: asset.livePhotoVideoID != nil)
-                        ForEach(tiers) { tier in
-                            let saved = media.exports.isSaved(asset: asset, tier: tier)
-                            let active = media.exports.jobs.first { $0.assetID == asset.id && $0.revision == asset.thumbnailRevision && $0.tier == tier && ($0.stage.isActive || $0.stage == .paused) }
-                            Button {
-                                media.exports.enqueue(asset: asset, tier: tier, expectedNamespace: namespace)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Text(L10n.string(tier.rawValue))
-                                        .font(.body.weight(.medium))
-                                    Spacer()
-                                    Group {
-                                        if let active, !saved {
-                                            if active.stage == .paused {
-                                                Image(systemName: "pause.fill").transition(.opacity)
-                                            } else if let fraction = active.fraction, active.stage == .downloading {
-                                                ProgressView(value: fraction).progressViewStyle(.circular)
-                                                    .transition(.opacity)
-                                            } else {
-                                                ProgressView()
-                                                    .transition(.opacity)
-                                            }
-                                        } else {
-                                            Image(systemName: saved ? "checkmark" : "arrow.down")
-                                                .font(.body.weight(.medium))
-                                                .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
-                                                .transition(.opacity)
-                                        }
-                                    }
-                                    .frame(width: 24, height: 24)
-                                    .transition(.scale(scale: 0.8).combined(with: .opacity))
-                                }.foregroundStyle(.primary)
-                                    .frame(minHeight: 48)
-                                    .padding(.horizontal, 4)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(!media.exports.ready || media.scope?.cacheNamespace != namespace || saved || active != nil || (media.activeAPIURL == nil && !cached.contains(tier)))
-                            .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.8), value: saved)
-                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: active?.stage)
-                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: active?.id)
-                            .accessibilityValue(saved ? "Saved to Photos" : active?.stage.title ?? "")
-                            .accessibilityIdentifier("download-tier-\(tier.rawValue.lowercased())")
-                            if tier != tiers.last {
-                                Divider().padding(.horizontal, 4)
-                            }
-                        }
-                    }
-                    HStack {
-                        Button("Save History", action: openDownloads)
-                            .foregroundStyle(.tint)
-                        Spacer()
-                        if let job = media.exports.activeJob(assetID: asset.id), job.canCancel {
-                            Button("Cancel", role: .destructive) { media.exports.cancel(job.id) }
-                                .buttonStyle(.glass)
-                                .buttonBorderShape(.capsule)
-                                .foregroundStyle(.red)
-                                .controlSize(.regular)
-                                .transition(.opacity)
-                        }
-                    }
-                    .font(.subheadline)
-                    .frame(minHeight: 44)
-                    .padding(.horizontal, 4)
-                    .buttonStyle(.plain)
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: media.exports.activeJob(assetID: asset.id)?.id)
-                    if let message = media.exports.message {
-                        Text(L10n.string(message)).font(.footnote).foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { bodyHeight = $0 }
+        })) {
+            Button("OK", role: .cancel) { failure = nil }
+        } message: { Text(L10n.string(failure ?? "")) }
+        .onChange(of: media.exports.message) { _, message in
+            if requested, let message {
+                failure = message
             }
         }
-        .onChange(of: headerHeight + bodyHeight) { _, height in
-            guard headerHeight > 0, bodyHeight > 0 else { return }
-            let total = height + 16
-            if abs(contentHeight - total) > 1 {
-                contentHeight = total
+        .onChange(of: latest?.error) { _, error in
+            if requested, latest?.stage == .failed || latest?.stage == .uncertain, let error {
+                failure = error
             }
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .accessibilityIdentifier("download-quality-sheet")
-        .onChange(of: media.scope?.cacheNamespace) { _, current in
-            if current != namespace {
-                dismiss()
-            }
+        .onChange(of: media.scope?.cacheNamespace) { _, _ in
+            requested = false; failure = nil
         }
-        .task(id: MediaExportCacheProbe(endpoint: media.activeAPIURL, inventoryRevision: media.thumbnailInventoryRevision)) {
-            guard media.scope?.cacheNamespace == namespace else { dismiss(); return }
-            let available = await media.exportCachedTiers(for: asset)
-            guard !Task.isCancelled, media.scope?.cacheNamespace == namespace else { return }
-            cached = available
+        .task(id: "\(media.scope?.cacheNamespace ?? "")|\(asset.id)|\(asset.thumbnailRevision.timeIntervalSince1970)") {
+            // Resolve only this visible asset asynchronously; cached Photos identity is already
+            // enough for the immediate checkmark. This never fetches thumbnail/original bytes.
+            _ = try? await media.localMediaMatches.resolveDisplayAssociation(assetID: asset.id, revision: asset.thumbnailRevision, using: media.management)
         }
     }
-
-    private var doneButton: some View {
-        Button("Done") { dismiss() }
-            .font(.body.weight(.medium))
-            .buttonStyle(.glass)
-            .buttonBorderShape(.capsule)
-            .fixedSize(horizontal: true, vertical: false)
-    }
-}
-
-private struct MediaExportCacheProbe: Hashable {
-    let endpoint: URL?
-    let inventoryRevision: Int
 }
 
 struct MediaExportProgressBadge: View {
