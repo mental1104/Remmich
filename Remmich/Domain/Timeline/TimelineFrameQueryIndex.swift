@@ -47,7 +47,7 @@ nonisolated struct TimelineFrameQueryIndex {
     }
 }
 
-// Focus lookup shares the prepared spatial query; it must not inspect the complete library.
+/// Focus lookup shares the prepared spatial query; it must not inspect the complete library.
 extension TimelineFrameQueryIndex {
     func nearestIndex(in viewport: CGRect, to point: CGPoint, excluding excluded: Set<Int> = []) -> Int? {
         var nearest: Int?
