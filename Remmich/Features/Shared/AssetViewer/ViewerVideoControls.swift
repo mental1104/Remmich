@@ -2,6 +2,7 @@ import AVKit
 import QuartzCore
 import SwiftUI
 
+/// 共用原生播放、进度与重试语义；全景背景接管方向手势，按钮和滑块继续独立命中。
 struct ViewerVideoControls: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -13,10 +14,14 @@ struct ViewerVideoControls: View {
     let close: () -> Void
     let visibilityChanged: (Bool) -> Void
     let routePresentationChanged: (Bool) -> Void
+    var showInfo: (() -> Void)?
 
     @State private var autoHideTask: Task<Void, Never>?
     @State private var scrubbedSeconds: Double?
     @State private var routePickerPresented = false
+    @State private var panoramaDragOrigin: PanoramaViewport?
+    @State private var panoramaZoomOrigin: PanoramaViewport?
+    @State private var viewportSize = CGSize(width: 1, height: 1)
 
     var body: some View {
         ZStack {
@@ -34,6 +39,8 @@ struct ViewerVideoControls: View {
                             }
                         }
                 )
+                .simultaneousGesture(panoramaDrag, including: session.isPanorama ? .all : .none)
+                .simultaneousGesture(panoramaMagnify, including: session.isPanorama ? .all : .none)
 
             if isVisible {
                 VStack(spacing: 0) {
@@ -55,11 +62,22 @@ struct ViewerVideoControls: View {
                         }
 
                         Spacer()
-                        ViewerVideoRoutePicker(
-                            presentationChanged: routePresentationDidChange
-                        )
-                        .frame(width: 44, height: 44)
-                        .glassEffect(.regular, in: Circle())
+                        if session.isPanorama, let showInfo {
+                            Button(action: showInfo) {
+                                Image(systemName: "info.circle")
+                                    .frame(width: 44, height: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Info")
+                            .accessibilityIdentifier("asset-viewer-panorama-info")
+                        }
+                        if !session.isPanorama {
+                            ViewerVideoRoutePicker(
+                                presentationChanged: routePresentationDidChange
+                            )
+                            .frame(width: 44, height: 44)
+                            .glassEffect(.regular, in: Circle())
+                        }
                     }
 
                     Spacer(minLength: 12)
@@ -67,6 +85,11 @@ struct ViewerVideoControls: View {
                     VStack(spacing: 14) {
                         transportControls
                         playbackTimeline
+                        if session.panoramaKind == .insta360 {
+                            Text("可跳转至 \(Self.formattedTime(session.seekableUntilSeconds))")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.7))
+                        }
                     }
                 }
                 .padding(.horizontal, 18)
@@ -81,6 +104,7 @@ struct ViewerVideoControls: View {
                 .transition(.opacity)
             }
         }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { viewportSize = $0 }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: isVisible)
         .onAppear {
             scheduleAutoHideIfNeeded()
@@ -99,6 +123,35 @@ struct ViewerVideoControls: View {
             cancelAutoHide()
             routePresentationChanged(false)
         }
+    }
+
+    /// 手势仅附着画布背景；方向由会话持有，系统旋转或分屏重排不会重建方向。
+    private var panoramaDrag: some Gesture {
+        DragGesture(minimumDistance: 4)
+            .onChanged { value in
+                if panoramaDragOrigin == nil {
+                    panoramaDragOrigin = session.panoramaViewport
+                }
+                guard let origin = panoramaDragOrigin else { return }
+                var next = origin.dragged(x: value.translation.width / max(1, viewportSize.width),
+                                          y: value.translation.height / max(1, viewportSize.height))
+                next.fieldOfView = session.panoramaViewport.fieldOfView
+                session.panoramaViewport = next
+            }
+            .onEnded { _ in panoramaDragOrigin = nil }
+    }
+
+    /// 双指仅调整视场角并保留拖拽方向；暂停也会触发同一 Metal 视图重画缓存帧。
+    private var panoramaMagnify: some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                if panoramaZoomOrigin == nil {
+                    panoramaZoomOrigin = session.panoramaViewport
+                }
+                guard let origin = panoramaZoomOrigin else { return }
+                session.panoramaViewport.fieldOfView = origin.zoomed(scale: value.magnification).fieldOfView
+            }
+            .onEnded { _ in panoramaZoomOrigin = nil }
     }
 
     private var transportControls: some View {
@@ -145,6 +198,7 @@ struct ViewerVideoControls: View {
             ViewerVideoBufferScrubber(
                 player: session.player,
                 durationSeconds: duration,
+                seekableUntilSeconds: session.seekableUntilSeconds,
                 positionSeconds: displayedPosition,
                 bufferedUntilSeconds: timeline.bufferedUntilSeconds,
                 scrubbedSeconds: $scrubbedSeconds,
@@ -287,9 +341,11 @@ struct ViewerVideoControls: View {
     }
 }
 
+/// 以完整素材时长绘制轨道，滑块可操作宽度限定到当前已公布可跳转范围。
 private struct ViewerVideoBufferScrubber: View {
     let player: AVPlayer
     let durationSeconds: Double
+    let seekableUntilSeconds: Double
     let positionSeconds: Double
     let bufferedUntilSeconds: Double
     @Binding var scrubbedSeconds: Double?
@@ -318,7 +374,7 @@ private struct ViewerVideoBufferScrubber: View {
                 ViewerVideoNativeScrubber(
                     player: player,
                     value: positionSeconds,
-                    upperBound: durationSeconds,
+                    upperBound: min(durationSeconds, seekableUntilSeconds),
                     holdsDisplayedValue: scrubbedSeconds != nil,
                     valueChanged: { scrubbedSeconds = $0 },
                     editingChanged: { editing in
@@ -327,7 +383,7 @@ private struct ViewerVideoBufferScrubber: View {
                         seek(scrubbedSeconds)
                     }
                 )
-                .frame(height: 24)
+                .frame(width: width * fraction(for: seekableUntilSeconds), height: 24)
             }
             .frame(maxHeight: .infinity)
         }

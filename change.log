@@ -1,3 +1,13 @@
+2026-12-01 原生全景视频播放（codex/feature-panorama-playback）
+- 基线：62a6471（Mac/NAS 已验证视频候选），包含 NAS dev a521360；GitHub dev c902a8f 较旧。本次没有同步上游，保持原官方基线与 Fork 历史；原工作区的未提交项目文件及 NAS 未提交控制器/服务修改未动。
+- 新增 Metal 透视渲染与会话级方向/FOV，复用同一 AVPlayer/音频时钟；原生投影元数据与服务端标记决定全景，2:1 仅用于候选检查。暂停可旋转，重排保留方向，GPU 完成才确认首帧。
+- INSV 仅显式播放时 POST 首窗，ready 后原生 EVENT HLS 起播，约两秒按进度续窗；暂停/退出/换片/账号/端点退休旧控制请求。公开 Cookie API 限定同域同资产 stream/；不把 token 放入 URL，不回退原始双鱼眼。进度条限制已公布可跳转范围。
+- 普通视频继续 AVKit/PiP；全景首版不提供 PiP/视频路由。自定义输出暂为 SDR；不宣称实现 FlowState、重力校平、精细接缝或改善 1920×960 服务输出的源画质。
+- 文件：PanoramaVideo、PanoramaVideoMetadata、Insta360HLSPlayback、PanoramaVideoSurface，现有播放会话/视图/控制条/媒体入口，以及聚焦测试与 DEBUG 验收。详见 docs/panorama-playback.md。
+- API/数据库/客户端：只消费既有私有全景接口；未改变官方 API、SDK、mobile/、数据库、原片、服务部署或父仓库 gitlink。未推送、发布或合并远端。
+- 验证：初轮 iPad Pro 11-inch (4th generation) 真机聚焦 55 项 / 8 套件通过（3.904 秒），包括实际 MP4 解码、Metal 绘制、暂停方向/缩放、重排、控制请求取消及普通 PiP；四张合成 GPU 视口截图已取回检查。之后的快速重播/重试、暂停宿主重建与端点边界修正仍待最终增量复测，真实 INSV 验收待设备排队。13 个 Swift 文件格式检查通过。已有独立 check-fork-contracts.sh 因其输入清单缺少现存 MediaAccountScope 等依赖编译失败；未为绕过检查修改脚本或全局插件/安全门禁。
+- 回退：仅撤回本特性分支的客户端改动；服务端缓存继续按原有策略回收，已接收的单个窗口无法由当前协议远端取消。
+
 ## 2026-12-01: Bounded real-device video cohorts and atomic HLS initialization
 
 - Added a DEBUG-only, explicit-UUID video cohort probe. A private bounded manifest selects at most 40 existing assets from the accepted current-account SQLite index once, outside playback timing. The probe reuses ordinary viewer opening/closing and native player readiness/access logs; it neither changes source selection nor scans Photos, refreshes the library, starts backup or changes network configuration. Reports remain in the App container, outside Git. Account/endpoint/generation/foreground and exact session/item checks reject stale work. Cached startup thumbnails no longer prevent explicit batch-probe navigation.

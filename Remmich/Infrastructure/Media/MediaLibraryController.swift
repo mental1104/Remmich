@@ -1663,6 +1663,35 @@ final class MediaLibraryController {
                                              authorization: "Bearer \(session.accessToken)"), assetRoot: endpoint.appending(path: "assets/\(assetID)"))
     }
 
+    /// asset/filename 是已读取的当前详情身份；优先服务端投影，其次只读原片的原生 spherical 标签。
+    /// 2:1 仅缩小元数据探测范围，必须有格式描述证据才返回全景；INSV 不进入原片探测。
+    func panoramaVideoKind(for asset: TimelineAssetSummary, filename: String) async -> PanoramaVideoKind {
+        let known = PanoramaVideoKind.resolve(projection: asset.projectionType, filename: filename)
+        guard known == .flat, abs(asset.aspectRatio - 2) < 0.05,
+              savedPhotosLibrary == nil, let scope else { return known }
+        let owner = management.generation, endpoint = activeAPIURL
+        do {
+            let original = try AuthenticatedVideoStreamSource.nativeOriginalAsset(
+                configuration: videoStreamConfiguration(assetID: asset.id, original: true)
+            )
+            let kind = await PanoramaVideoMetadata.inspect(original)
+            try validateLocalMediaContext(scope: scope, accountGeneration: owner)
+            guard activeAPIURL == endpoint else { return .flat }
+            return kind
+        } catch { return .flat }
+    }
+
+    /// 为当前账号构造独立 INSV 流地址；仅构造配置，不查询、不触发拼接。
+    /// assetID 必须是服务器资产 UUID；返回绑定当前有效 API 根地址的鉴权配置。
+    func insta360StreamConfiguration(assetID: String) throws -> AuthenticatedVideoStreamConfiguration {
+        guard let session, let endpoint = activeAPIURL, scope != nil, UUID(uuidString: assetID) != nil else {
+            throw AuthenticatedVideoStreamError.invalidRequest
+        }
+        return .init(assetID: assetID,
+                     url: endpoint.appending(path: "fork/insta360-preview/\(assetID)/stream/master.m3u8"),
+                     authorization: "Bearer \(session.accessToken)")
+    }
+
     func videoStreamConfiguration(
         assetID: String,
         original: Bool = false

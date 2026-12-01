@@ -80,6 +80,7 @@ nonisolated enum VideoPlaybackPhase: Equatable, Sendable {
     case suspended
 }
 
+/// 单个资产的原生播放、音频与取消边界；全景只增加同一 item 的像素输出与按需窗口。
 @MainActor
 @Observable
 final class VideoPlaybackSession {
@@ -90,6 +91,66 @@ final class VideoPlaybackSession {
 
     let assetID: String
     let player: AVPlayer
+    private(set) var panoramaKind: PanoramaVideoKind = .flat
+    var panoramaViewport = PanoramaViewport()
+    private(set) var panoramaVideoOutput: AVPlayerItemVideoOutput?
+    @ObservationIgnored private(set) var panoramaLastFrame: CVPixelBuffer?
+    #if DEBUG
+        private(set) var panoramaWindowRequests = 0
+        private(set) var panoramaItemInstallCount = 0
+        var panoramaCaptureURL: URL?
+        private(set) var panoramaCapturedURL: URL?
+        /// url 为 App Documents 内的显式验收输出；只记录成功完成的 GPU 截图。
+        func panoramaCaptureCompleted(_ url: URL) {
+            guard !isClosed, panoramaCaptureURL == url else { return }
+            panoramaCapturedURL = url
+        }
+    #endif
+    var hasDisplayedVideoFrame: Bool {
+        displayedVideoFrame
+    }
+
+    private(set) var panoramaMessage: String?
+    private(set) var panoramaDuration: Double?
+    private var panoramaSource: Insta360HLSPlayback?
+    private var panoramaTask: Task<Void, Never>?
+    private var panoramaStartTask: Task<Void, Never>?
+    private var panoramaStartID = UUID()
+    private var panoramaComplete = false
+    private var preparationEndpoint: URL?
+
+    var isPanorama: Bool {
+        panoramaKind != .flat
+    }
+
+    /// kind 来自当前详情与投影元数据；只能在安装 item 前选择，避免把鱼眼当成全景。
+    func configurePanorama(_ kind: PanoramaVideoKind) {
+        guard playerItem == nil else { return }
+        panoramaKind = kind
+    }
+
+    /// Metal 初始化失败不能被报告成首帧成功；错误只作用于当前有效会话。
+    func panoramaRenderingFailed() {
+        fail(.unsupportedMedia, generation: generation)
+    }
+
+    /// frame 来自 output 当前解码输出；会话保留一帧供暂停时视图重建使用，不触发逐帧 SwiftUI 更新。
+    func retainPanoramaFrame(_ frame: CVPixelBuffer, from output: AVPlayerItemVideoOutput) {
+        guard !isClosed, output === panoramaVideoOutput else { return }
+        panoramaLastFrame = frame
+    }
+
+    /// 只读详情身份失败时保留可重试错误，不能把未知 INSV 猜成普通视频。
+    func sourceMetadataFailed() {
+        fail(.network(retryable: true), generation: generation)
+    }
+
+    /// 仅生成完成的 HLS 范围可以跳转；未知范围为零，绝不以完整素材时长授权未来 seek。
+    var seekableUntilSeconds: Double {
+        guard panoramaKind == .insta360 else { return timelineState.durationSeconds }
+        return playerItem?.seekableTimeRanges.map { CMTimeRangeGetEnd($0.timeRangeValue).seconds }
+            .filter(\.isFinite).max() ?? 0
+    }
 
     private(set) var phase: VideoPlaybackPhase = .preparing
     private(set) var metadata: VideoPlaybackMetadata?
@@ -185,7 +246,17 @@ final class VideoPlaybackSession {
         item.externalMetadata = ViewerVideoNowPlayingMetadata.items(title: nowPlayingTitle, artwork: nowPlayingArtwork)
     }
 
+    /// media 是当前账号的媒体入口；INSV 的 autoplay=false 只绑定会话，不发出任何生成请求。
     func prepare(using media: MediaLibraryController, autoplay: Bool = true) async {
+        if panoramaKind == .insta360, !autoplay {
+            preparationMedia = media
+            preparationScope = media.scope
+            preparationAccountGeneration = media.management.generation
+            preparationEndpoint = media.activeAPIURL
+            intendedPlayback = false
+            phase = .paused
+            return
+        }
         playbackOpenID = UUID()
         var originalTransport = false
         #if DEBUG
@@ -209,7 +280,9 @@ final class VideoPlaybackSession {
         preparationMedia = media
         preparationScope = media.scope
         preparationAccountGeneration = media.management.generation
+        preparationEndpoint = media.activeAPIURL
         phase = .preparing
+        panoramaMessage = nil
         #if DEBUG
             playbackDiagnostics?.mark(originalTransport ? "originalAttemptStarted" : "preferredAttemptStarted")
         #endif
@@ -220,7 +293,9 @@ final class VideoPlaybackSession {
             try Task.checkCancellation()
             var local: AVPlayerItem?
             var selectedOrigin = MediaReadOrigin.immichResource
-            if let library = media.savedPhotosLibrary {
+            if panoramaKind == .insta360 {
+                // 原始双鱼眼和本地匹配不得进入普通解码路径。
+            } else if let library = media.savedPhotosLibrary {
                 local = try await savedVideoItem(in: library)
                 selectedOrigin = .devicePhotos
             } else if let revision {
@@ -239,8 +314,21 @@ final class VideoPlaybackSession {
                 playbackDiagnostics?.mark(originalTransport ? "originalSourceResolved" : "sourceResolved")
             #endif
             let item: AVPlayerItem
-            if let local {
+            if panoramaKind == .insta360 {
+                let source = try Insta360HLSPlayback(configuration: media.insta360StreamConfiguration(assetID: assetID))
+                panoramaSource = source
+                try await awaitPanoramaReady(source, generation: preparationGeneration)
+                try Task.checkCancellation()
+                guard accepts(generation: preparationGeneration), intendedPlayback else { throw CancellationError() }
+                item = try AVPlayerItem(asset: source.asset())
+                selectedNativeHLS = true
+            } else if let local {
                 item = local
+            } else if panoramaKind == .equirectangular {
+                // 已拼接全景直接按原投影播放 MP4，不让普通视频转码更改投影。
+                item = try AVPlayerItem(asset: AuthenticatedVideoStreamSource.nativeOriginalAsset(
+                    configuration: media.videoStreamConfiguration(assetID: assetID, original: true)
+                ))
             } else {
                 try Task.checkCancellation()
                 let configuration = try media.videoStreamConfiguration(assetID: assetID, original: originalTransport)
@@ -304,6 +392,14 @@ final class VideoPlaybackSession {
             if selectedNativeHLS {
                 item.preferredPeakBitRate = 1_500_000
             }
+            if isPanorama {
+                attachPanoramaOutput(to: item)
+            }
+            #if DEBUG
+                if isPanorama {
+                    panoramaItemInstallCount += 1
+                }
+            #endif
             playerItem = item
             installObservers(for: item, generation: preparationGeneration)
             player.replaceCurrentItem(with: item)
@@ -320,14 +416,146 @@ final class VideoPlaybackSession {
             if !autoplay {
                 phase = .paused
             }
-            if selectedNativeHLS, autoplay {
+            if selectedNativeHLS || isPanorama, autoplay {
                 watchNativeHLSFirstFrame(generation: preparationGeneration)
             }
             try await startPlayback(generation: preparationGeneration)
+            if panoramaKind == .insta360, intendedPlayback {
+                startPanoramaWindows()
+            }
         } catch is CancellationError {
             return
         } catch {
-            fail(error, generation: preparationGeneration)
+            if panoramaKind == .insta360, case let .unavailable(code) = error as? AuthenticatedVideoStreamError {
+                panoramaMessage = code == 404 ? "服务端未提供全景流接口，或素材已不可用。请重试。"
+                    : code == 400 ? "这段素材不是受支持的 INSV。"
+                    : "全景生成失败、服务忙碌或素材布局不受支持。请重试。"
+                fail(.network(retryable: true), generation: preparationGeneration)
+            } else {
+                if panoramaKind == .insta360, !(error is PanoramaStreamFailure) {
+                    panoramaMessage = Self.normalizedFailure(for: error) == .authentication
+                        ? "账号认证已失效，请重新连接。" : "全景服务中断或等待超时，请重试。"
+                }
+                fail(error, generation: preparationGeneration)
+            }
+        }
+    }
+
+    #if DEBUG
+        /// 仅测试宿主使用本地合成 MP4；不接收远端地址、账号或凭据，复用同一输出安装与原生时钟。
+        func installPanoramaFixture(_ url: URL) {
+            guard url.isFileURL, !isClosed else { return }
+            generation += 1
+            resetItem()
+            panoramaKind = .equirectangular
+            let item = AVPlayerItem(url: url)
+            attachPanoramaOutput(to: item)
+            playerItem = item
+            installObservers(for: item, generation: generation)
+            player.replaceCurrentItem(with: item)
+            installPeriodicTimeObserver(generation: generation)
+            intendedPlayback = false
+            phase = .paused
+        }
+    #endif
+
+    /// item 为即将安装的唯一播放器条目；输出 BGRA SDR 供 Metal 使用，不宣称支持 HDR/EDR 保真。
+    private func attachPanoramaOutput(to item: AVPlayerItem) {
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ])
+        output.suppressesPlayerRendering = true
+        item.add(output)
+        panoramaVideoOutput = output
+    }
+
+    /// source 为本账号控制通道，generation 为当前 item 世代；最多等待两分钟首窗，忙碌采用有界退避。
+    private func awaitPanoramaReady(_ source: Insta360HLSPlayback, generation expected: Int) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(120))
+        var requested = false
+        var failures = 0
+        while ContinuousClock.now < deadline {
+            try Task.checkCancellation()
+            guard accepts(generation: expected), intendedPlayback else { throw CancellationError() }
+            do {
+                #if DEBUG
+                    if !requested {
+                        panoramaWindowRequests += 1
+                    }
+                #endif
+                let status = try await source.status(requesting: requested ? nil : 0)
+                try Task.checkCancellation()
+                guard accepts(generation: expected), intendedPlayback else { throw CancellationError() }
+                requested = true
+                failures = 0
+                panoramaDuration = status.durationSeconds
+                panoramaComplete = status.complete
+                if status.state == "failed" {
+                    panoramaMessage = "全景生成失败或 INSV 布局不受支持。请重试。"
+                    throw PanoramaStreamFailure.generation
+                }
+                if status.state == "ready" {
+                    panoramaMessage = nil
+                    return
+                }
+                panoramaMessage = "正在生成全景播放片段…"
+            } catch let error as AuthenticatedVideoStreamError {
+                guard case let .unavailable(code) = error, code == 429 || code == 503, failures < 5 else { throw error }
+                failures += 1
+                panoramaMessage = "全景服务忙碌，正在等待…"
+            }
+            try await Task.sleep(for: .seconds(min(8, 2 << min(failures, 2))))
+        }
+        panoramaMessage = "等待全景首段超时，请重试。"
+        throw AuthenticatedVideoStreamError.hlsInitializationTimedOut
+    }
+
+    /// 按实际播放进度每两秒申请下一有界窗口；暂停、换片、换号、换地址立即退出，不重建播放器。
+    private func startPanoramaWindows() {
+        guard panoramaTask == nil, !panoramaComplete, let source = panoramaSource else { return }
+        let expected = generation
+        panoramaTask = Task { @MainActor [weak self] in
+            var failures = 0
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(failures == 0 ? 2 : min(16, 1 << failures)))
+                    guard let self, accepts(generation: expected), intendedPlayback else { return }
+                    let seconds = player.currentTime().seconds
+                    #if DEBUG
+                        panoramaWindowRequests += 1
+                    #endif
+                    let status = try await source.status(requesting: seconds.isFinite ? max(0, seconds) : 0)
+                    try Task.checkCancellation()
+                    guard accepts(generation: expected), intendedPlayback else { return }
+                    panoramaDuration = status.durationSeconds
+                    panoramaComplete = status.complete
+                    if status.state == "failed" {
+                        panoramaMessage = "全景生成失败或 INSV 布局不受支持。请重试。"
+                        throw PanoramaStreamFailure.generation
+                    }
+                    failures = 0
+                    if status.complete {
+                        panoramaTask = nil; return
+                    }
+                } catch is CancellationError { return }
+                catch {
+                    guard let self, !Task.isCancelled, accepts(generation: expected), intendedPlayback else { return }
+                    if case .unauthorized = error as? AuthenticatedVideoStreamError {
+                        panoramaMessage = "账号认证已失效，请重新连接。"
+                        fail(.authentication, generation: expected); return
+                    }
+                    failures += 1
+                    if failures >= 5 || error is PanoramaStreamFailure {
+                        if !(error is PanoramaStreamFailure) {
+                            panoramaMessage = "全景服务中断，请重试。"
+                        }
+                        panoramaTask = nil
+                        fail(.network(retryable: true), generation: expected)
+                        return
+                    }
+                }
+            }
         }
     }
 
@@ -380,7 +608,25 @@ final class VideoPlaybackSession {
         return item
     }
 
+    /// 恢复同一 item；INSV 首次播放才在可取消任务中申请首窗，暂停后不会在后台迟到起播。
     func play() async {
+        if panoramaKind == .insta360, playerItem == nil, !isClosed, !phase.isFailed,
+           panoramaStartTask == nil, let media = preparationMedia
+        {
+            intendedPlayback = true
+            phase = .preparing
+            let startID = UUID()
+            panoramaStartID = startID
+            panoramaStartTask = Task { @MainActor [weak self, weak media] in
+                guard let self, let media else { return }
+                await prepare(using: media)
+                // 快速暂停再播放后，旧任务完成不能清掉新任务的取消句柄。
+                if panoramaStartID == startID {
+                    panoramaStartTask = nil
+                }
+            }
+            return
+        }
         guard !isClosed,
               playerItem != nil,
               phase != .playing,
@@ -394,13 +640,22 @@ final class VideoPlaybackSession {
                 return
             }
             player.play()
+            if isPanorama, !displayedVideoFrame {
+                watchNativeHLSFirstFrame(generation: generation)
+            }
+            if panoramaKind == .insta360 {
+                startPanoramaWindows()
+            }
         } catch {
             intendedPlayback = false
             phase = .failed(.audioSession)
         }
     }
 
+    /// 撤销播放意图并取消所有 INSV 控制请求；已被服务端接收的单个窗口由服务端有界收尾。
     func pause() {
+        panoramaTask?.cancel(); panoramaTask = nil
+        panoramaStartTask?.cancel(); panoramaStartTask = nil
         firstFrameWatchdog?.cancel()
         firstFrameWatchdog = nil
         guard !isClosed, !phase.isFailed else { return }
@@ -410,12 +665,14 @@ final class VideoPlaybackSession {
         saveCurrentPosition()
         player.pause()
         releaseAudioSessionUnlessPictureInPicture()
-        if playerItem != nil {
+        if playerItem != nil || panoramaKind == .insta360 {
             phase = .paused
         }
     }
 
-    func seek(to seconds: Double) async {
+    /// seconds 为用户选择的秒数；INSV 只允许已公布 seekable 范围，不申请未来转码。
+    func seek(to requestedSeconds: Double) async {
+        let seconds = panoramaKind == .insta360 ? min(requestedSeconds, max(0, seekableUntilSeconds - 0.1)) : requestedSeconds
         guard !isClosed, playerItem != nil, seconds.isFinite else { return }
         seekSequence += 1
         let sequence = seekSequence
@@ -440,6 +697,9 @@ final class VideoPlaybackSession {
     }
 
     func sceneDidEnterBackground() {
+        if isPanorama {
+            suspend(); return
+        }
         guard !isPictureInPictureEngaged else { return }
         // AVKit owns the handoff for an already-playing video. Preserve the
         // existing suspension/cancellation behavior for unfinished preparation
@@ -449,7 +709,10 @@ final class VideoPlaybackSession {
         }
     }
 
+    /// 前后台或交互挂起同时退休 INSV 生成任务，恢复必须经过前台播放意图。
     func suspend() {
+        panoramaTask?.cancel(); panoramaTask = nil
+        panoramaStartTask?.cancel(); panoramaStartTask = nil
         guard !isClosed, phase != .suspended, !phase.isFailed else { return }
         resumesPreparationAfterSuspension = phase == .preparing
         seekSequence += 1
@@ -475,8 +738,17 @@ final class VideoPlaybackSession {
         phase = .paused
     }
 
+    /// media 为当前有效账号；INSV 重试同样由可取消首窗任务拥有，缓存失效时从已知零点重新起播。
     func retry(using media: MediaLibraryController) async {
-        guard case .failed = phase else { return }
+        guard !isClosed, case .failed = phase else { return }
+        if panoramaKind == .insta360 {
+            panoramaStartTask?.cancel(); panoramaStartTask = nil
+            resetItem()
+            savedPosition = 0
+            await prepare(using: media, autoplay: false)
+            await play()
+            return
+        }
         await prepare(using: media)
     }
 
@@ -494,6 +766,7 @@ final class VideoPlaybackSession {
         audioActivationTask?.cancel()
         audioActivationTask = nil
         saveCurrentPosition()
+        panoramaStartTask?.cancel(); panoramaStartTask = nil
         resetItem()
         nowPlayingTitle = nil
         nowPlayingArtworkTask?.cancel()
@@ -529,6 +802,7 @@ final class VideoPlaybackSession {
 
     func markFirstFrameTimedOut(generation: Int) {
         guard accepts(generation: generation) else { return }
+        panoramaTask?.cancel(); panoramaTask = nil
         if case .failed = phase {
             return
         }
@@ -782,7 +1056,7 @@ final class VideoPlaybackSession {
             playerItem.preferredPeakBitRate = 0
         }
         let duration = playerItem.duration.seconds
-        let resolvedDuration = duration.isFinite ? max(0, duration) : 0
+        let resolvedDuration = panoramaDuration ?? (duration.isFinite ? max(0, duration) : 0)
         #if DEBUG
             playbackDiagnostics?.samplePlayback(position: position, duration: resolvedDuration,
                                                 bufferedAhead: Self.bufferedSecondsAhead(timeRanges: playerItem.loadedTimeRanges, currentSeconds: position))
@@ -889,8 +1163,11 @@ final class VideoPlaybackSession {
 
     /// 来自当前播放器控制器的解码显示状态；成功后撤销有界首帧检测，不以播放时钟冒充画面。
     func noteDisplayReady(_ ready: Bool, item: AVPlayerItem?) {
-        guard item === playerItem, ready else { return }
+        guard item === playerItem, ready, !isClosed, !phase.isFailed else { return }
         displayedVideoFrame = true
+        #if DEBUG
+            VideoCohortAcceptance.current?.ready(true, session: self, item: item)
+        #endif
         #if DEBUG
             playbackDiagnostics?.mark("firstFrameDisplayed")
         #endif
@@ -904,7 +1181,8 @@ final class VideoPlaybackSession {
         firstFrameWatchdog = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .seconds(30)) } catch { return }
             guard let self, accepts(generation: expected), phase != .suspended, phase != .paused || endedBeforeFirstFrame,
-                  !phase.isFailed, Self.canRecoverHLSStartupStall(position: timelineState.positionSeconds, hasFrame: displayedVideoFrame) else { return }
+                  !phase.isFailed,
+                  isPanorama ? !displayedVideoFrame : Self.canRecoverHLSStartupStall(position: timelineState.positionSeconds, hasFrame: displayedVideoFrame) else { return }
             #if DEBUG
                 playbackDiagnostics?.mark("hlsFirstFrameStalled")
                 LiveDeviceAcceptanceProbe.current?.videoTransportSelected("nativeHLSFirstFrameStalled")
@@ -936,6 +1214,7 @@ final class VideoPlaybackSession {
         guard accepts(generation: generation), !phase.isFailed else { return }
         saveCurrentPosition()
         intendedPlayback = false
+        panoramaTask?.cancel(); panoramaTask = nil
         audioActivationTask?.cancel()
         audioActivationTask = nil
         player.pause()
@@ -950,7 +1229,14 @@ final class VideoPlaybackSession {
         }
     }
 
+    /// 替换或关闭 item 时释放输出、私有通道与窗口任务，避免旧账号继续申请。
     private func resetItem() {
+        panoramaTask?.cancel(); panoramaTask = nil
+        panoramaSource?.invalidate(); panoramaSource = nil
+        panoramaVideoOutput = nil
+        panoramaLastFrame = nil
+        panoramaDuration = nil
+        panoramaComplete = false
         if let playback = forkPlayback, let media = preparationMedia {
             let scope = preparationScope, owner = preparationAccountGeneration
             // 旧账号、旧地址的关闭回调不允许在新会话下发认证请求；遗留租约由服务端过期回收。
@@ -995,7 +1281,10 @@ final class VideoPlaybackSession {
     }
 
     private func accepts(generation: Int) -> Bool {
-        !isClosed && generation == self.generation
+        !isClosed && generation == self.generation && (preparationMedia.map {
+            $0.scope == preparationScope && $0.management.generation == preparationAccountGeneration
+                && $0.activeAPIURL == preparationEndpoint
+        } ?? true)
     }
 
     nonisolated static func normalizedFailure(
@@ -1003,6 +1292,9 @@ final class VideoPlaybackSession {
     ) -> VideoPlaybackFailure? {
         // A pending Photos identity is not evidence that the video is unavailable.
         // Keep Photos as the source of truth; offer retry without silently changing source.
+        if error is PanoramaStreamFailure {
+            return .network(retryable: true)
+        }
         if error is LocalPhotoDisplayEvidencePending {
             return .photoSourcePending
         }
@@ -1155,3 +1447,6 @@ extension VideoPlaybackPhase {
         return false
     }
 }
+
+/// 服务端明确拒绝生成；保持独立错误，禁止回退原始双鱼眼。
+private enum PanoramaStreamFailure: Error { case generation }

@@ -2,6 +2,7 @@ import AVKit
 import OSLog
 import SwiftUI
 
+/// 普通视频保留 AVKit/PiP；全景选择同会话的 Metal 视口，按实际显示结果撤下封面。
 struct ViewerVideoSurface: View {
     @Environment(\.scenePhase) private var scenePhase
 
@@ -38,11 +39,27 @@ struct ViewerVideoSurface: View {
     }
 
     private var surface: some View {
-        ViewerVideoControllerHost(
-            session: session,
-            readyForDisplayChanged: readyForDisplayChanged,
-            scenePhase: scenePhase
-        )
+        #if DEBUG
+            let captureRequest = session.panoramaCaptureURL
+        #else
+            let captureRequest: URL? = nil
+        #endif
+        return Group {
+            if session.isPanorama {
+                PanoramaVideoSurface(session: session, viewport: session.panoramaViewport, isPlaying: session.isPlaybackIntended, captureRequest: captureRequest, readyForDisplayChanged: readyForDisplayChanged)
+            } else {
+                ViewerVideoControllerHost(
+                    session: session,
+                    readyForDisplayChanged: readyForDisplayChanged,
+                    scenePhase: scenePhase
+                )
+            }
+        }
+        .onAppear {
+            #if DEBUG
+                VideoCohortAcceptance.current?.attach(session)
+            #endif
+        }
         .accessibilityLabel("Video player")
         .accessibilityIdentifier("asset-viewer-video-player-\(session.assetID)")
     }

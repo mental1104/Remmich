@@ -1,3 +1,5 @@
+原生全景集成（2026-12-01，本地特性分支）：复用同一 AVPlayer，经 VideoOutput/Metal 绘制单目等距柱状视频；INSV 只在显式播放后消费独立按需 HLS 接口，普通 AVKit/PiP 保留。无官方 API/SDK/mobile/、数据库或 NAS 部署变化。实际验证与边界见 [原生全景播放](panorama-playback.md) 和本次 change.log，未执行的设备/网络验收不能推断通过。
+
 ## iPhone arrivals blocked by incomplete months, 2026-12-01
 
 The actual phone catalog lacked all 259 previously reported November 29 items; its most recent accepted images/videos were November 24/22. A short November response (11,004 expected, 10,990 unique returned) and missing legacy scope certificate prevented publication. The shared synchronizer now accepts valid returned arrivals under an unchanged certified scope without deleting omitted certified rows. First enrollment without a certificate uses fresh policy-bound reads and copies no uncertified omissions. Full/date/policy-change verification and structural/account/cancellation gates remain strict.
