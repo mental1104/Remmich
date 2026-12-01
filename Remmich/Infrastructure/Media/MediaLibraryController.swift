@@ -342,6 +342,8 @@ final class MediaLibraryController {
         photoBackups.automaticConditionsChanged(using: management, scope: nextScope)
         photoBackupAlbumAutomation.conditionsChanged(using: management, scope: nextScope)
         localMediaMatches.restoreAndRefresh(using: management, scope: nextScope)
+        photoBackups.didConfirmDownloadedCopy = { [weak exports] binding in exports?.acceptDownloadedBinding(binding) }
+        localMediaMatches.downloadedBinding = { [weak exports] id in exports?.binding(for: id) }
         exports.configure(media: self, scope: nextScope)
         let profileStartedAt = Date()
         prepareProfileImageCache(scope: nextScope, session: session, endpoint: activeEndpoint)

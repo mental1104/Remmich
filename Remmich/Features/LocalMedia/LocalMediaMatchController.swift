@@ -244,10 +244,23 @@ nonisolated struct LocalPhotoDisplayReadLease: Sendable {
     }
 
     /// 同账号及授权下复用已确认Photos身份；Immich显示版本不作身份门禁，媒体读取仍重核Photos当前源。
+    @ObservationIgnored var downloadedBinding: (@MainActor (UUID) -> MediaDownloadBinding?)?
+
+    private func downloadedAssociation(_ id: UUID) -> LocalMediaAssociation? {
+        guard let scope, let binding = downloadedBinding?(id),
+              binding.origin.ownerID == UUID(uuidString: scope.userID),
+              let identity = binding.identity, (try? binding.origin.validate()) != nil else { return nil }
+        return .init(remoteID: id, remoteRevision: binding.origin.remoteRevision, localIdentity: identity,
+                     checksum: binding.origin.serverChecksum, source: .downloadReceipt)
+    }
+
     func association(assetID: String, revision _: Date) -> LocalMediaAssociation? {
         _ = revision
         guard enabled, sourcePolicyReady, scope != nil, let manager, managerGeneration == manager.generation,
               let id = UUID(uuidString: assetID), !rejectedDisplayAssociationIDs.contains(id) else { return nil }
+        if inventory.authorization == .full || inventory.authorization == .limited, let imported = downloadedAssociation(id) {
+            return imported
+        }
         if let access, inventory.authorization == access, let stronger = associations[id] {
             return stronger
         }
@@ -272,6 +285,9 @@ nonisolated struct LocalPhotoDisplayReadLease: Sendable {
               generation == lease.run, displayIndexEpoch == lease.displayEpoch,
               inventory.authorization == lease.access, lease.access == .full || lease.access == .limited,
               !rejectedDisplayAssociationIDs.contains(lease.association.remoteID) else { return false }
+        if lease.association.source == .downloadReceipt, downloadedAssociation(lease.association.remoteID) == lease.association {
+            return true
+        }
         if lease.association.source != .exactCloudIdentity {
             return access == lease.access && associations[lease.association.remoteID] == lease.association
         }
@@ -316,7 +332,7 @@ nonisolated struct LocalPhotoDisplayReadLease: Sendable {
         } else {
             throw LibraryWriteError.unavailable
         }
-        let selected = associations.values.filter { $0.source != .exactCloudIdentity && localIDs.contains($0.localIdentity.localIdentifier) }
+        let selected = associations.values.filter { $0.source != .exactCloudIdentity && $0.source != .downloadReceipt && localIDs.contains($0.localIdentity.localIdentifier) }
         let ids = Array(Set(selected.map(\.localIdentity.localIdentifier))).sorted()
         var snapshots: [String: LocalPhotoSnapshot] = [:]
         for start in stride(from: 0, to: ids.count, by: 64) {
@@ -860,7 +876,7 @@ nonisolated struct LocalPhotoDisplayReadLease: Sendable {
                         {
                             let fresh = try await freshCandidate(candidate.assetID, using: remote, validateContext: validateContext)
                             if let fresh,
-                               let value = LocalMediaAssociation.verified(remote: fresh, requestedID: candidate.assetID, ownerID: scope.userID, local: snapshot.identity, source: .mobileMetadata)
+                               let value = LocalMediaAssociation.verified(remote: fresh, requestedID: candidate.assetID, ownerID: scope.userID, local: snapshot.identity, source: candidate.source, expectedChecksum: candidate.downloadServerChecksum)
                             {
                                 accept(value); confirmedRemoteIDs.insert(value.remoteID); confirmed = true
                             } else {
@@ -986,7 +1002,7 @@ nonisolated struct LocalPhotoDisplayReadLease: Sendable {
             }
             do {
                 let metadata = try decoder.decode(LocalMediaMobileMetadata.self, from: record.value)
-                candidates[metadata.cloudId, default: []].append(.init(assetID: record.assetID, metadata: metadata))
+                candidates[metadata.cloudId, default: []].append(.init(assetID: record.assetID, metadata: metadata, source: record.isDownloadedRepresentation ? .downloadReceipt : .mobileMetadata, downloadServerChecksum: record.downloadServerChecksum))
             } catch {
                 guard let object = try JSONSerialization.jsonObject(with: record.value) as? [String: Any], let id = object["iCloudId"] as? String else { throw LocalMediaMetadataError.invalidMetadata }
                 blocked.insert(id); rejected += 1
@@ -1013,15 +1029,17 @@ nonisolated struct LocalPhotoDisplayReadLease: Sendable {
         guard previous != association else { return }
         if let previous {
             unindexChecksum(previous)
-            if previous.source == .mobileMetadata {
+            if previous.source == .mobileMetadata || previous.source == .downloadReceipt {
                 metadataMatches -= 1
             } else {
                 checksumMatches -= 1
             }
         }
         associations[association.remoteID] = association
-        checksumAssociationIDs[association.checksum, default: []].insert(association.remoteID)
-        if association.source == .mobileMetadata {
+        if association.source != .downloadReceipt {
+            checksumAssociationIDs[association.checksum, default: []].insert(association.remoteID)
+        }
+        if association.source == .mobileMetadata || association.source == .downloadReceipt {
             metadataMatches += 1
         } else {
             checksumMatches += 1
@@ -1032,11 +1050,11 @@ nonisolated struct LocalPhotoDisplayReadLease: Sendable {
     /// 派生来源计数与已确认远端对象一致；本机重复副本不伪造新增照片数。
     private func publishCounts() {
         checksumAssociationIDs = [:]
-        for value in associations.values {
+        for value in associations.values where value.source != .downloadReceipt {
             checksumAssociationIDs[value.checksum, default: []].insert(value.remoteID)
         }
         let displayIDs = fullLibraryReconciler == nil ? Set(displayAssociations.keys) : knownDisplayRemoteIDs
-        metadataMatches = associations.values.filter { $0.source == .mobileMetadata }.count + displayIDs.filter { associations[$0] == nil }.count
+        metadataMatches = associations.values.filter { $0.source == .mobileMetadata || $0.source == .downloadReceipt }.count + displayIDs.filter { associations[$0] == nil }.count
         checksumMatches = associations.values.filter { $0.source == .checksum }.count
     }
 
@@ -1116,7 +1134,7 @@ nonisolated struct LocalPhotoDisplayReadLease: Sendable {
             traceDisplayLookup("noStoredChecksumWitness"); return nil
         }
         guard ids.count <= 64 else { traceDisplayLookup("ambiguousChecksumWitness"); return nil }
-        let witnesses = ids.compactMap { associations[$0] }.filter { $0.source != .exactCloudIdentity && $0.checksum == checksum }
+        let witnesses = ids.compactMap { associations[$0] }.filter { $0.source != .exactCloudIdentity && $0.source != .downloadReceipt && $0.checksum == checksum }
         let localIDs = Array(Set(witnesses.map(\.localIdentity.localIdentifier))).sorted()
         let snapshots = try await metadata.snapshots(for: localIDs, validateContext: validateContext)
         try validateContext(); try validateSnapshots(snapshots, requested: localIDs)
@@ -1732,6 +1750,18 @@ nonisolated struct LocalPhotoDisplayReadLease: Sendable {
             guard generation == run else { return }
             statusMessage = "本机浏览设置暂未保存；照片同步队列保留。"
         }
+    }
+
+    /// The export journal owns this proof; it is a source relation, never a local original digest witness.
+    func acceptDownloadedBinding(_ binding: MediaDownloadBinding, using manager: LibraryManagementController) {
+        guard enabled, sourcePolicyReady, self.manager === manager, managerGeneration == manager.generation,
+              let scope, scope == manager.backupScope, binding.origin.ownerID == UUID(uuidString: scope.userID),
+              let identity = binding.identity, (try? binding.origin.validate()) != nil,
+              inventory.authorization == .full || inventory.authorization == .limited else { return }
+        access = inventory.authorization
+        accept(.init(remoteID: binding.origin.assetID, remoteRevision: binding.origin.remoteRevision,
+                     localIdentity: identity, checksum: binding.origin.serverChecksum, source: .downloadReceipt))
+        revision += 1
     }
 
     /// 只接收已与备份任务原子落盘的fresh关联；显示Reader仍逐次验证当前照片版本和权限。

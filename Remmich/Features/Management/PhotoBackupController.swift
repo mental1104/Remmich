@@ -116,6 +116,7 @@ import Photos
     @ObservationIgnored private let store: SQLiteLibraryIndexStore
     @ObservationIgnored private let exporter: any PhotoBackupResourceExporting
     @ObservationIgnored private let preflight: (any PhotoBackupPreflighting)?
+    @ObservationIgnored var didConfirmDownloadedCopy: (@MainActor (MediaDownloadBinding) -> Void)?
     @ObservationIgnored weak var localMatches: LocalMediaMatchController?
     @ObservationIgnored private let albumLoader: @MainActor () async throws -> AlbumCatalog
     @ObservationIgnored private let libraryScanner: LibraryScanner
@@ -1054,6 +1055,7 @@ import Photos
                                                                                                          keepWaiting: !mode.isBackground)).run(
                             scope: scope, userID: client.userID, allowCloud: cloud, client: self.retryingUploader(client, manager: manager, owner: owner, scope: scope, keepWaiting: !mode.isBackground),
                             preflight: plan,
+                            downloadedMatch: { self.didConfirmDownloadedCopy?($0) },
                             validateContext: {
                                 try Self.validate(manager, owner: owner, scope: scope)
                                 if mode.onlyUnattempted || self.usesNativeLibrarySource {
@@ -1240,7 +1242,7 @@ import Photos
             localMatches?.acceptBackupMatches(associations, using: manager)
             statusMessage = "已保存匹配进度 \(processed) 项；中断后可继续剩余项目。"
         }, displayAliases: displayAliases, originalVerificationIDs: explicitlyVerifyOriginals ? Set(queued.map(\.id)) : (usesNativeLibrarySource ? verificationIDs : []))
-        let plan = try await checker.plan(jobs: queued, scope: scope, client: reader, verificationIDs: verificationIDs, progress: { [self] done, total in
+        var plan = try await checker.plan(jobs: queued, scope: scope, client: reader, verificationIDs: verificationIDs, progress: { [self] done, total in
             phaseDone = done; phaseTotal = total
             continuityMessage = "正在核查 \(done) / \(total) 项，可随时暂停。"
             writeDiagnostics(phase: "preflighting")
@@ -1248,6 +1250,10 @@ import Photos
             try Self.validate(manager, owner: owner, scope: scope)
         })
         try Task.checkCancellation(); try Self.validate(manager, owner: owner, scope: scope)
+        if client.supportsDownloadOrigins, !plan.downloadOriginsVerified {
+            plan.downloadOrigins = try await client.downloadOriginsSnapshot()
+            try Task.checkCancellation(); try Self.validate(manager, owner: owner, scope: scope)
+        }
         try plan.validate(sources: Set(queued.map(\.source)))
         continuityMessage = "已匹配服务器已有 \(plan.existing.count) 项，待上传 \(plan.allowed.count) 项，备份未确认 \(plan.review.count) 项。"
         return plan
@@ -1793,6 +1799,7 @@ extension PhotoBackupController {
                             return try await PhotoBackupWorker(store: store, exporter: exporter).run(
                                 scope: scope, userID: client.userID, allowCloud: cloud, client: retryingUploader(client, manager: manager, owner: owner, scope: scope),
                                 preflight: plan,
+                                downloadedMatch: { self.didConfirmDownloadedCopy?($0) },
                                 // cleanup仍须在Task取消后保存安全暂停；正常Worker检查点先检查Task取消。
                                 validateContext: {
                                     try Self.validate(manager, owner: owner, scope: scope)

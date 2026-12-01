@@ -57,7 +57,7 @@ nonisolated struct LocalMediaRemoteAsset: Decodable, Equatable, Sendable {
 /// 已确认的本机展示关联；按scope原子保存和恢复，不作为备份回执或删除设备原片的依据。
 nonisolated struct LocalMediaAssociation: Codable, Equatable, Sendable {
     /// 轻量Cloud ID仅供Photos展示；不授予备份、校验和见证或相簿组织能力。
-    enum Source: String, Codable, Sendable { case mobileMetadata, checksum, exactCloudIdentity }
+    enum Source: String, Codable, Sendable { case mobileMetadata, checksum, exactCloudIdentity, downloadReceipt }
     let remoteID: UUID
     let remoteRevision: Date
     let displayRevision: Date?

@@ -52,12 +52,17 @@ nonisolated struct LocalPhotoDisplayEvidenceRecord: Sendable {
     }
 
     var hasConflictingIdentitySources: Bool {
-        !cloudIdentityCandidates.isEmpty && cloudIDs.count > 1
+        guard cloudIdentityCandidates.count <= 1 else { return true }
+        guard let marker = cloudIdentityCandidates.first, !fullMetadataCandidates.isEmpty else { return false }
+        return !fullMetadataCandidates.contains { $0.metadata.cloudId == marker.cloudID }
     }
 
     func displaySource(for cloudID: String) -> LocalMediaAssociation.Source? {
-        if fullMetadataCandidates.contains(where: { $0.metadata.cloudId == cloudID }) {
-            return .mobileMetadata
+        if let candidate = fullMetadataCandidates.first(where: { $0.metadata.cloudId == cloudID && $0.source != .downloadReceipt }) {
+            return candidate.source
+        }
+        if fullMetadataCandidates.contains(where: { $0.metadata.cloudId == cloudID && $0.source == .downloadReceipt && $0.downloadServerChecksum == remote.checksum }) {
+            return .downloadReceipt
         }
         if cloudIdentityCandidates.contains(where: { $0.cloudID == cloudID }) {
             return .exactCloudIdentity

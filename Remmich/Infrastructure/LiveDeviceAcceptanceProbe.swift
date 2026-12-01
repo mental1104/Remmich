@@ -364,7 +364,10 @@
             Task { [weak self] in
                 guard let self else { return }
                 do {
-                    let checks = try await MetadataIncrementalSelfcheck.run()
+                    var checks = try await MetadataIncrementalSelfcheck.run()
+                    for (key, value) in try await DownloadOriginSelfcheck.run() {
+                        checks["downloadOrigin." + key] = value
+                    }
                     observations["isolatedMetadataChecks"] = checks
                     observations["realServerAckWritten"] = false
                     completeAfterLayout(passed: checks.values.allSatisfy(\.self))

@@ -74,7 +74,7 @@ nonisolated struct LocalPhotoDisplayIdentityStreamDecoder {
     }
 
     static func isKnownMetadataKey(_ key: String) -> Bool {
-        key == "mobile-app" || key == LocalMediaDisplayCloudIdentity.metadataKey || key.hasPrefix(PhotoBackupOrigin.keyPrefix)
+        key == "mobile-app" || key == LocalMediaDisplayCloudIdentity.metadataKey || (key.hasPrefix(PhotoBackupOrigin.keyPrefix) || key.hasPrefix(MediaDownloadOrigin.keyPrefix))
     }
 
     /// bytes可跨任意UTF8/JSON网络分块；只有完整换行后才产生单个typed事件。

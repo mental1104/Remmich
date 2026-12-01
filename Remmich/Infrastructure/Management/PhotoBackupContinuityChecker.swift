@@ -276,6 +276,10 @@ import OSLog
     {
         try check(validateContext)
         guard !jobs.isEmpty else { return .init(allowed: [], existing: [], review: []) }
+        var downloadOrigins = try await client.downloadOriginsSnapshot()
+        try check(validateContext)
+        var knownImports = Set(downloadOrigins.map(\.importID))
+        var downloadedSources = Set<PhotoBackupSource>()
         var snapshots: [String: LocalPhotoSnapshot] = [:]
         var candidates: [String: [LocalMediaRemoteCandidate]]
         progress(0, jobs.count)
@@ -361,6 +365,31 @@ import OSLog
                   || (source.kind == .video && snapshot.identity.mediaKind == .video)
                   || (source.kind == .livePhoto && snapshot.identity.mediaKind == .livePhoto)
             else { review.insert(source); continue }
+            // A download may reach this device before its cloud alias is published.
+            // A filename is only a quarantine hint; it never grants a successful match.
+            if snapshot.resources.contains(where: { MediaDownloadOrigin.marker(in: $0.originalFilename) }),
+               {
+                   if case let .resolved(cloud) = snapshot.cloudIdentity {
+                       return candidates[cloud] == nil
+                   }; return true }()
+            {
+                for resource in snapshot.resources {
+                    guard let importID = MediaDownloadOrigin.importID(in: resource.originalFilename), !knownImports.contains(importID),
+                          let assetID = MediaDownloadOrigin.assetID(in: resource.originalFilename) else { continue }
+                    if let origin = try await client.downloadOrigin(assetID: assetID, importID: importID) {
+                        try check(validateContext)
+                        downloadOrigins.append(origin); knownImports.insert(importID)
+                    }
+                }
+                let ids = snapshot.resources.compactMap { MediaDownloadOrigin.importID(in: $0.originalFilename) }
+                if !ids.isEmpty, ids.allSatisfy({ knownImports.contains($0) }) {
+                    allowed.insert(source)
+                    downloadedSources.insert(source)
+                } else {
+                    review.insert(source)
+                }
+                continue
+            }
             // 完整远端流没有该云关联，或本机尚无云ID时，字节查重仍能识别已有资源；不要求先导入旧数据库。
             let cloud: String? = if case let .resolved(value) = snapshot.cloudIdentity {
                 value
@@ -401,7 +430,7 @@ import OSLog
             }
             try check(validateContext)
             guard let association = LocalMediaAssociation.verified(remote: remote, requestedID: candidate.assetID, ownerID: scope.userID,
-                                                                   local: snapshot.identity, source: .mobileMetadata)
+                                                                   local: snapshot.identity, source: candidate.source, expectedChecksum: candidate.downloadServerChecksum)
             else {
                 if try permitsOriginalVerification(job, snapshot: snapshot, verificationIDs: verificationIDs) {
                     allowed.insert(source)
@@ -426,8 +455,11 @@ import OSLog
         for source in allowed {
             uploadMetadata[source] = try snapshots[source.localID]?.mobileMetadata()
         }
-        let plan = PhotoBackupPreflightPlan(allowed: allowed, existing: existing, review: review,
+        var plan = PhotoBackupPreflightPlan(allowed: allowed, existing: existing, review: review,
                                             uploadMetadata: uploadMetadata, checkpointedExisting: checkpointed)
+        plan.downloadOrigins = downloadOrigins
+        plan.downloadOriginsVerified = true
+        plan.downloadedSources = downloadedSources
         try plan.validate(sources: Set(jobs.map(\.source)))
         // 许可新源与跳过交集都重读元数据，避免整批核查期间变化的源获得旧许可。
         let confirmed = Array(existing.subtracting(checkpointed).union(allowed))
@@ -513,7 +545,7 @@ import OSLog
             try Task.checkCancellation()
             let value = try decoder.decode(LocalMediaMobileMetadata.self, from: record.value)
             guard clouds?.contains(value.cloudId) ?? true else { throw PhotoBackupContinuityError.incompleteResponse }
-            candidates[value.cloudId, default: []].append(.init(assetID: record.assetID, metadata: value))
+            candidates[value.cloudId, default: []].append(.init(assetID: record.assetID, metadata: value, source: record.isDownloadedRepresentation ? .downloadReceipt : .mobileMetadata, downloadServerChecksum: record.downloadServerChecksum))
         }
         return candidates
     }

@@ -645,6 +645,7 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
         var official: LocalMediaMobileMetadata?
         var marker: LocalMediaDisplayCloudIdentity?
         var origins: [String: PhotoBackupOrigin] = [:]
+        var downloads: [String: Set<String>] = [:]
         var hintedCloudIDs = Set<String>()
         var invalidOfficial = false
         var invalidMarker = false
@@ -652,7 +653,7 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
         var rejectedOriginKeys = Set<String>()
         var unattributedOriginFailure = false
         var cloudIDs: Set<String> {
-            var values = hintedCloudIDs.union(origins.keys)
+            var values = hintedCloudIDs.union(origins.keys).union(downloads.keys)
             if let official {
                 values.insert(official.cloudId)
             }
@@ -670,7 +671,11 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
             if let origin = origins[cloud], origin.checksum != checksum {
                 return false
             }
+            if let hashes = downloads[cloud], hashes.count != 1 || !hashes.contains(checksum ?? "") {
+                return false
+            }
             let verifiedOrigins = Set(origins.compactMap { $0.value.checksum == checksum ? $0.key : nil })
+                .union(downloads.compactMap { $0.value == Set([checksum ?? ""]) ? $0.key : nil })
             if let marker, marker.cloudID != official?.cloudId {
                 var fullClouds = verifiedOrigins
                 if let official {
@@ -691,7 +696,8 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
         for row in rows {
             var value = result[row.assetID] ?? Evidence()
             let originKey = row.key.hasPrefix(PhotoBackupOrigin.keyPrefix)
-            let hint = cloudHint(row.value, origin: originKey)
+            let downloadKey = row.key.hasPrefix(MediaDownloadOrigin.keyPrefix)
+            let hint = cloudHint(row.value, origin: originKey || downloadKey)
             if let hint {
                 value.hintedCloudIDs.insert(hint)
             }
@@ -700,6 +706,13 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
                     value.marker = try decoder.decode(LocalMediaDisplayCloudIdentity.self, from: row.value)
                 } else if row.key == "mobile-app" {
                     value.official = try decoder.decode(LocalMediaMobileMetadata.self, from: row.value)
+                } else if downloadKey {
+                    let origin = try decoder.decode(MediaDownloadOrigin.self, from: row.value)
+                    try origin.validate()
+                    guard origin.assetID == row.assetID, origin.key == row.key else { throw LocalMediaMetadataError.invalidMetadata }
+                    if let metadata = origin.metadata {
+                        value.downloads[metadata.cloudId, default: []].insert(origin.serverChecksum)
+                    }
                 } else if originKey {
                     let origin = try decoder.decode(PhotoBackupOrigin.self, from: row.value)
                     try origin.validate()
@@ -711,7 +724,7 @@ private typealias IdleTimerLease = PhotoLibraryIdleTimerLease
             } catch {
                 if row.key == LocalMediaDisplayCloudIdentity.metadataKey {
                     value.invalidMarker = true
-                } else if originKey {
+                } else if originKey || downloadKey {
                     value.rejectedOriginKeys.insert(row.key)
                     if let hint {
                         value.rejectedOriginCloudIDs.insert(hint)

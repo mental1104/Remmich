@@ -191,6 +191,14 @@ nonisolated struct PhotoBackupJob: Codable, Identifiable, Sendable {
         stage = .existing; failure = nil
     }
 
+    /// A downloaded representation was freshly identified by its own bytes and server provenance.
+    /// This records an existing relation, never an uploaded-original receipt.
+    mutating func confirmDownloadedCopyMatch() throws {
+        guard stage == .exporting, primaryAssetID == nil, motionAssetID == nil,
+              rawReceipt == nil, jpegReceipt == nil else { throw PhotoBackupStateError.invalidTransition }
+        stage = .existing; failure = nil
+    }
+
     /// receipt已由本轮完整文件与fresh远端信息核对；逐份落盘，重试仍须重导出和查重，旧回执不是跳过依据。
     mutating func recordImage(_ receipt: PhotoBackupImageReceipt, role: PhotoBackupImageRole) throws {
         guard requiresImagePair, stage == .uploadingPrimary else { throw PhotoBackupStateError.invalidTransition }

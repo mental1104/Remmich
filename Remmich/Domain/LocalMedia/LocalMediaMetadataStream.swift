@@ -4,6 +4,8 @@ import Foundation
 nonisolated struct LocalMediaRemoteMetadataRecord: Equatable, Sendable {
     let assetID: UUID
     let value: Data
+    var isDownloadedRepresentation = false
+    var downloadServerChecksum: String?
 }
 
 /// 只读匹配的稳定失败原因；不能把半条流、增量片段或需要重置的会话当作完整图库。
@@ -77,9 +79,10 @@ nonisolated struct LocalMediaMetadataStreamDecoder {
             guard let metadata = try? decoder.decode(LocalMediaMobileMetadata.self, from: record.value) else { return nil }
             return .init(assetID: record.assetID, metadata: metadata)
         })
-        return try records + backupRecords.filter { record in
+        var seen = official
+        return try records + backupRecords.sorted { !$0.isDownloadedRepresentation && $1.isDownloadedRepresentation }.filter { record in
             let metadata = try decoder.decode(LocalMediaMobileMetadata.self, from: record.value)
-            return !official.contains(.init(assetID: record.assetID, metadata: metadata))
+            return seen.insert(.init(assetID: record.assetID, metadata: metadata)).inserted
         }
     }
 
@@ -98,6 +101,15 @@ nonisolated struct LocalMediaMetadataStreamDecoder {
 
     /// 保留官方候选歧义及跨来源去重的原有语义；不把展示标记升级成原片完成证明。
     private mutating func appendRecord(assetID: UUID, key: String, value: [String: Any]) throws {
+        if key.hasPrefix(MediaDownloadOrigin.keyPrefix) {
+            let origin = try JSONDecoder().decode(MediaDownloadOrigin.self, from: JSONSerialization.data(withJSONObject: value))
+            try origin.validate()
+            guard origin.assetID == assetID, key == origin.key else { throw LocalMediaMetadataStreamError.invalidResponse }
+            guard let metadata = origin.metadata, cloudIDs?.contains(metadata.cloudId) ?? true else { return }
+            guard records.count + backupRecords.count < 200_000 else { throw LocalMediaMetadataStreamError.limitExceeded }
+            try backupRecords.append(.init(assetID: assetID, value: JSONEncoder().encode(metadata), isDownloadedRepresentation: true, downloadServerChecksum: origin.serverChecksum))
+            return
+        }
         if key.hasPrefix(PhotoBackupOrigin.keyPrefix) {
             let origin = try JSONDecoder().decode(PhotoBackupOrigin.self, from: JSONSerialization.data(withJSONObject: value))
             try origin.validate()

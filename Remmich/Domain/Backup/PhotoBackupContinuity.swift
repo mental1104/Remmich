@@ -45,6 +45,9 @@ nonisolated struct PhotoBackupPreflightPlan: Sendable {
     let review: Set<PhotoBackupSource>
     let uploadMetadata: [PhotoBackupSource: LocalMediaMobileMetadata]
     let checkpointedExisting: Set<PhotoBackupSource>
+    var downloadOrigins: [MediaDownloadOrigin] = []
+    var downloadedSources = Set<PhotoBackupSource>()
+    var downloadOriginsVerified = false
 
     /// 三个集合完整分区；uploadMetadata仅附加已许可源的公开云身份，缺省空兼容无云ID与既有测试端口。
     init(allowed: Set<PhotoBackupSource>, existing: Set<PhotoBackupSource>, review: Set<PhotoBackupSource>,
@@ -65,6 +68,8 @@ nonisolated struct PhotoBackupPreflightPlan: Sendable {
 
 /// 核查及匹配依据持久化端口；只写独立匹配元数据，不上传媒体或改变官方同步检查点。
 nonisolated protocol PhotoBackupContinuityQuerying: Sendable {
+    func downloadOriginsSnapshot() async throws -> [MediaDownloadOrigin]
+    func downloadOrigin(assetID: UUID, importID: UUID) async throws -> MediaDownloadOrigin?
     func lookupBackupChecksums(_ queries: [PhotoBackupCachedChecksumQuery]) async throws -> [LocalMediaChecksumLookup]
     func localMediaMetadata(cloudIDs: Set<String>) async throws -> [LocalMediaRemoteMetadataRecord]
     /// 完整只读远端索引，用于先建索引、再逐小批读取本机照片；不推进服务端同步检查点。
@@ -78,6 +83,14 @@ nonisolated protocol PhotoBackupContinuityQuerying: Sendable {
 extension LibraryMutationClient: PhotoBackupContinuityQuerying {}
 
 extension PhotoBackupContinuityQuerying {
+    func downloadOrigin(assetID _: UUID, importID _: UUID) async throws -> MediaDownloadOrigin? {
+        nil
+    }
+
+    func downloadOriginsSnapshot() async throws -> [MediaDownloadOrigin] {
+        []
+    }
+
     func localMediaMetadataSnapshot() async throws -> [LocalMediaRemoteMetadataRecord] {
         throw LibraryWriteError.unavailable
     }

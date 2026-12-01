@@ -145,6 +145,8 @@ nonisolated struct LocalPhotoSnapshot: Equatable, Sendable {
 nonisolated struct LocalMediaRemoteCandidate: Equatable, Sendable {
     let assetID: UUID
     let metadata: LocalMediaMobileMetadata
+    var source: LocalMediaAssociation.Source = .mobileMetadata
+    var downloadServerChecksum: String?
 }
 
 /// 只读展示关联的唯一元数据候选；不能作为备份完成/原片一致性/设备空间清理证据。

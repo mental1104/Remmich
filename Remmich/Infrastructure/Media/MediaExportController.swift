@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Foundation
 import Observation
 import OSLog
@@ -14,6 +15,19 @@ final class MediaExportController: NSObject {
     private(set) var message: String?
     private(set) var verifiedReceiptKeys = Set<String>()
     private(set) var savedAssetRevisions = Set<String>()
+    private(set) var downloadBindings: [MediaDownloadBinding] = [] {
+        didSet {
+            bindingsByAsset = Dictionary(downloadBindings.filter { $0.identity != nil }.map { ($0.origin.assetID, $0) }, uniquingKeysWith: { _, newest in newest })
+        }
+    }
+
+    @ObservationIgnored private var bindingsByAsset: [UUID: MediaDownloadBinding] = [:]
+    func binding(for id: UUID) -> MediaDownloadBinding? {
+        ready ? bindingsByAsset[id] : nil
+    }
+
+    @ObservationIgnored private var originReconciliation: Task<Void, Never>?
+
     @ObservationIgnored private var deletedReceiptKeys = Set<String>()
     var detailReader: (any AssetDetailReading)?
     @ObservationIgnored private(set) weak var media: MediaLibraryController?
@@ -45,6 +59,102 @@ final class MediaExportController: NSObject {
         self.photos = photos
         self.transfers = transfers
         super.init()
+    }
+
+    /// A receiving device can discover this binding during backup before the downloading device
+    /// has published a cloud ID. The worker has already persisted and byte-verified the copy.
+    func acceptDownloadedBinding(_ binding: MediaDownloadBinding) {
+        guard ready, let scope, binding.origin.ownerID == UUID(uuidString: scope.userID),
+              let media, media.scope == scope else { return }
+        downloadBindings.removeAll { $0.origin.importID == binding.origin.importID }
+        downloadBindings.append(binding)
+        media.localMediaMatches.acceptDownloadedBinding(binding, using: media.management)
+        reconcileDownloadOrigins()
+    }
+
+    /// Public Photos metadata only; retry is durable across launches and account-scoped.
+    func reconcileDownloadOrigins() {
+        guard ready, foregroundAvailable, originReconciliation == nil, !downloadBindings.isEmpty,
+              let scope, let media else { return }
+        let owner = generation
+        originReconciliation = Task { @MainActor [weak self, weak media] in
+            guard let self, let media else { return }
+            defer {
+                if generation == owner {
+                    originReconciliation = nil
+                }
+            }
+            var attempt = 0
+            while !Task.isCancelled {
+                guard generation == owner, self.scope == scope, media.scope == scope, foregroundAvailable else { return }
+                let pending = downloadBindings.filter { !$0.cloudPublished || $0.identity == nil }
+                let reader = PhotoKitLocalPhotoMetadataReader()
+                bindingBatches: for offset in stride(from: 0, to: pending.count, by: 64) {
+                    let batch = Array(pending[offset ..< min(offset + 64, pending.count)])
+                    let snapshots: [LocalPhotoSnapshot]
+                    do {
+                        snapshots = try await reader.snapshots(for: batch.map(\.photosID), validateContext: {
+                            guard self.generation == owner, self.scope == scope, media.scope == scope else { throw CancellationError() }
+                        })
+                    } catch is CancellationError { return }
+                    catch { continue }
+                    let byID = Dictionary(snapshots.map { ($0.identity.localIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
+                    for saved in batch {
+                        guard let snapshot = byID[saved.photosID] else { continue }
+                        do {
+                            var value = saved
+                            value.modifiedAt = snapshot.identity.modificationDate
+                            value.kind = snapshot.identity.mediaKind == .video ? "video" : snapshot.identity.mediaKind == .livePhoto ? "livePhoto" : "image"
+                            if value.origin.metadata == nil {
+                                value.origin.metadata = try snapshot.mobileMetadata()
+                            }
+                            if value != saved {
+                                try await store.saveDownloadBinding(value, scope: scope)
+                                guard generation == owner, media.scope == scope else { return }
+                                if let index = downloadBindings.firstIndex(where: { $0.origin.importID == value.origin.importID }) {
+                                    downloadBindings[index] = value
+                                }
+                                media.localMediaMatches.acceptDownloadedBinding(value, using: media.management)
+                            }
+                            if value.origin.metadata != nil, !value.cloudPublished, networkAvailable, let client = media.management.client {
+                                try await client.recordDownloadOrigin(value.origin)
+                                guard generation == owner, media.scope == scope else { return }
+                                value.cloudPublished = true
+                                try await store.saveDownloadBinding(value, scope: scope)
+                                if let index = downloadBindings.firstIndex(where: { $0.origin.importID == value.origin.importID }) {
+                                    downloadBindings[index] = value
+                                }
+                                media.localMediaMatches.originalBackupEvidenceDidChange(using: media.management)
+                            }
+                        } catch is CancellationError { return }
+                        catch {
+                            // One unavailable server must not generate a failing request for every pending import.
+                            if error is URLError {
+                                break bindingBatches
+                            }
+                            if case let LibraryWriteError.http(status) = error, status == 408 || status == 429 || (500 ... 599).contains(status) {
+                                break bindingBatches
+                            }
+                            // Keep invalid/unknown reporting pending; it never grants upload permission.
+                        }
+                    }
+                }
+                if downloadBindings.allSatisfy({ $0.cloudPublished && $0.identity != nil }) {
+                    return
+                }
+                attempt = min(attempt + 1, 5)
+                do { try await Task.sleep(for: .seconds(min(10 * (1 << attempt), 300))) } catch { return }
+            }
+        }
+    }
+
+    @concurrent private static func downloadDigest(_ file: URL) async throws -> String {
+        let reader = try FileHandle(forReadingFrom: file); defer { try? reader.close() }
+        var hash = Insecure.SHA1()
+        while let bytes = try reader.read(upToCount: 1_048_576), !bytes.isEmpty {
+            try Task.checkCancellation(); hash.update(data: bytes)
+        }
+        return Data(hash.finalize()).base64EncodedString()
     }
 
     var activeCount: Int {
@@ -96,7 +206,14 @@ final class MediaExportController: NSObject {
                 journal = loaded
                 try await persist()
                 guard generation == owner else { return }
+                downloadBindings = try await store.downloadBindings(scope: scope)
+                guard generation == owner else { return }
                 ready = true
+                for binding in downloadBindings {
+                    media.localMediaMatches.acceptDownloadedBinding(binding, using: media.management)
+                }
+                reconcileDownloadOrigins()
+
                 await transfers.retainExports(operationIDs: Set(loaded.jobs.filter { $0.stage != .completed && $0.stage != .cancelled }.map(\.id)), namespace: scope.cacheNamespace)
                 for job in loaded.jobs where job.stage == .paused || job.stage.isActive {
                     if job.stage == .paused {
@@ -130,6 +247,9 @@ final class MediaExportController: NSObject {
     func reset() {
         let oldScope = scope
         generation = UUID()
+        originReconciliation?.cancel(); originReconciliation = nil
+        downloadBindings = []
+
         recovery?.cancel()
         recovery = nil
         configuring?.cancel()
@@ -516,6 +636,7 @@ final class MediaExportController: NSObject {
             waiter.resume()
         }
         recoverInterruptedDownloads()
+        reconcileDownloadOrigins()
     }
 
     func recoverInterruptedDownloads() {
@@ -534,6 +655,7 @@ final class MediaExportController: NSObject {
         networkAvailable = available
         guard ready else { return }
         if available {
+            reconcileDownloadOrigins()
             recoverInterruptedDownloads()
         } else {
             for index in journal.jobs.indices where journal.jobs[index].stage == .downloading {
@@ -784,11 +906,49 @@ final class MediaExportController: NSObject {
             }
             try await transition(job.id, to: .awaitingPhotos, owner: owner)
             try await waitForForeground()
-            try await transition(job.id, to: .saving, owner: owner)
             try Task.checkCancellation()
             guard generation == owner else { throw CancellationError() }
+            var downloadOrigin: MediaDownloadOrigin?
+            var importFile = file
+            if photos is MediaPhotosWriter {
+                guard let client = media.management.client, client.supportsDownloadOrigins,
+                      media.scope == scope, let assetID = UUID(uuidString: job.assetID),
+                      let accountID = UUID(uuidString: scope.userID) else { throw MediaExportFailure.connectionRequired }
+                let remote = try await client.localMediaAsset(job.assetID)
+                guard generation == owner, media.scope == scope, remote.ownerId == accountID,
+                      remote.isTrashed == false, remote.isOffline == false,
+                      let checksum = remote.checksum else { throw LibraryWriteError.malformedResponse }
+                let primaryDigest = try await Self.downloadDigest(file)
+                let motionDigest: String? = if let motion {
+                    try await Self.downloadDigest(motion)
+                } else {
+                    nil
+                }
+                var origin = MediaDownloadOrigin(version: 1, importID: job.id, assetID: assetID, ownerID: accountID,
+                                                 remoteRevision: remote.updatedAt ?? job.revision, serverChecksum: checksum, representationChecksum: primaryDigest,
+                                                 motionChecksum: motionDigest, tier: job.tier, video: job.video, metadata: nil)
+                if let motionID = job.motionID, let id = UUID(uuidString: motionID) {
+                    let remoteMotion = try await client.localMediaAsset(motionID)
+                    guard remote.livePhotoVideoId == id, remoteMotion.ownerId == accountID,
+                          remoteMotion.type == "VIDEO", remoteMotion.isTrashed == false, remoteMotion.isOffline == false,
+                          let digest = remoteMotion.checksum else { throw LibraryWriteError.malformedResponse }
+                    origin.motionAssetID = id
+                    origin.serverMotionChecksum = digest
+                }
+                try origin.validate()
+                // This ACK precedes Photos creation, hence also precedes iCloud delivery to another device.
+                try await client.recordDownloadOrigin(origin)
+                guard generation == owner, media.scope == scope else { throw CancellationError() }
+                downloadOrigin = origin
+                let marked = file.deletingLastPathComponent().appendingPathComponent(origin.filenamePrefix + file.lastPathComponent)
+                try await files.copyForProvenance(file, to: marked)
+                importFile = marked
+            }
+            try await transition(job.id, to: .saving, owner: owner)
+            try Task.checkCancellation()
+            guard generation == owner, media.scope == scope else { throw CancellationError() }
             committing = true
-            var savedReceipt = try await photos.save(job: job, file: file, motion: motion, albumID: album)
+            var savedReceipt = try await photos.save(job: job, file: importFile, motion: motion, albumID: album)
             // 只有任务创建时已知的来源可进入回执；恢复的旧nil保持nil，不能因新代码执行便声称已编辑。
             savedReceipt.sourceMode = job.sourceMode
             let receipt = savedReceipt
@@ -809,12 +969,21 @@ final class MediaExportController: NSObject {
             let store = store
             let completedJobID = job.id
             let filename = file.lastPathComponent
+            let downloadedBinding = downloadOrigin.map { MediaDownloadBinding(origin: $0, photosID: receipt.photosID, modifiedAt: nil, kind: nil, cloudPublished: false) }
             let record = Task {
                 _ = try? await previous?.value
-                try await store.recordMediaReceipt(receipt, jobID: completedJobID, filename: filename, byteCount: finalBytes, scope: scope)
+                try await store.recordMediaReceipt(receipt, jobID: completedJobID, filename: filename, byteCount: finalBytes, scope: scope, downloadBinding: downloadedBinding)
             }
             writing = record
             try await record.value
+            if let binding = downloadedBinding {
+                let origin = binding.origin
+                if generation == owner {
+                    downloadBindings.removeAll { $0.origin.importID == origin.importID }
+                    downloadBindings.append(binding)
+                    reconcileDownloadOrigins()
+                }
+            }
             await transfers.finishExport(operationID: job.id, namespace: scope.cacheNamespace)
             if generation == owner {
                 message = nil
@@ -830,6 +999,9 @@ final class MediaExportController: NSObject {
                 let cancelled = error is CancellationError || (error as NSError).code == NSURLErrorCancelled
                 let code = (error as NSError).code
                 var offline = LibraryTransferJournal.Job.isRecoverable(code) && !cancelled
+                if case let LibraryWriteError.http(status) = error, status == 408 || status == 429 || (500 ... 599).contains(status) {
+                    offline = true
+                }
                 if case MediaExportFailure.connectionRequired = error {
                     offline = true
                 }
@@ -902,6 +1074,9 @@ final class MediaExportController: NSObject {
 
 extension MediaExportController: PHPhotoLibraryChangeObserver {
     nonisolated func photoLibraryDidChange(_: PHChange) {
-        Task { @MainActor [weak self] in await self?.reconcile() }
+        Task { @MainActor [weak self] in
+            await self?.reconcile()
+            self?.reconcileDownloadOrigins()
+        }
     }
 }

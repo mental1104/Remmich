@@ -11,6 +11,14 @@ import OSLog
     var retryMatchedWrites = false
     private static let logger = Logger(subsystem: "io.github.ender-wang.Remmich", category: "BackupReadRetry")
 
+    func downloadOriginsSnapshot() async throws -> [MediaDownloadOrigin] {
+        try await read { try await base.downloadOriginsSnapshot() }
+    }
+
+    func downloadOrigin(assetID: UUID, importID: UUID) async throws -> MediaDownloadOrigin? {
+        try await read { try await base.downloadOrigin(assetID: assetID, importID: importID) }
+    }
+
     func lookupBackupChecksums(_ queries: [PhotoBackupCachedChecksumQuery]) async throws -> [LocalMediaChecksumLookup] {
         try await read { try await base.lookupBackupChecksums(queries) }
     }

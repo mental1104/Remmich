@@ -80,6 +80,15 @@ actor MediaExportFiles {
         try? FileManager.default.removeItem(at: directory)
     }
 
+    func copyForProvenance(_ source: URL, to destination: URL) throws {
+        guard source.deletingLastPathComponent() == destination.deletingLastPathComponent(),
+              destination.lastPathComponent.hasPrefix("remmich-import-") else { throw MediaExportFailure.message("Invalid import staging file.") }
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try FileManager.default.removeItem(at: destination)
+        }
+        try FileManager.default.copyItem(at: source, to: destination)
+    }
+
     func prepareVideo(_ sourceURL: URL, job: MediaExportJob, expectedPixels: MediaPixelSize? = nil) async throws -> URL {
         // Original includes any maker-specific and timed metadata, byte for byte.
         if job.tier == .original {

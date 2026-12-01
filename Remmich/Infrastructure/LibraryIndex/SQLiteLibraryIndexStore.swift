@@ -869,7 +869,30 @@ actor SQLiteLibraryIndexStore: LibraryIndexStoring, AlbumCatalogStoring, Partner
         try db.execute("INSERT INTO main.media_exports(scope,payload) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET payload=excluded.payload", [.text(scope.cacheNamespace), .text(json)])
     }
 
-    func recordMediaReceipt(_ receipt: MediaPhotosReceipt, jobID: UUID, filename: String, byteCount: Int64 = 0, scope: MediaAccountScope) throws {
+    func saveDownloadBinding(_ binding: MediaDownloadBinding, scope: MediaAccountScope) throws {
+        try binding.origin.validate()
+        guard binding.origin.ownerID == UUID(uuidString: scope.userID), !binding.photosID.isEmpty,
+              try canRead(scope) else { throw CancellationError() }
+        let db = try preparedDatabase(scope: scope)
+        try db.execute("CREATE TABLE IF NOT EXISTS media_download_bindings(scope TEXT NOT NULL REFERENCES scopes(scope) ON DELETE CASCADE,import_id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(scope,import_id))")
+        let data = try JSONEncoder().encode(binding)
+        try db.execute("INSERT INTO media_download_bindings(scope,import_id,payload) VALUES(?,?,?) ON CONFLICT(scope,import_id) DO UPDATE SET payload=excluded.payload",
+                       [.text(scope.cacheNamespace), .text(binding.origin.importID.uuidString), .text(String(decoding: data, as: UTF8.self))])
+    }
+
+    func downloadBindings(scope: MediaAccountScope) throws -> [MediaDownloadBinding] {
+        guard try canRead(scope) else { return [] }
+        let db = try preparedDatabase(scope: scope)
+        guard try db.scalarInt64("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='media_download_bindings'") == 1 else { return [] }
+        return try db.query("SELECT payload FROM media_download_bindings WHERE scope=?", [.text(scope.cacheNamespace)]) {
+            let value = try JSONDecoder().decode(MediaDownloadBinding.self, from: Data($0.text(0).utf8))
+            try value.origin.validate()
+            guard value.origin.ownerID == UUID(uuidString: scope.userID) else { throw LocalMediaMetadataError.invalidMetadata }
+            return value
+        }
+    }
+
+    func recordMediaReceipt(_ receipt: MediaPhotosReceipt, jobID: UUID, filename: String, byteCount: Int64 = 0, scope: MediaAccountScope, downloadBinding: MediaDownloadBinding? = nil) throws {
         guard try canRead(scope) else { throw CancellationError() }
         let db = try preparedDatabase(scope: scope)
         guard let json = try db.scalarText("SELECT payload FROM main.media_exports WHERE scope=?", [.text(scope.cacheNamespace)]) else { throw CancellationError() }
@@ -885,7 +908,14 @@ actor SQLiteLibraryIndexStore: LibraryIndexStoring, AlbumCatalogStoring, Partner
             journal.jobs[index].received = byteCount
             journal.jobs[index].expected = byteCount
         }
-        try saveMediaExports(journal, scope: scope)
+        try db.transaction {
+            if let downloadBinding {
+                guard downloadBinding.photosID == receipt.photosID, downloadBinding.origin.importID == jobID,
+                      downloadBinding.origin.assetID == UUID(uuidString: receipt.assetID) else { throw LocalMediaMetadataError.invalidMetadata }
+                try saveDownloadBinding(downloadBinding, scope: scope)
+            }
+            try saveMediaExports(journal, scope: scope)
+        }
     }
 
     func beginGeneration(scope: MediaAccountScope) async throws -> Int64 {

@@ -48,6 +48,22 @@ actor LocalPhotoDisplayReconciliationStore: LocalPhotoDisplayReconciliationStori
     }
 
     /// 为旧备份入口提供完整已接受字典的候选；分批转换、同一SQLite事务与snapshot校验防止读到半代际。
+    func downloadOrigins(snapshotID: UUID, scope: MediaAccountScope) throws -> [MediaDownloadOrigin] {
+        let db = try database(scope)
+        var origins: [MediaDownloadOrigin] = []
+        try db.transaction {
+            guard try db.text("SELECT value FROM meta WHERE key='active'") == snapshotID.uuidString else { throw CancellationError() }
+            origins = try db.query("SELECT asset_id,key,value FROM metadata_rows WHERE snapshot_id=? AND key LIKE 'remmich-download-origin-%'", [.text(snapshotID.uuidString)]) { row in
+                let value = try JSONDecoder().decode(MediaDownloadOrigin.self, from: row.data(2))
+                try value.validate()
+                guard value.assetID == UUID(uuidString: row.string(0)), value.key == row.string(1),
+                      value.ownerID == UUID(uuidString: scope.userID) else { throw LocalMediaMetadataError.invalidMetadata }
+                return value
+            }
+        }
+        return origins
+    }
+
     func legacyMetadataRecords(snapshotID: UUID, cloudIDs: Set<String>?, scope: MediaAccountScope) throws -> [LocalMediaRemoteMetadataRecord] {
         let db = try database(scope)
         var decoder = try LocalMediaMetadataStreamDecoder(cloudIDs: cloudIDs)
@@ -160,7 +176,7 @@ actor LocalPhotoDisplayReconciliationStore: LocalPhotoDisplayReconciliationStori
                 // complete dictionary still declares no Photos identity for this asset. Account,
                 // Photos access and display revision remain bound by the fact and its lookup.
                 // Any identity declaration (including malformed values) revokes the fact.
-                try db.execute("UPDATE source_facts SET snapshot_id=? WHERE snapshot_id=(SELECT value FROM meta WHERE key='active') AND NOT EXISTS(SELECT 1 FROM metadata_rows m WHERE m.snapshot_id=? AND m.asset_id=source_facts.remote_id) AND NOT EXISTS(SELECT 1 FROM alias_links a WHERE a.remote_id=source_facts.remote_id) AND NOT EXISTS(SELECT 1 FROM display_links d WHERE d.remote_id=source_facts.remote_id)", [.text(snapshotID.uuidString), .text(snapshotID.uuidString)])
+                try db.execute("UPDATE source_facts SET snapshot_id=? WHERE snapshot_id=(SELECT value FROM meta WHERE key='active') AND NOT EXISTS(SELECT 1 FROM metadata_rows m WHERE m.snapshot_id=? AND m.asset_id=source_facts.remote_id AND \(Self.portableIdentityPredicate)) AND NOT EXISTS(SELECT 1 FROM alias_links a WHERE a.remote_id=source_facts.remote_id) AND NOT EXISTS(SELECT 1 FROM display_links d WHERE d.remote_id=source_facts.remote_id)", [.text(snapshotID.uuidString), .text(snapshotID.uuidString)])
                 try db.execute("UPDATE snapshots SET completed=1,evidence_version=?,receipt=? WHERE id=?", [.text(version), .blob(encoded), .text(snapshotID.uuidString)])
                 let previousCount = try db.text("SELECT value FROM meta WHERE key='accepted_events'").flatMap(Int.init)
                     ?? self.snapshot(db)?.receipt.rawRowCount ?? 0
@@ -356,7 +372,7 @@ actor LocalPhotoDisplayReconciliationStore: LocalPhotoDisplayReconciliationStori
         let current = try permit.writeIfCurrent {
             try db.transaction {
                 guard let active = try self.snapshot(db),
-                      try db.integer("SELECT COUNT(*) FROM metadata_rows WHERE snapshot_id=? AND asset_id=?", [.text(active.id.uuidString), .text(fact.assetID.uuidString)]) == 0,
+                      try db.integer("SELECT COUNT(*) FROM metadata_rows m WHERE snapshot_id=? AND asset_id=? AND " + Self.portableIdentityPredicate, [.text(active.id.uuidString), .text(fact.assetID.uuidString)]) == 0,
                       try db.integer("SELECT COUNT(*) FROM alias_links WHERE remote_id=? AND " + Self.currentAliasPredicate, [.text(fact.assetID.uuidString)]) == 0,
                       try db.integer("SELECT COUNT(*) FROM display_links WHERE remote_id=? AND " + Self.currentLinkPredicate, [.text(fact.assetID.uuidString)]) == 0
                 else { return }
@@ -554,7 +570,11 @@ actor LocalPhotoDisplayReconciliationStore: LocalPhotoDisplayReconciliationStori
 
     private nonisolated static let currentAliasPredicate = currentLinkPredicate.replacingOccurrences(of: "display_links.", with: "alias_links.")
 
-    private nonisolated static let currentSourceFactPredicate = "source_facts.snapshot_id=(SELECT value FROM meta WHERE key='active') AND NOT EXISTS(SELECT 1 FROM metadata_rows m WHERE m.snapshot_id=source_facts.snapshot_id AND m.asset_id=source_facts.remote_id) AND NOT EXISTS(SELECT 1 FROM alias_links WHERE alias_links.remote_id=source_facts.remote_id AND " + currentAliasPredicate + ") AND NOT EXISTS(SELECT 1 FROM display_links WHERE display_links.remote_id=source_facts.remote_id AND " + currentLinkPredicate + ")"
+    /// A pre-save download digest has no cloud alias yet. It must not hide server-only thumbnails
+    /// on another device while iCloud has not delivered its Photos object.
+    private nonisolated static let portableIdentityPredicate = "(m.key NOT LIKE 'remmich-download-origin-%' OR CASE WHEN json_valid(CAST(m.value AS TEXT)) THEN COALESCE(json_type(CAST(m.value AS TEXT),'$.metadata'),'null')!='null' ELSE 1 END)"
+
+    private nonisolated static let currentSourceFactPredicate = "source_facts.snapshot_id=(SELECT value FROM meta WHERE key='active') AND NOT EXISTS(SELECT 1 FROM metadata_rows m WHERE m.snapshot_id=source_facts.snapshot_id AND m.asset_id=source_facts.remote_id AND \(LocalPhotoDisplayReconciliationStore.portableIdentityPredicate)) AND NOT EXISTS(SELECT 1 FROM alias_links WHERE alias_links.remote_id=source_facts.remote_id AND " + currentAliasPredicate + ") AND NOT EXISTS(SELECT 1 FROM display_links WHERE display_links.remote_id=source_facts.remote_id AND " + currentLinkPredicate + ")"
 
     private nonisolated static func placeholders(_ count: Int) -> String {
         Array(repeating: "?", count: count).joined(separator: ",")
@@ -586,13 +606,13 @@ actor LocalPhotoDisplayReconciliationStore: LocalPhotoDisplayReconciliationStori
     }
 
     private nonisolated static func prepareEvent(_ event: LocalPhotoDisplayIdentityEvent) throws -> PreparedEvent {
-        guard event.key == "mobile-app" || event.key == LocalMediaDisplayCloudIdentity.metadataKey || event.key.hasPrefix(PhotoBackupOrigin.keyPrefix),
+        guard event.key == "mobile-app" || event.key == LocalMediaDisplayCloudIdentity.metadataKey || (event.key.hasPrefix(PhotoBackupOrigin.keyPrefix) || event.key.hasPrefix(MediaDownloadOrigin.keyPrefix)),
               !event.ack.isEmpty, event.ack.utf8.count <= 512 else { throw LocalPhotoDisplayReconciliationError.invalidBatch }
         var value: Data?, cloud: String?
         if case let .upsert(_, _, bytes, _) = event {
             guard bytes.count <= 262_144, let object = try JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { throw LocalPhotoDisplayReconciliationError.invalidBatch }
             value = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-            let candidate = event.key.hasPrefix(PhotoBackupOrigin.keyPrefix) ? (object["metadata"] as? [String: Any])?["iCloudId"] as? String : object["iCloudId"] as? String
+            let candidate = (event.key.hasPrefix(PhotoBackupOrigin.keyPrefix) || event.key.hasPrefix(MediaDownloadOrigin.keyPrefix)) ? (object["metadata"] as? [String: Any])?["iCloudId"] as? String : object["iCloudId"] as? String
             if let candidate, LocalMediaMobileMetadata.isUsableCloudID(candidate), candidate.utf8.count <= 4096 {
                 cloud = candidate
             }

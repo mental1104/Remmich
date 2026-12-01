@@ -297,6 +297,7 @@ final nonisolated class LibraryMutationClient: Sendable {
         guard (response as? HTTPURLResponse)?.statusCode == 200, bytes.count <= 262_144,
               let rows = try JSONSerialization.jsonObject(with: bytes) as? [[String: Any]], rows.count <= 256 else { throw LibraryWriteError.malformedResponse }
         var keys = Set<String>(), values = Set<LocalMediaMobileMetadata>()
+        var downloadValues = Set<LocalMediaMobileMetadata>()
         var identities = Set<LocalMediaDisplayCloudIdentity>(), diagnostics = Set<String>()
         if rows.isEmpty {
             diagnostics.insert("rowsEmpty")
@@ -313,6 +314,17 @@ final nonisolated class LibraryMutationClient: Sendable {
                 } else {
                     // 可选旧marker损坏不遮蔽同响应中仍有效的官方/原片来源元数据。
                     diagnostics.insert("markerRejected")
+                }
+                continue
+            }
+            if key.hasPrefix(MediaDownloadOrigin.keyPrefix) {
+                guard let value = row["value"] as? [String: Any] else { throw LibraryWriteError.malformedResponse }
+                let origin = try JSONDecoder().decode(MediaDownloadOrigin.self, from: JSONSerialization.data(withJSONObject: value))
+                try origin.validate()
+                guard origin.key == key, origin.assetID == id, origin.ownerID == remote.ownerId,
+                      origin.serverChecksum == remote.checksum else { throw LibraryWriteError.malformedResponse }
+                if let metadata = origin.metadata {
+                    downloadValues.insert(metadata)
                 }
                 continue
             }
@@ -337,9 +349,9 @@ final nonisolated class LibraryMutationClient: Sendable {
             diagnostics.insert("noUsableIdentity")
         }
         try Task.checkCancellation()
-        return .init(remote: remote, fullMetadataCandidates: values.map { .init(assetID: id, metadata: $0) },
+        return .init(remote: remote, fullMetadataCandidates: values.map { .init(assetID: id, metadata: $0) } + downloadValues.subtracting(values).map { .init(assetID: id, metadata: $0, source: .downloadReceipt, downloadServerChecksum: remote.checksum) },
                      cloudIdentityCandidates: identities, metadataDiagnostics: diagnostics,
-                     hasPhotosIdentityDeclarations: keys.contains("mobile-app") || keys.contains(LocalMediaDisplayCloudIdentity.metadataKey) || keys.contains(where: { $0.hasPrefix(PhotoBackupOrigin.keyPrefix) }))
+                     hasPhotosIdentityDeclarations: !downloadValues.isEmpty || keys.contains("mobile-app") || keys.contains(LocalMediaDisplayCloudIdentity.metadataKey) || keys.contains(where: { $0.hasPrefix(PhotoBackupOrigin.keyPrefix) }))
     }
 
     /// queries为最多64个不重复nonce的本机完整字节摘要；官方precheck只查现有资源，accept仅返回未命中，绝不上传。
@@ -432,6 +444,63 @@ final nonisolated class LibraryMutationClient: Sendable {
                   item.value == Value(version: 1, method: "icloud-id", iCloudId: cloud, byteVerified: false) else { throw LibraryWriteError.malformedResponse }
         }
         try Task.checkCancellation()
+    }
+
+    /// Provenance metadata is per import and per cloud alias; no shared last-writer cloud-ID field.
+    @concurrent func recordDownloadOrigin(_ origin: MediaDownloadOrigin) async throws {
+        try requireMetadataSyncCurrent()
+        try origin.validate()
+        guard origin.ownerID == UUID(uuidString: userID) else { throw LibraryWriteError.changedAccount }
+        let remote = try await localMediaAsset(origin.assetID.uuidString)
+        guard remote.ownerId == origin.ownerID, remote.isTrashed == false, remote.isOffline == false,
+              remote.checksum == origin.serverChecksum, remote.type == (origin.video ? "VIDEO" : "IMAGE") else { throw LibraryWriteError.malformedResponse }
+        if let motionID = origin.motionAssetID {
+            guard remote.livePhotoVideoId == motionID else { throw LibraryWriteError.malformedResponse }
+            let motion = try await localMediaAsset(motionID.uuidString)
+            guard motion.ownerId == origin.ownerID, motion.type == "VIDEO", motion.isTrashed == false,
+                  motion.isOffline == false, motion.checksum == origin.serverMotionChecksum else { throw LibraryWriteError.malformedResponse }
+        }
+        struct Item: Codable { let assetId: String; let key: String; let value: MediaDownloadOrigin }
+        struct Body: Encodable { let items: [Item] }
+        let item = Item(assetId: origin.assetID.uuidString.lowercased(), key: origin.key, value: origin)
+        try requireMetadataSyncCurrent()
+        let bytes = try await send("PUT", ["assets", "metadata"], body: JSONEncoder().encode(Body(items: [item])), expectedStatus: 200)
+        guard bytes.count <= 262_144 else { throw LibraryWriteError.malformedResponse }
+        let rows = try JSONDecoder().decode([Item].self, from: bytes)
+        guard rows.count == 1, let saved = rows.first, UUID(uuidString: saved.assetId) == origin.assetID,
+              saved.key == item.key, saved.value == origin else { throw LibraryWriteError.malformedResponse }
+        try Task.checkCancellation()
+    }
+
+    /// Targeted recovery also handles an older client having acknowledged an unknown custom key.
+    /// Filename IDs select a read only; the decoded server record remains the authority.
+    @concurrent func downloadOrigin(assetID: UUID, importID: UUID) async throws -> MediaDownloadOrigin? {
+        try requireMetadataSyncCurrent()
+        let key = MediaDownloadOrigin.keyPrefix + importID.uuidString.lowercased()
+        let bytes = try await send("GET", ["assets", assetID.uuidString.lowercased(), "metadata"], expectedStatus: 200)
+        guard bytes.count <= 262_144, let rows = try JSONSerialization.jsonObject(with: bytes) as? [[String: Any]], rows.count <= 256 else { throw LibraryWriteError.malformedResponse }
+        let matches = rows.filter { $0["key"] as? String == key }
+        guard matches.count <= 1 else { throw LibraryWriteError.malformedResponse }
+        guard let value = matches.first?["value"] as? [String: Any] else { return nil }
+        let origin = try JSONDecoder().decode(MediaDownloadOrigin.self, from: JSONSerialization.data(withJSONObject: value))
+        try origin.validate()
+        guard origin.assetID == assetID, origin.importID == importID, origin.key == key,
+              origin.ownerID == UUID(uuidString: userID) else { throw LibraryWriteError.malformedResponse }
+        try requireMetadataSyncCurrent()
+        return origin
+    }
+
+    var supportsDownloadOrigins: Bool {
+        identitySyncScope != nil
+    }
+
+    @concurrent func downloadOriginsSnapshot() async throws -> [MediaDownloadOrigin] {
+        guard let scope = identitySyncScope else { return [] }
+        let store = LocalPhotoDisplayReconciliationStore(directory: identitySyncDirectory)
+        let snapshot = try await LocalPhotoMetadataSyncCoordinator.shared.snapshot(client: self, scope: scope, store: store,
+                                                                                   permit: metadataSyncPermit, progress: { _, _ in })
+        try requireMetadataSyncCurrent()
+        return try await store.downloadOrigins(snapshotID: snapshot.id, scope: scope)
     }
 
     /// assetID为本轮fresh确认的主体，origin绑定本机云身份与实际原片摘要；保存到每云ID独立key并核对完整响应。

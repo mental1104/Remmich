@@ -4,6 +4,7 @@ import Foundation
 /// 热循环只读一项/写一项；扫描及界面冷快照不进入这个接口，避免每个检查点遍历完整历史。
 nonisolated protocol PhotoBackupWorkStoring: Sendable {
     /// scope为已认证账号；返回按扫描顺序排列的下一项，不隐式claim或恢复暂停项。
+    func saveDownloadBinding(_ binding: MediaDownloadBinding, scope: MediaAccountScope) async throws
     func nextQueuedPhotoBackup(scope: MediaAccountScope) async throws -> PhotoBackupJob?
     /// job必须已经由显式扫描创建，成功落盘后才能进行下一外部副作用。
     func savePhotoBackupJob(_ job: PhotoBackupJob, scope: MediaAccountScope) async throws
@@ -12,6 +13,12 @@ nonisolated protocol PhotoBackupWorkStoring: Sendable {
 }
 
 extension SQLiteLibraryIndexStore: PhotoBackupWorkStoring {}
+
+extension PhotoBackupWorkStoring {
+    func saveDownloadBinding(_: MediaDownloadBinding, scope _: MediaAccountScope) async throws {
+        throw LibraryWriteError.unavailable
+    }
+}
 
 /// 官方上传/回读的窄边界；真实实现继续使用LibraryMutationClient判重、磁盘multipart和鉴权规则。
 nonisolated protocol PhotoBackupUploading: Sendable {
@@ -59,9 +66,11 @@ nonisolated struct PhotoBackupRunResult: Sendable {
     /// progress只发布当前任务及安全计数；调用者仍须检查代际。取消、存储错误或未知上传结果停止后续自动上传。
     func run(scope: MediaAccountScope, userID: String, allowCloud: Bool, client: any PhotoBackupUploading,
              preflight: PhotoBackupPreflightPlan? = nil,
+             downloadedMatch: @MainActor (MediaDownloadBinding) -> Void = { _ in },
              validateContext: @MainActor () throws -> Void,
              progress: @MainActor (PhotoBackupJob, PhotoBackupRunResult) -> Void) async throws -> PhotoBackupRunResult
     {
+        let downloadedByDigest = Dictionary(grouping: preflight?.downloadOrigins ?? [], by: \.representationChecksum)
         var result = PhotoBackupRunResult()
         result.skipped = preflight?.checkpointedExisting.count ?? 0
         do {
@@ -92,6 +101,57 @@ nonisolated struct PhotoBackupRunResult: Sendable {
                     let resources = try await exporter.export(job.source, allowCloud: allowCloud)
                     defer { try? FileManager.default.removeItem(at: resources.directory) }
                     try checkContext(validateContext)
+                    var downloadedDigest: String?
+                    if !downloadedByDigest.isEmpty, resources.jpeg == nil {
+                        let digest = try await Self.originalChecksum(resources.primary.file)
+                        downloadedDigest = digest
+                        let matches = downloadedByDigest[digest, default: []]
+                        if !matches.isEmpty {
+                            let motionDigest: String? = if let motion = resources.motion {
+                                try await Self.originalChecksum(motion.file)
+                            } else {
+                                nil
+                            }
+                            let compatible = matches.filter { $0.motionChecksum == motionDigest && $0.video == (job.source.kind == .video) }
+                            let importHint = MediaDownloadOrigin.importID(in: resources.primary.name)
+                            let selected = importHint.flatMap { id in compatible.first { $0.importID == id } }
+                                ?? (importHint == nil ? compatible.first : nil)
+                            guard let origin = selected,
+                                  Set(compatible.map(\.assetID)).count == 1,
+                                  compatible.count == matches.count,
+                                  origin.ownerID == UUID(uuidString: userID) else { throw LibraryWriteError.malformedResponse }
+                            let remote = try await client.asset(origin.assetID.uuidString)
+                            try checkContext(validateContext)
+                            guard UUID(uuidString: remote.id) == origin.assetID, remote.ownerId == userID,
+                                  remote.isTrashed == false, remote.isOffline == false,
+                                  remote.checksum == origin.serverChecksum,
+                                  remote.type == (origin.video ? "VIDEO" : "IMAGE") else { throw LibraryWriteError.malformedResponse }
+                            if let motionID = origin.motionAssetID {
+                                guard remote.livePhotoVideoId.flatMap(UUID.init(uuidString:)) == motionID else { throw LibraryWriteError.malformedResponse }
+                                let motion = try await client.asset(motionID.uuidString)
+                                try checkContext(validateContext)
+                                guard motion.ownerId == userID, motion.type == "VIDEO", !motion.isTrashed, motion.isOffline == false,
+                                      motion.checksum == origin.serverMotionChecksum else { throw LibraryWriteError.malformedResponse }
+                            }
+                            var observedOrigin = origin
+                            observedOrigin.metadata = preflight?.uploadMetadata[job.source]
+                            let binding = MediaDownloadBinding(origin: observedOrigin, photosID: job.source.localID, modifiedAt: job.source.modifiedAt,
+                                                               kind: job.source.kind == .video ? "video" : job.source.kind == .livePhoto ? "livePhoto" : "image", cloudPublished: false)
+                            try await store.saveDownloadBinding(binding, scope: scope)
+                            try checkContext(validateContext)
+                            downloadedMatch(binding)
+                            try job.confirmDownloadedCopyMatch()
+                            try await checkpoint(job, scope: scope, validateContext: validateContext)
+                            result.skipped += 1
+                            progress(job, result)
+                            continue
+                        }
+                    }
+                    // Known-name imports that fail the exact byte check stay in review; never upload a
+                    // renamed/edited derivative merely because its delayed cloud alias is unavailable.
+                    if preflight?.downloadedSources.contains(job.source) == true || MediaDownloadOrigin.marker(in: resources.primary.name) {
+                        throw PhotoBackupExportError(reason: .unsupportedResources)
+                    }
                     let motionSupported = resources.motion == nil || job.source.kind == .livePhoto || job.source.kind == .photo
                     let imagePairSupported = job.source.kind == .rawJPEG || (job.source.kind == .photo && resources.originalImagePair != nil)
                     guard motionSupported, !job.requiresMotion || resources.motion != nil,
@@ -113,7 +173,11 @@ nonisolated struct PhotoBackupRunResult: Sendable {
                         // 普通原片的字节证明独立于可选云身份；不能因缺cloudID/creationDate跳过fresh校验。
                         let originalChecksum: String?
                         if job.source.kind == .photo || job.source.kind == .video {
-                            originalChecksum = try await Self.originalChecksum(resources.primary.file)
+                            if let downloadedDigest {
+                                originalChecksum = downloadedDigest
+                            } else {
+                                originalChecksum = try await Self.originalChecksum(resources.primary.file)
+                            }
                             try checkContext(validateContext)
                         } else {
                             originalChecksum = nil
