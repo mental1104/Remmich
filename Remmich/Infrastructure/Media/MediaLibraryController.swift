@@ -49,6 +49,8 @@ final class MediaLibraryController {
 
     private(set) var scope: MediaAccountScope?
     private(set) var activeAPIURL: URL?
+    /// 登录会话代际独立于路由；离线恢复地址不等于切换账号或重新登录。
+    private(set) var playbackSessionGeneration = UUID()
     private(set) var pipeline: ImagePipeline?
     private(set) var downloadService: MediaDownloadService?
     private let imageDataLoader: (any DataLoading)?
@@ -305,6 +307,9 @@ final class MediaLibraryController {
     }
 
     func configure(session: AccountSession, activeEndpoint: URL?) {
+        if self.session != session {
+            playbackSessionGeneration = UUID()
+        }
         photoBackups.localMatches = localMediaMatches
         localMediaMatches.backupAssociationLoader = { [weak backups = photoBackups] scope in
             try await backups?.matchingAssociations(scope: scope) ?? []
@@ -1762,9 +1767,9 @@ final class MediaLibraryController {
     /// - Parameters: assetID 为资产 UUID；playbackID 在同一详情重试前保持稳定。
     /// - Returns: 不触发转码的配置；网络/鉴权故障抛出，不自动转读原片。
     func forkHLSPlayback(assetID: String, playbackID: UUID) async throws -> ForkHLSPlayback? {
-        guard let session, let endpoint = activeAPIURL, let scope, UUID(uuidString: assetID) != nil else {
-            throw AuthenticatedVideoStreamError.invalidRequest
-        }
+        guard UUID(uuidString: assetID) != nil else { throw AuthenticatedVideoStreamError.invalidRequest }
+        guard let session, let scope else { throw AuthenticatedVideoStreamError.unauthorized }
+        guard let endpoint = activeAPIURL else { throw TimelineReadError.routeUnavailable }
         let owner = management.generation
         let enabled: Bool
         if let cached = hlsCapability, cached.owner == owner, cached.endpoint == endpoint, cached.expires > Date() {
@@ -1788,9 +1793,11 @@ final class MediaLibraryController {
         assetID: String,
         original: Bool = false
     ) throws -> AuthenticatedVideoStreamConfiguration {
-        guard let session,
-              let url = downloadURL(assetID: assetID, derivative: original ? .original : .videoPlayback)
-        else {
+        guard UUID(uuidString: assetID) != nil else { throw AuthenticatedVideoStreamError.invalidRequest }
+        guard let session else { throw AuthenticatedVideoStreamError.unauthorized }
+        // 暂时没有路由不是损坏的视频请求，必须保留重试和地址恢复后的续接入口。
+        guard activeAPIURL != nil else { throw TimelineReadError.routeUnavailable }
+        guard let url = downloadURL(assetID: assetID, derivative: original ? .original : .videoPlayback) else {
             throw AuthenticatedVideoStreamError.invalidRequest
         }
         return AuthenticatedVideoStreamConfiguration(
@@ -1980,6 +1987,7 @@ final class MediaLibraryController {
         prefetcher = nil
         viewerPrefetcher = nil
         downloadService = nil
+        playbackSessionGeneration = UUID()
         session = nil
         scope = nil
         activeAPIURL = nil

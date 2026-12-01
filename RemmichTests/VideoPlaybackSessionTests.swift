@@ -3,6 +3,13 @@ import Testing
 @testable import Remmich
 
 struct VideoPlaybackSessionTests {
+    @Test func missingEndpointIsRetryableRatherThanUnknownMediaFailure() {
+        #expect(VideoPlaybackSession.normalizedFailure(for: TimelineReadError.routeUnavailable) == .connectionRequired)
+        #expect(VideoPlaybackFailure.connectionRequired.allowsRetry)
+        #expect(VideoPlaybackSession.normalizedFailure(for: AuthenticatedVideoStreamError.invalidRequest) == .unknown)
+        #expect(VideoPlaybackSession.normalizedFailure(for: AuthenticatedVideoStreamError.unauthorized) == .authentication)
+    }
+
     @Test func hlsRecoveryExcludesAuthorizationNetworkAndPhotosFailures() {
         #expect(VideoPlaybackSession.canRecoverHLSFormatFailure(NSError(domain: "CoreMediaErrorDomain", code: 1_718_449_215)))
         #expect(VideoPlaybackSession.canRecoverHLSFormatFailure(AuthenticatedVideoStreamError.emptyHLSInitialization))

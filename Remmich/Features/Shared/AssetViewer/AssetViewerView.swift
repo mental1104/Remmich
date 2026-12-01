@@ -644,6 +644,11 @@ struct AssetViewerView: View {
                 seedVideoNowPlayingArtwork()
                 await videoPlaybackSession.prepare(using: media)
             }
+            .task(id: media.activeAPIURL) {
+                guard !openingBlocksInput, !isDismissing, scenePhase == .active,
+                      let videoPlaybackSession else { return }
+                await videoPlaybackSession.resumeAfterEndpointRestored(using: media)
+            }
             .task(id: "\(session.selectedAssetID)|\(session.selectedAsset?.thumbnailRevision.timeIntervalSinceReferenceDate ?? 0)|\(openingIsActive)|\(isDismissing)") {
                 guard !openingIsActive, !isDismissing, let asset = session.selectedAsset, asset.mediaKind != .video else { return }
                 // 只升级当前停留的单张图片；快速翻页取消，不让相邻预取下载原片。
@@ -3172,7 +3177,7 @@ struct AssetViewerView: View {
             }
             if case let .failed(failure) = session.phase {
                 VStack(spacing: 10) {
-                    Text(videoPlaybackFailureMessage(failure))
+                    Text(L10n.string(videoPlaybackFailureMessage(failure)))
                         .font(.footnote)
                         .multilineTextAlignment(.center)
                     if failure.allowsRetry {
@@ -3219,6 +3224,8 @@ struct AssetViewerView: View {
             "The first video frame did not become ready."
         case .photoSourcePending:
             "The video's Photos source is not confirmed yet. Please retry."
+        case .connectionRequired:
+            "Waiting for a reachable Immich endpoint."
         case .unknown:
             "This video is currently unavailable."
         }

@@ -57,13 +57,14 @@ nonisolated enum VideoPlaybackFailure: Equatable, Sendable {
     case audioSession
     case firstFrameTimedOut
     case photoSourcePending
+    case connectionRequired
     case unknown
 
     var allowsRetry: Bool {
         switch self {
         case let .network(retryable):
             retryable
-        case .playbackServiceReset, .invalidRange, .audioSession, .firstFrameTimedOut, .photoSourcePending:
+        case .playbackServiceReset, .invalidRange, .audioSession, .firstFrameTimedOut, .photoSourcePending, .connectionRequired:
             true
         case .authentication, .unavailable, .unsupportedMedia, .unknown:
             false
@@ -113,6 +114,7 @@ final class VideoPlaybackSession {
     private weak var preparationMedia: MediaLibraryController?
     private var preparationScope: MediaAccountScope?
     private var preparationAccountGeneration = UUID()
+    private var preparationSessionGeneration: UUID?
     private var selectedNativeHLS = false
     private var forkPlayback: ForkHLSPlayback?
     private var playbackOpenID = UUID()
@@ -209,6 +211,7 @@ final class VideoPlaybackSession {
         preparationMedia = media
         preparationScope = media.scope
         preparationAccountGeneration = media.management.generation
+        preparationSessionGeneration = media.playbackSessionGeneration
         phase = .preparing
         #if DEBUG
             playbackDiagnostics?.mark(originalTransport ? "originalAttemptStarted" : "preferredAttemptStarted")
@@ -478,6 +481,15 @@ final class VideoPlaybackSession {
     func retry(using media: MediaLibraryController) async {
         guard case .failed = phase else { return }
         await prepare(using: media)
+    }
+
+    /// 只续接当前账号、当前详情中因无路由失败的一次播放；其他失败不由地址变化重放。
+    func resumeAfterEndpointRestored(using media: MediaLibraryController) async {
+        guard !isClosed, phase == .failed(.connectionRequired), media.activeAPIURL != nil,
+              preparationMedia === media, let preparationScope, preparationScope == media.scope,
+              preparationSessionGeneration == media.playbackSessionGeneration else { return }
+        // prepare会重新捕获当前路由代际，旧请求不会借恢复入口提交到新路由。
+        await retry(using: media)
     }
 
     func close() {
@@ -941,6 +953,9 @@ final class VideoPlaybackSession {
         player.pause()
         audioSession.deactivate()
         phase = .failed(failure)
+        #if DEBUG
+            playbackDiagnostics?.mark("failed.\(failure)")
+        #endif
     }
 
     private func saveCurrentPosition() {
@@ -1003,6 +1018,9 @@ final class VideoPlaybackSession {
     ) -> VideoPlaybackFailure? {
         // A pending Photos identity is not evidence that the video is unavailable.
         // Keep Photos as the source of truth; offer retry without silently changing source.
+        if let route = error as? TimelineReadError, route == .routeUnavailable {
+            return .connectionRequired
+        }
         if error is LocalPhotoDisplayEvidencePending {
             return .photoSourcePending
         }
