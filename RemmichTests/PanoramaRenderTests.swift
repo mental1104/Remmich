@@ -65,6 +65,19 @@ import UIKit
         remounted.configure(view)
         let restored = try await capture("remounted-paused", session: session, view: view, directory: directory)
         #expect(restored == portrait)
+        let beforeSeek = session.panoramaLastFrame
+        await session.seek(to: 1.5)
+        for _ in 0 ..< 100 {
+            view.draw()
+            if session.panoramaLastFrame !== beforeSeek {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let seeked = try await capture("seek-paused", session: session, view: view, directory: directory)
+        #expect(seeked != restored)
+        #expect(abs(session.player.currentTime().seconds - 1.5) < 0.1)
+        #expect(!session.isPlaybackIntended)
         #expect(session.player.currentItem === originalItem)
         #expect(session.player.currentItem?.outputs.count == 1)
     }

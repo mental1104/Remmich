@@ -37,7 +37,7 @@ struct PanoramaVideoSurface: UIViewRepresentable {
         _ = captureRequest
         _ = viewport // 建立 SwiftUI 对方向值的观察，暂停时同样进入 updateUIView。
         context.coordinator.ready = readyForDisplayChanged
-        view.isPaused = !isPlaying || session.isClosed
+        context.coordinator.updatePlayback(view, isPlaying: isPlaying)
         view.setNeedsDisplay()
     }
 
@@ -49,7 +49,7 @@ struct PanoramaVideoSurface: UIViewRepresentable {
     }
 
     /// 主线程 Metal 管线；仅缓存最后解码帧，GPU 完成后才确认首帧，避免以时钟冒充画面。
-    @MainActor final class Coordinator: NSObject, MTKViewDelegate {
+    @MainActor final class Coordinator: NSObject, MTKViewDelegate, AVPlayerItemOutputPullDelegate {
         private weak var session: VideoPlaybackSession?
         var ready: (Bool) -> Void
         private var queue: (any MTLCommandQueue)?
@@ -60,6 +60,8 @@ struct PanoramaVideoSurface: UIViewRepresentable {
         private var displayedItem: AVPlayerItem?
         private var valid = true
         private let inFlight = DispatchSemaphore(value: 3)
+        private weak var renderView: MTKView?
+        private var sampleDeadline: CFTimeInterval = 0
 
         /// session 为现有播放器会话；ready 仅在 GPU 成功绘制当前 item 后于主线程调用。
         init(session: VideoPlaybackSession, ready: @escaping (Bool) -> Void) {
@@ -69,6 +71,7 @@ struct PanoramaVideoSurface: UIViewRepresentable {
 
         /// view 提供系统 Metal 设备与像素格式；编译内置投影着色器，失败通知会话而非黑屏成功。
         func configure(_ view: MTKView) {
+            renderView = view
             do {
                 guard let device = view.device else { throw PanoramaRenderError.unavailable }
                 queue = device.makeCommandQueue()
@@ -88,14 +91,44 @@ struct PanoramaVideoSurface: UIViewRepresentable {
             view.setNeedsDisplay()
         }
 
+        /// view/isPlaying 来自当前会话；暂停 seek 后短暂等待新采样，最多刷新一秒，不改变播放器播放意图。
+        func updatePlayback(_ view: MTKView, isPlaying: Bool) {
+            view.isPaused = session?.isClosed != false || (!isPlaying && sampleDeadline <= CACurrentMediaTime())
+        }
+
+        /// sender 为请求过通知的解码输出；只将可发送的对象身份带回主线程，唤醒新帧绘制。
+        nonisolated func outputMediaDataWillChange(_ sender: AVPlayerItemOutput) {
+            let identity = ObjectIdentifier(sender)
+            Task { @MainActor [weak self] in
+                guard let self, valid, session?.isClosed == false,
+                      lastOutput.map({ ObjectIdentifier($0) }) == identity else { return }
+                sampleDeadline = CACurrentMediaTime() + 1
+                renderView?.isPaused = false
+                renderView?.setNeedsDisplay()
+            }
+        }
+
+        /// output 的采样序列因 seek 失效；重新申请一次数据就绪通知，保留旧帧直到新帧可用。
+        nonisolated func outputSequenceWasFlushed(_ output: AVPlayerItemOutput) {
+            let identity = ObjectIdentifier(output)
+            Task { @MainActor [weak self] in
+                guard let self, valid, lastOutput.map({ ObjectIdentifier($0) }) == identity else { return }
+                lastOutput?.requestNotificationOfMediaDataChange(withAdvanceInterval: 0)
+            }
+        }
+
         /// view 为本次刷新目标；从播放时钟取帧并投影到画布，暂停时复用 lastFrame。
         func draw(in view: MTKView) {
             guard valid, let session, !session.isClosed, let item = session.player.currentItem,
                   let output = session.panoramaVideoOutput, let cache, let pipeline, let queue else { return }
             if lastOutput !== output {
+                if lastOutput?.delegate === self {
+                    lastOutput?.setDelegate(nil, queue: nil)
+                }
                 lastFrame = session.panoramaLastFrame
                 displayedItem = nil
                 lastOutput = output
+                output.setDelegate(self, queue: .main)
             }
             let time = output.itemTime(forHostTime: CACurrentMediaTime())
             if output.hasNewPixelBuffer(forItemTime: time),
@@ -103,6 +136,15 @@ struct PanoramaVideoSurface: UIViewRepresentable {
             {
                 lastFrame = buffer
                 session.retainPanoramaFrame(buffer, from: output)
+                sampleDeadline = 0
+                if !session.isPlaybackIntended {
+                    view.isPaused = true
+                }
+            } else if sampleDeadline > 0, CACurrentMediaTime() >= sampleDeadline {
+                sampleDeadline = 0
+                if !session.isPlaybackIntended {
+                    view.isPaused = true
+                }
             }
             guard let frame = lastFrame, view.drawableSize.width > 0, view.drawableSize.height > 0,
                   let descriptor = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
@@ -191,6 +233,10 @@ struct PanoramaVideoSurface: UIViewRepresentable {
 
         /// 视图已移除后撤销回调与帧引用；进行中的 GPU 命令自行保留它们所需的资源。
         func invalidate() {
+            if lastOutput?.delegate === self {
+                lastOutput?.setDelegate(nil, queue: nil)
+            }
+            renderView = nil
             valid = false; lastFrame = nil; displayedItem = nil; session = nil
         }
 
