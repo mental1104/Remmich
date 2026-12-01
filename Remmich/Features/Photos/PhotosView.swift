@@ -797,11 +797,11 @@ struct PhotosView: View {
                     TimelineRangeNavigationTitle(title: title)
                 }
             }
-            if UIDevice.current.userInterfaceIdiom == .pad, showsSidebarControl {
+            if showsSidebarControl {
                 ToolbarItem(placement: .topBarLeading) { sidebarButton }
                     .sharedBackgroundVisibility(.hidden)
             }
-            if UIDevice.current.userInterfaceIdiom == .pad, showsSelectionControl {
+            if showsSelectionControl {
                 ToolbarItem(placement: .topBarTrailing) { selectionToggle }
                     .sharedBackgroundVisibility(.hidden)
             } else if let showAccount, !showsSelectionControl {
@@ -823,7 +823,7 @@ struct PhotosView: View {
             timelineContent
                 .navigationTitle(navigationPath.last?.navigationTitle ?? "")
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar(isPhone || (collectionTitle != nil && navigationPath.isEmpty) ? .hidden : .visible, for: .navigationBar)
+                .toolbar((isPhone && !showsSelectionControl) || (collectionTitle != nil && navigationPath.isEmpty) ? .hidden : .visible, for: .navigationBar)
                 .toolbarBackgroundVisibility(isPhone || navigationPath.isEmpty ? .hidden : .visible, for: .navigationBar)
         }
     }
@@ -1288,11 +1288,6 @@ struct PhotosView: View {
             .overlay(alignment: .top) {
                 semanticMemoryLane(topInset: topInset + sceneHeaderClearance)
             }
-            .overlay(alignment: .topTrailing) {
-                if UIDevice.current.userInterfaceIdiom == .phone, showsSelectionControl {
-                    selectionToggle.padding(.trailing, 16).padding(.top, topInset + 8)
-                }
-            }
             .overlay(alignment: .bottom) {
                 if selection.active {
                     TimelineSelectionActions(selection: selection, media: media)
@@ -1300,9 +1295,7 @@ struct PhotosView: View {
                 }
             }
             .overlay(alignment: .topLeading) {
-                if UIDevice.current.userInterfaceIdiom == .phone, showsSidebarControl {
-                    sidebarButton.padding(.leading, 16).padding(.top, topInset + 8)
-                } else if sidebarNavigation == nil, showsSceneControl {
+                if sidebarNavigation == nil, showsSceneControl {
                     PhotosSceneControl(state: scenes, reload: reloadScenes)
                         .disabled(isSelectingAssets).padding(.leading, 16).padding(.top, topInset + 8)
                 }

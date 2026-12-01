@@ -66,6 +66,27 @@
                           !input.samples.isEmpty, input.samples.count <= 40,
                           Set(input.samples.map(\.id)).count == input.samples.count,
                           input.samples.allSatisfy({ ["huangshan", "sun", "panorama-mp4", "panorama-insv"].contains($0.group) }) else { throw CancellationError() }
+                    // DEBUG批次先等待启动路由稳定；打开详情后的代际保护保持严格。
+                    let login = media.playbackSessionGeneration
+                    var candidateGeneration = media.management.generation
+                    var candidateEndpoint = media.activeAPIURL
+                    var routeStableSince = Date()
+                    var initialRouteReady = false
+                    for _ in 0 ..< 150 {
+                        guard !Task.isCancelled, media.scope == scope, media.playbackSessionGeneration == login,
+                              UIApplication.shared.applicationState == .active else { throw CancellationError() }
+                        if candidateGeneration != media.management.generation || candidateEndpoint != media.activeAPIURL {
+                            candidateGeneration = media.management.generation
+                            candidateEndpoint = media.activeAPIURL
+                            routeStableSince = Date()
+                        }
+                        if candidateEndpoint != nil, Date().timeIntervalSince(routeStableSince) >= 2 {
+                            initialRouteReady = true
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(200))
+                    }
+                    guard initialRouteReady else { throw CancellationError() }
                     let owner = media.management.generation
                     let endpoint = media.activeAPIURL
                     let wanted = Set(input.samples.map { $0.id.uuidString.lowercased() })
