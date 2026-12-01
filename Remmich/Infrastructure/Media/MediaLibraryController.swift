@@ -589,42 +589,55 @@ final class MediaLibraryController {
         /// Explicit live probe: a cold pipeline with memory reads disabled and networking
         /// forbidden must still decode the real server-only thumbnail from disk.
         func probeServerOnlyThumbnailCache(_ descriptor: MediaRequestDescriptor) async -> Bool {
-            guard let scope, let owner = pipeline, let disk = owner.configuration.dataCache as? DataCache,
-                  let id = UUID(uuidString: descriptor.assetID),
-                  localMediaMatches.permitsImmichFallback(assetID: descriptor.assetID, revision: descriptor.updatedAt),
-                  var request = makeImageRequest(for: descriptor, priority: .normal, useSavedPhotos: false,
-                                                 useLocalPhotos: false, bypassConfirmedPhotoPolicy: true) else { return false }
+            await probeServerOnlyThumbnailDiskResult(descriptor).route != nil
+        }
+
+        private func probeServerOnlyThumbnailDiskResult(_ descriptor: MediaRequestDescriptor) async -> ThumbnailDiskProbeResult {
+            guard let scope, let owner = pipeline, let disk = owner.configuration.dataCache,
+                  let id = UUID(uuidString: descriptor.assetID) else { return .failed("thumbnailPipelineUnavailable") }
+            guard localMediaMatches.sourcePolicyReady else { return .failed("sourcePolicyPending") }
+            guard localMediaMatches.permitsImmichFallback(assetID: descriptor.assetID, revision: descriptor.updatedAt) else { return .failed("immichFallbackNotPermitted") }
+            guard var request = makeImageRequest(for: descriptor, priority: .normal, useSavedPhotos: false,
+                                                 useLocalPhotos: false, bypassConfirmedPhotoPolicy: true) else { return .failed("requestUnavailable") }
             let permission: LocalPhotoLibraryAccess = PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized ? .full : .limited
             do {
                 let facts = try await LocalPhotoDisplayReconciliationStore().lookupSourceFacts(assetIDs: [id], scope: scope, access: permission)
-                guard facts.contains(where: { $0.displayRevision == descriptor.updatedAt }), self.scope == scope else { return false }
+                guard self.scope == scope else { return .failed("accountChanged") }
+                guard facts.contains(where: { $0.displayRevision == descriptor.updatedAt }) else { return .failed("sourceFactUnavailable") }
                 request.options.insert([.returnCacheDataDontLoad, .disableMemoryCacheReads])
                 // A second pipeline sharing the same DataCache can read an unflushed staging
                 // buffer. Use a new cache instance after the real writer has flushed off MainActor.
                 let coldDisk = try await Self.flushedIndependentThumbnailCache(disk)
-                guard self.scope == scope else { return false }
+                guard self.scope == scope else { return .failed("accountChanged") }
                 var configuration = owner.configuration
                 configuration.imageCache = nil
                 configuration.dataCache = coldDisk
                 let cold = ImagePipeline(configuration: configuration)
                 defer { cold.invalidate() }
                 let response = try await cold.imageTask(with: request).response
-                return self.scope == scope && response.cacheType == .disk && response.image.size.width > 0
-            } catch { return false }
+                guard self.scope == scope else { return .failed("accountChanged") }
+                guard response.cacheType == .disk else { return .failed("notDiskResponse") }
+                guard response.image.size.width > 0 else { return .failed("emptyDecodedImage") }
+                return .init(route: "ImmichDisk", failure: nil)
+            } catch { return .init(route: nil, failure: ThumbnailProbeFailure.fields(error)) }
         }
 
         /// 只核验同账户已接受缩略图的独立磁盘副本；Photos仅做身份/版本元数据检查，绝不读原片或联网补图。
         /// descriptor必须为归一尺寸缩略图；返回实际命中的来源，nil表示未证明可离线读取。
         func probeCohortThumbnailDisk(_ descriptor: MediaRequestDescriptor) async -> String? {
+            await probeCohortThumbnailDiskResult(descriptor).route
+        }
+
+        func probeCohortThumbnailDiskResult(_ descriptor: MediaRequestDescriptor) async -> ThumbnailDiskProbeResult {
             guard descriptor.derivative == .thumbnail, let scope, let owner = pipeline,
-                  let disk = owner.configuration.dataCache as? DataCache else { return nil }
+                  let disk = owner.configuration.dataCache else { return .failed("thumbnailPipelineUnavailable") }
             let accountGeneration = management.generation
             do {
                 let association = try await localMediaMatches.resolveDisplayAssociation(assetID: descriptor.assetID,
                                                                                         revision: descriptor.updatedAt, using: management)
                 try validateLocalMediaContext(scope: scope, accountGeneration: accountGeneration)
                 guard let association else {
-                    return await probeServerOnlyThumbnailCache(descriptor) ? "ImmichDisk" : nil
+                    return await probeServerOnlyThumbnailDiskResult(descriptor)
                 }
                 let lease = try localMediaMatches.beginDisplayRead(association: association, using: management)
                 let validate: @MainActor () throws -> Void = {
@@ -632,7 +645,7 @@ final class MediaLibraryController {
                     guard self.localMediaMatches.isDisplayReadCurrent(lease) else { throw CancellationError() }
                 }
                 guard let version = try await localPhotoReader.prepareThumbnailSourceVersion(for: association.localIdentity,
-                                                                                             validateContext: validate) else { return nil }
+                                                                                             validateContext: validate) else { return .failed("photoSourceVersionUnavailable") }
                 let request = ImageRequest(id: "device-thumbnail-v1|" + Self.displayCacheKey(for: descriptor, scope: scope) + "|" + version,
                                            data: { throw URLError(.resourceUnavailable) })
                 let coldDisk = try await Self.flushedIndependentThumbnailCache(disk)
@@ -641,24 +654,33 @@ final class MediaLibraryController {
                 configuration.dataCache = coldDisk
                 let cold = ImagePipeline(configuration: configuration)
                 defer { cold.invalidate() }
-                guard let image = await Self.readDisplayThumbnail(request, pipeline: cold), image.image.size.width > 0 else { return nil }
+                guard let image = await Self.readDisplayThumbnail(request, pipeline: cold), image.image.size.width > 0 else { return .failed("photoKitDiskMissOrDecodeFailure") }
                 try validate()
                 try await localMediaMatches.verifyDisplayRead(lease)
-                guard try await localPhotoReader.prepareThumbnailSourceVersion(for: association.localIdentity, validateContext: validate) == version else { return nil }
+                guard try await localPhotoReader.prepareThumbnailSourceVersion(for: association.localIdentity, validateContext: validate) == version else { return .failed("photoSourceVersionChanged") }
                 try validate()
-                return "PhotoKitDisk"
-            } catch { return nil }
+                return .init(route: "PhotoKitDisk", failure: nil)
+            } catch { return .init(route: nil, failure: ThumbnailProbeFailure.fields(error)) }
+        }
+
+        func probeOfflineServerThumbnails(_ descriptors: [MediaRequestDescriptor]) async throws -> [String: Int] {
+            guard let session, let disk = pipeline?.configuration.dataCache else { throw CancellationError() }
+            _ = try await Self.flushedIndependentThumbnailCache(disk)
+            return try await ServerOnlyOfflineAcceptance.run(session: session, descriptors: descriptors)
         }
 
         var probeGridOriginalReadCount: Int {
             actualPhotosReaderCalls["original", default: 0]
         }
 
-        @concurrent private static func flushedIndependentThumbnailCache(_ disk: DataCache) async throws -> DataCache {
+        @concurrent private static func flushedIndependentThumbnailCache(_ disk: any DataCaching) async throws -> any DataCaching {
             try Task.checkCancellation()
+            if let disk = disk as? MediaDiskCache {
+                return try disk.independentAfterFlush()
+            }
+            guard let disk = disk as? DataCache else { throw CancellationError() }
             disk.flush()
             try Task.checkCancellation()
-            // The account media cache uses Nuke's default filename generator.
             let cold = try DataCache(path: disk.path)
             cold.sizeLimit = disk.sizeLimit
             return cold
@@ -1899,8 +1921,14 @@ final class MediaLibraryController {
         let memoryCache = ImageCache(costLimit: 96 * 1024 * 1024, countLimit: 1200)
         memoryCache.ttl = 10 * 60
         let memoryCacheAt = Date()
-        let dataCache = try? DataCache(name: "Remmich.Media.\(scope.cacheNamespace)")
-        dataCache?.sizeLimit = 512 * 1024 * 1024
+        let dataCache: (any DataCaching)?
+        if let separated = try? MediaDiskCache(scope: scope) {
+            dataCache = separated
+        } else {
+            let legacy = try? DataCache(name: "Remmich.Media.\(scope.cacheNamespace)")
+            legacy?.sizeLimit = 512 * 1024 * 1024
+            dataCache = legacy
+        }
         let dataCacheAt = Date()
         let dataLoader: any DataLoading = imageDataLoader ?? LazyMediaDataLoader {
             let configuration = URLSessionConfiguration.ephemeral

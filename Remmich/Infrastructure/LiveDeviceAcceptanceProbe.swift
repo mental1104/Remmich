@@ -332,20 +332,76 @@
                     observations["expected"] = wanted.count
                     let cacheOnly = ProcessInfo.processInfo.arguments.contains("-remmich-cohort-cache-only")
                     observations["imageNetworkAllowed"] = !cacheOnly
+                    observations["endpointReadyAtStart"] = media.activeAPIURL != nil
+                    observations["managementClientReadyAtStart"] = media.management.client != nil
+                    observations["identityLookupsBefore"] = media.localMediaMatches.displayLookupDiagnostics
+                    // A warm cache miss may need fresh source declarations. It must not
+                    // race startup route activation and mislabel an unready route as a cache failure.
+                    if !cacheOnly {
+                        for _ in 0 ..< 100 where media.activeAPIURL == nil || media.management.client == nil {
+                            try Task.checkCancellation()
+                            guard media.scope == scope else { throw CancellationError() }
+                            try await Task.sleep(for: .milliseconds(200))
+                        }
+                        guard media.scope == scope else { throw CancellationError() }
+                        let ready = media.activeAPIURL != nil && media.management.client != nil
+                        observations["warmRouteReady"] = ready
+                        observations["warmRouteWaitTimedOut"] = !ready
+                        guard ready else {
+                            observations["failure"] = "warmRouteNotReady"
+                            observations["endpointReadyAfterWait"] = media.activeAPIURL != nil
+                            observations["managementClientReadyAfterWait"] = media.management.client != nil
+                            observations["identityLookupsAfter"] = media.localMediaMatches.displayLookupDiagnostics
+                            completeAfterLayout(passed: false)
+                            return
+                        }
+                    } else {
+                        observations["cacheOnlyDoesNotWaitForNetwork"] = true
+                    }
+                    observations["endpointReadyAfterWait"] = media.activeAPIURL != nil
+                    observations["managementClientReadyAfterWait"] = media.management.client != nil
                     let originalBefore = media.probeGridOriginalReadCount
                     for _ in 0 ..< 50 where !media.localMediaMatches.sourcePolicyReady {
                         try await Task.sleep(for: .milliseconds(200))
                     }
                     var warm = 0, cold = 0, photos = 0, server = 0
+                    var thumbnailFailures: [[String: String]] = []
                     for (index, descriptor) in descriptors.enumerated() {
                         try Task.checkCancellation()
                         guard !finished, media.scope == scope, let pipeline = media.pipeline else { throw CancellationError() }
-                        if !cacheOnly, let request = media.imageRequest(for: descriptor) {
-                            if let response = try? await pipeline.imageTask(with: request).response, response.image.size.width > 0 {
-                                warm += 1
+                        let generation = media.management.generation
+                        let readyBefore = media.localMediaMatches.sourcePolicyReady
+                        @MainActor func recordFailure(_ phase: String, _ fields: [String: String]) {
+                            var evidence = fields
+                            evidence["assetID"] = descriptor.assetID
+                            evidence["revision"] = descriptor.updatedAt.ISO8601Format()
+                            evidence["phase"] = phase
+                            evidence["sourcePolicyReadyBefore"] = String(readyBefore)
+                            evidence["sourcePolicyReadyAfter"] = String(media.localMediaMatches.sourcePolicyReady)
+                            evidence["generationChanged"] = String(media.management.generation != generation)
+                            evidence["immichFallbackPermitted"] = String(media.localMediaMatches.permitsImmichFallback(assetID: descriptor.assetID, revision: descriptor.updatedAt))
+                            thumbnailFailures.append(evidence)
+                        }
+                        if !cacheOnly {
+                            if let request = media.imageRequest(for: descriptor) {
+                                do {
+                                    let response = try await pipeline.imageTask(with: request).response
+                                    if response.image.size.width > 0 {
+                                        warm += 1
+                                    } else {
+                                        recordFailure("warm", ["category": "emptyDecodedImage"])
+                                    }
+                                } catch { recordFailure("warm", ThumbnailProbeFailure.fields(error)) }
+                            } else {
+                                recordFailure("warm", ["category": "requestUnavailable"])
                             }
                         }
-                        if let route = await media.probeCohortThumbnailDisk(descriptor) {
+                        let diskResult = await media.probeCohortThumbnailDiskResult(descriptor)
+                        if let failure = diskResult.failure {
+                            recordFailure("cold", failure)
+                        }
+                        observations["thumbnailFailures"] = thumbnailFailures
+                        if let route = diskResult.route {
                             cold += 1
                             if route == "PhotoKitDisk" {
                                 photos += 1
@@ -363,6 +419,7 @@
                         }
                     }
                     observations["gridOriginalReaderCalls"] = media.probeGridOriginalReadCount - originalBefore
+                    observations["identityLookupsAfter"] = media.localMediaMatches.displayLookupDiagnostics
                     var downloadPassed = true
                     if ProcessInfo.processInfo.arguments.contains("-remmich-cohort-verify-download") {
                         observations["backupVerificationUsesTemporaryQueue"] = true
@@ -374,7 +431,15 @@
                     }
                     observations["coldReadUsesIndependentCache"] = true
                     observations["coldReadCanLoadMissingImages"] = false
-                    completeAfterLayout(passed: downloadPassed && cold == descriptors.count && media.probeGridOriginalReadCount == originalBefore)
+                    var offlinePassed = true
+                    if ProcessInfo.processInfo.arguments.contains("-remmich-cohort-offline-client") {
+                        let values = try await media.probeOfflineServerThumbnails(descriptors)
+                        observations["offlineClient"] = values
+                        offlinePassed = values["decoded"] == descriptors.count && values["serverOnlyFactsRestored"] == descriptors.count
+                            && values["imageLoaderCalls"] == 0 && values["originalReaderCalls"] == 0
+                            && values["activeEndpointAbsent"] == 1 && values["managementClientAbsent"] == 1
+                    }
+                    completeAfterLayout(passed: offlinePassed && downloadPassed && cold == descriptors.count && media.probeGridOriginalReadCount == originalBefore)
                 } catch {
                     observations["failure"] = "cohortIdentityOrCacheCheckFailed"
                     observations["failureDomain"] = (error as NSError).domain
@@ -396,6 +461,9 @@
                     }
                     for (key, value) in try await StartupReadinessSelfcheck.run() {
                         checks["startup." + key] = value
+                    }
+                    for (key, value) in try await MediaDiskCacheSelfcheck.run() {
+                        checks["mediaDiskCache." + key] = value
                     }
                     for (key, value) in TimelineAssetSelection.selfcheck() {
                         checks["selection." + key] = value

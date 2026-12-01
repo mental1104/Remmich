@@ -151,7 +151,7 @@ struct MediaOfflineThumbnailTests {
         let pipeline = try #require(media.pipeline)
         let request = try #require(media.imageRequest(for: descriptor))
         pipeline.cache.storeCachedData(jpeg(), for: request)
-        let cache = try #require(pipeline.configuration.dataCache as? DataCache)
+        let cache = try #require(pipeline.configuration.dataCache as? MediaDiskCache)
         cache.flush()
         return media
     }
