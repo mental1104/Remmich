@@ -106,6 +106,9 @@ struct ViewerVideoControllerHost: UIViewControllerRepresentable {
             invalidate()
             observedController = controller
             self.session = session
+            #if DEBUG
+                VideoCohortAcceptance.current?.attach(session)
+            #endif
             controller.delegate = self
             readyObservation = controller.observe(
                 \.isReadyForDisplay,
@@ -116,6 +119,9 @@ struct ViewerVideoControllerHost: UIViewControllerRepresentable {
                     self?.readyForDisplayChanged(controller.isReadyForDisplay)
                     #if DEBUG
                         LiveDeviceAcceptanceProbe.current?.videoDisplayReady(controller.isReadyForDisplay)
+                        if let session = self?.session {
+                            VideoCohortAcceptance.current?.ready(controller.isReadyForDisplay, session: session, item: controller.player?.currentItem)
+                        }
                     #endif
                 }
             }

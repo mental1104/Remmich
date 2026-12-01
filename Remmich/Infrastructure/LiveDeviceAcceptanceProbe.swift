@@ -503,6 +503,21 @@
             }
         }
 
+        var wantsVideoBatch: Bool {
+            ProcessInfo.processInfo.arguments.contains("-remmich-video-batch")
+        }
+
+        private var videoBatch: VideoCohortAcceptance?
+
+        /// 只在显式视频批次启动时复用普通详情处理器，不改变任何播放读源或账号配置。
+        func startVideoBatch(media: MediaLibraryController, open: @escaping (TimelineAssetSummary) -> Void, close: @escaping () -> Void) {
+            guard wantsVideoBatch, claimNavigation(.video) else { return }
+            timeout?.cancel()
+            let batch = VideoCohortAcceptance(run: run)
+            videoBatch = batch
+            batch.start(media: media, open: open, close: close) { [weak self] passed in self?.finish(passed: passed) }
+        }
+
         var wantsServerOnlyVideo: Bool {
             ProcessInfo.processInfo.arguments.contains("-remmich-server-only-video")
         }
@@ -596,11 +611,13 @@
         func videoSourceSelected(_ origin: MediaReadOrigin) {
             guard scenario == .video, !finished else { return }
             observations["videoSource"] = origin == .devicePhotos ? "PhotoKit" : "ImmichOrCache"
+            VideoCohortAcceptance.current?.source(origin == .devicePhotos ? "PhotoKit" : "ImmichOrCache")
         }
 
         func videoTransportSelected(_ transport: String) {
             guard scenario == .video, !finished else { return }
             observations["videoTransport"] = transport
+            VideoCohortAcceptance.current?.transport(transport)
         }
 
         func videoSourceGate(_ values: [String: Bool]) {
@@ -633,6 +650,9 @@
             maximumVideoPosition = max(maximumVideoPosition, position.isFinite ? position : 0)
             observations["videoDurationSeconds"] = duration.isFinite ? duration : 0
             observations["videoFailed"] = failed
+            if wantsVideoBatch {
+                return
+            }
             if failed {
                 completeAfterLayout(passed: false)
             } else {
@@ -641,6 +661,7 @@
         }
 
         private func evaluateVideo() {
+            guard !wantsVideoBatch else { return }
             observations["firstFrameReadyForDisplay"] = readyForVideoDisplay
             observations["maximumPlaybackPositionSeconds"] = maximumVideoPosition
             observations["manualOriginalAction"] = false

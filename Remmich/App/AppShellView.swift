@@ -386,8 +386,10 @@ struct AppShellView: View {
         }
         .task(id: media.hasShownStartupPhoto || photos.loadState == .empty) {
             #if DEBUG
-                guard media.hasShownStartupPhoto || photos.loadState == .empty,
-                      let probe = LiveDeviceAcceptanceProbe.current, probe.claimShellNavigation() else { return }
+                // 批次自测不依赖再次加载启动照片；磁盘命中后也要能进入普通视频页。
+                guard let probe = LiveDeviceAcceptanceProbe.current,
+                      media.hasShownStartupPhoto || photos.loadState == .empty || probe.wantsVideoBatch,
+                      probe.claimShellNavigation() else { return }
                 tabSelectionState.selection = probe.scenario == .cache ? .account : probe.scenario == .video ? .videos : .photos
                 if probe.scenario == .arrivals, let sessionController {
                     probe.startArrivals(session: sessionController)

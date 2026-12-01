@@ -1,0 +1,177 @@
+#if DEBUG
+    import AVFoundation
+    import Darwin
+    import Foundation
+    import UIKit
+
+    /// 显式 UUID 清单驱动真实详情页逐项播放；只读当前账号，不改源策略、备份或网络地址。
+    @MainActor final class VideoCohortAcceptance {
+        /// 单个私人样本；group 仅接受两个公开分组代号，不接收文件名或路径。
+        struct Sample: Decodable { let id: UUID; let group: String }
+        /// 与启动 UUID 绑定的有界清单；network 只是报告标签，不改变网络行为。
+        struct Input: Decodable { let run: UUID; let network: String; let samples: [Sample] }
+        static var current: VideoCohortAcceptance?
+        private let run: UUID
+        private var rows: [[String: Any]] = []
+        private var report: [String: Any] = [:]
+        private var selectedID: String?
+        private weak var session: VideoPlaybackSession?
+        private var openedAt = Date()
+        private var firstFrame: Double?
+        private var selectedTransport = "unknown"
+        private var selectedOrigin = "unknown"
+        private var task: Task<Void, Never>?
+
+        /// 创建本次验收；run 必须来自已验证的 opt-in 启动配置。
+        init(run: UUID) {
+            self.run = run
+        }
+
+        /// 只接管当前清单所选会话的观测；旧详情的回调不能污染下一个样本。
+        func attach(_ value: VideoPlaybackSession) {
+            guard value.assetID.lowercased() == selectedID else { return }
+            session = value
+        }
+
+        /// 记录 AVKit 已准备显示的真实帧；同时验证会话和 player item 身份。
+        func ready(_ ready: Bool, session value: VideoPlaybackSession, item: AVPlayerItem?) {
+            guard ready, session === value, item === value.player.currentItem, firstFrame == nil else { return }
+            firstFrame = Date().timeIntervalSince(openedAt)
+        }
+
+        /// 当前正常读源/传输选择，仅写入私人验收报告。
+        func source(_ value: String) {
+            selectedOrigin = value
+        }
+
+        func transport(_ value: String) {
+            selectedTransport = value
+        }
+
+        /// 主线复用正常打开与关闭处理器；每项最多 45 秒，实际推进至少 12 秒或接近短片结尾。
+        /// - Parameters: media 为当前账号；open/close 为主线程详情处理器；complete 收到全部逐项通过结果。
+        func start(media: MediaLibraryController, open: @escaping (TimelineAssetSummary) -> Void,
+                   close: @escaping () -> Void, complete: @escaping (Bool) -> Void)
+        {
+            guard task == nil, let scope = media.scope else { complete(false); return }
+            Self.current = self
+            task = Task { [self] in
+                defer { Self.current = nil }
+                do {
+                    let url = URL.documentsDirectory.appendingPathComponent("remmich-video-cohort-\(run.uuidString).json")
+                    let data = try Data(contentsOf: url)
+                    guard data.count < 32768 else { throw CancellationError() }
+                    let input = try JSONDecoder().decode(Input.self, from: data)
+                    guard input.run == run, ["lan", "weak"].contains(input.network),
+                          !input.samples.isEmpty, input.samples.count <= 40,
+                          Set(input.samples.map(\.id)).count == input.samples.count,
+                          input.samples.allSatisfy({ ["huangshan", "sun"].contains($0.group) }) else { throw CancellationError() }
+                    let owner = media.management.generation
+                    let endpoint = media.activeAPIURL
+                    let wanted = Set(input.samples.map { $0.id.uuidString.lowercased() })
+                    // 仅在计时外读取一次已接受索引；不会扫描 PhotoKit、刷新全库或创建备份。
+                    let assets = try await SQLiteLibraryIndexStore().snapshot(scope: scope)?.assets
+                        .filter { wanted.contains($0.id.lowercased()) } ?? []
+                    let selected = Dictionary(uniqueKeysWithValues: assets.map { ($0.id.lowercased(), $0.timelineAssetSummary) })
+                    report = ["run": run.uuidString, "network": input.network, "expected": input.samples.count,
+                              "endpointHost": endpoint?.host ?? "none", "endpointPort": endpoint?.port ?? (endpoint?.scheme == "https" ? 443 : 80), "wifiIPv4": Self.wifiIPv4() ?? "none",
+                              "method": "physicalIPadAppOwnedOrdinaryViewer", "physicalTouchMeasured": false,
+                              "startedAt": Date().timeIntervalSince1970]
+                    write("starting")
+                    for (index, sample) in input.samples.enumerated() {
+                        try Task.checkCancellation()
+                        guard media.scope == scope, media.management.generation == owner,
+                              media.activeAPIURL == endpoint, UIApplication.shared.applicationState == .active else { throw CancellationError() }
+                        let id = sample.id.uuidString.lowercased()
+                        guard let asset = selected[id], asset.mediaKind == .video else {
+                            rows.append(["index": index + 1, "group": sample.group, "assetID": id, "passed": false, "failure": "notInAcceptedVideoIndex"])
+                            write("running"); continue
+                        }
+                        selectedID = id; session = nil; firstFrame = nil
+                        selectedOrigin = "unknown"; selectedTransport = "unknown"
+                        openedAt = Date()
+                        open(asset)
+                        var maximumPosition = 0.0, playbackFailure = false, elapsed = 0.0, target = 12.0
+                        report["currentIndex"] = index + 1; report["currentGroup"] = sample.group
+                        write("running")
+                        while elapsed < 45 {
+                            try await Task.sleep(for: .milliseconds(200))
+                            guard media.scope == scope, media.management.generation == owner,
+                                  media.activeAPIURL == endpoint, UIApplication.shared.applicationState == .active else { throw CancellationError() }
+                            elapsed = Date().timeIntervalSince(openedAt)
+                            if let session {
+                                if case .failed = session.phase {
+                                    playbackFailure = true; break
+                                }
+                                let position = session.player.currentTime().seconds
+                                if position.isFinite {
+                                    maximumPosition = max(maximumPosition, position)
+                                }
+                                let duration = session.timelineState.durationSeconds
+                                if duration > 0 {
+                                    target = min(12, max(0.1, duration - 0.3))
+                                }
+                                if firstFrame != nil, maximumPosition >= target {
+                                    break
+                                }
+                            }
+                        }
+                        let events = session?.player.currentItem?.accessLog()?.events ?? []
+                        let stalls = events.reduce(0) { $0 + $1.numberOfStalls }
+                        let observed = events.last?.observedBitrate ?? 0
+                        let passed = firstFrame != nil && maximumPosition >= target && !playbackFailure
+                        var row: [String: Any] = ["index": index + 1, "group": sample.group, "assetID": id,
+                                                  "passed": passed, "elapsedSeconds": elapsed, "positionSeconds": maximumPosition,
+                                                  "targetPositionSeconds": target, "playerFailed": playbackFailure, "stalls": stalls,
+                                                  "serverAddresses": Array(Set(events.compactMap(\.serverAddress))), "observedBitrate": observed, "indicatedBitrate": events.last?.indicatedBitrate ?? 0,
+                                                  "bytes": events.reduce(Int64(0)) { $0 + $1.numberOfBytesTransferred },
+                                                  "origin": selectedOrigin, "transport": selectedTransport]
+                        if let firstFrame {
+                            row["openToFirstFrameSeconds"] = firstFrame
+                        }
+                        rows.append(row)
+                        close()
+                        selectedID = nil; session = nil
+                        write("running")
+                        // 顺序执行，等正常视图销毁及租约释放；不叠加播放器或并行转码压力。
+                        try await Task.sleep(for: .milliseconds(700))
+                    }
+                    let passed = rows.count == input.samples.count && rows.allSatisfy { $0["passed"] as? Bool == true }
+                    write(passed ? "passed" : "failed")
+                    complete(passed)
+                } catch {
+                    close()
+                    report["failure"] = "inputAccountForegroundOrPlaybackInterrupted"
+                    write("interrupted")
+                    complete(false)
+                }
+            }
+        }
+
+        /// 写入仅本次 UUID 的私人报告；不含凭据、媒体路径或文件名。
+        private func write(_ state: String) {
+            var value = report
+            value["state"] = state; value["rows"] = rows; value["completed"] = rows.count
+            value["recordedAt"] = Date().timeIntervalSince1970
+            guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) else { return }
+            try? data.write(to: URL.documentsDirectory.appendingPathComponent("remmich-video-cohort-result-\(run.uuidString).json"), options: .atomic)
+        }
+
+        /// 仅用于验收限速过滤器定位 Wi-Fi IPv4；不发送到服务端或日志。
+        private static func wifiIPv4() -> String? {
+            var pointer: UnsafeMutablePointer<ifaddrs>?
+            guard getifaddrs(&pointer) == 0 else { return nil }
+            defer { freeifaddrs(pointer) }
+            var cursor = pointer
+            while let item = cursor {
+                defer { cursor = item.pointee.ifa_next }
+                guard String(cString: item.pointee.ifa_name) == "en0", let address = item.pointee.ifa_addr,
+                      address.pointee.sa_family == UInt8(AF_INET) else { continue }
+                var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                guard getnameinfo(address, socklen_t(address.pointee.sa_len), &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+                return String(cString: buffer)
+            }
+            return nil
+        }
+    }
+#endif
