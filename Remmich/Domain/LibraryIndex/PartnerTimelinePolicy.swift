@@ -29,27 +29,38 @@ nonisolated struct PartnerTimelinePolicy: Codable, Equatable, Sendable {
 
 /// 默认timeline的持久作用域证明；完整证书和分批checkpoint都必须绑定实际accepted代际。
 nonisolated struct PartnerTimelineCertificate: Codable, Sendable {
-    enum Coverage: String, Codable, Sendable { case acceptedMonths }
+    enum Coverage: String, Codable, Sendable { case acceptedMonths, acceptedRows }
     let formatVersion: Int
     let generation: Int64
     let policy: PartnerTimelinePolicy
     /// v1缺少此字段，仍只代表旧版完整证书；v2明确只证明已接受月份，不代表整库完成。
     let coverage: Coverage?
+    /// v3 preserves incomplete-month evidence across restart, even if retained rows happen to fill its count.
+    let incompleteBucketKeys: [String]?
 
     /// generation是原SQLite已暂存、即将accept的正代际；只在完整月份及bookend已核对后构造。
     init(generation: Int64, policy: PartnerTimelinePolicy) {
-        formatVersion = 1; self.generation = generation; self.policy = policy; coverage = nil
+        formatVersion = 1; self.generation = generation; self.policy = policy; coverage = nil; incompleteBucketKeys = nil
     }
 
     /// 只在本批所有新增/替换月份及策略bookend通过后构造，随后仍须原子accept此代际。
     init(partialGeneration: Int64, policy: PartnerTimelinePolicy) {
-        formatVersion = 2; generation = partialGeneration; self.policy = policy; coverage = .acceptedMonths
+        formatVersion = 2; generation = partialGeneration; self.policy = policy; coverage = .acceptedMonths; incompleteBucketKeys = nil
+    }
+
+    init(partialGeneration: Int64, policy: PartnerTimelinePolicy, incompleteBucketKeys: Set<String>) {
+        formatVersion = 3; generation = partialGeneration; self.policy = policy; coverage = .acceptedRows
+        self.incompleteBucketKeys = incompleteBucketKeys.sorted()
     }
 
     /// scope为实际目录拥有者；未知版本/非正代际拒绝，nil偏好即使文件有效也不能命中复用。
     func validates(scope: MediaAccountScope) -> Bool {
-        let supported = (formatVersion == 1 && coverage == nil)
-            || (formatVersion == 2 && coverage == .acceptedMonths && policy.isKnown)
+        let supported = (formatVersion == 1 && coverage == nil && incompleteBucketKeys == nil)
+            || (formatVersion == 2 && coverage == .acceptedMonths && policy.isKnown && incompleteBucketKeys == nil)
+            || (formatVersion == 3 && coverage == .acceptedRows && policy.isKnown
+                && incompleteBucketKeys?.isEmpty == false
+                && incompleteBucketKeys == Array(Set(incompleteBucketKeys ?? [])).sorted()
+                && incompleteBucketKeys?.allSatisfy { TimelineBucketID(rawValue: $0).displayDate != nil } == true)
         return supported && generation > 0 && (try? policy.validate(scope: scope)) != nil
     }
 

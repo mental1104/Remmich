@@ -511,6 +511,54 @@ nonisolated struct PartnerTimelineIndexTests {
         #expect(!reads.contains("retire"))
     }
 
+    @Test(arguments: [false, true])
+    func shortSameMonthPublishesArrivalsAndRetainsItsIncompleteCheckpoint(_ legacy: Bool) async throws {
+        let fixture = try PartnerIndexFixture(); defer { fixture.cleanup() }
+        let kept = "20000000-0000-4000-8000-000000000010"
+        let omitted = "20000000-0000-4000-8000-000000000011"
+        let photo = "20000000-0000-4000-8000-000000000012"
+        let video = "20000000-0000-4000-8000-000000000013"
+        let original = try [partnerIndexRecentMonth: [partnerIndexAsset(kept, month: "2026-11"), partnerIndexAsset(omitted, month: "2026-11")]]
+        let source = PartnerIndexSource(scope: fixture.scope, buckets: original, enabled: false)
+        let store = SQLiteLibraryIndexStore(databaseURL: fixture.database)
+        let sync = LibraryIndexSynchronizer(source: source, store: store)
+        _ = try await sync.fullSyncAndVerify(scope: fixture.scope)
+        if legacy {
+            let layout = AccountStorageLayout(storageDirectory: fixture.database.deletingLastPathComponent())
+            try FileManager.default.removeItem(at: layout.directory(namespace: fixture.scope.cacheNamespace).appendingPathComponent("partner-timeline-policy.json"))
+        }
+        let returned = try [partnerIndexAsset(kept, month: "2026-11"), partnerIndexAsset(photo, month: "2026-11"),
+                            partnerIndexAsset(video, month: "2026-11", kind: .video)]
+        await source.replace(buckets: [partnerIndexRecentMonth: returned], enabled: false)
+        await source.overrideSummaryResponse([.init(id: .init(rawValue: partnerIndexRecentMonth), assetCount: 4)])
+        let result = try await sync.synchronizeRecent(scope: fixture.scope)
+        let cold = SQLiteLibraryIndexStore(databaseURL: fixture.database)
+        let snapshot = try #require(try await cold.snapshot(scope: fixture.scope))
+        #expect(snapshot.assets.contains { $0.id == photo && $0.kind == .image })
+        #expect(snapshot.assets.contains { $0.id == video && $0.kind == .video })
+        #expect(snapshot.assets.contains { $0.id == omitted } == !legacy)
+        #expect(!result.isComplete && result.deferredBucketReadCount == 1)
+        let certificate = try #require(try await cold.loadPartnerTimelineCertificate(scope: fixture.scope))
+        #expect(certificate.incompleteBucketKeys == [partnerIndexRecentMonth] && certificate.formatVersion == 3)
+
+        // Once two later months exist, equal retained counts must not allow the short month
+        // to drop out of ordinary prefix-two selection or be mistaken for a complete catalog.
+        let next = try [partnerIndexRecentMonth: returned,
+                        "2026-12-01": [partnerIndexAsset("20000000-0000-4000-8000-000000000014", month: "2026-12")],
+                        "2027-01-01": [partnerIndexAsset("20000000-0000-4000-8000-000000000015", month: "2027-01")]]
+        await source.replace(buckets: next, enabled: false)
+        try await source.retirePartnerTimelineIndexReads(scope: fixture.scope)
+        await source.overrideSummaryResponse(next.map { .init(id: .init(rawValue: $0.key), assetCount: $0.key == partnerIndexRecentMonth ? 4 : $0.value.count) })
+        await source.clearReads()
+        let pending = try await LibraryIndexSynchronizer(source: source, store: cold).synchronizeRecent(scope: fixture.scope)
+        #expect(!pending.isComplete && pending.deferredBucketReadCount == 1)
+        #expect(await source.reads().contains("normal:\(partnerIndexRecentMonth)"))
+        await source.replace(buckets: next, enabled: false)
+        let repaired = try await LibraryIndexSynchronizer(source: source, store: cold).synchronizeRecent(scope: fixture.scope)
+        #expect(repaired.isComplete)
+        #expect(try await cold.snapshot(scope: fixture.scope)?.assets.contains { $0.id == omitted } == false)
+    }
+
     @Test func certifiedPartialCatalogAcceptsNewCompleteMonthsWithoutReplacingAShortMonth() async throws {
         let fixture = try PartnerIndexFixture(); defer { fixture.cleanup() }
         let original = try partnerIndexBatchedBuckets(partnerEnabled: false)
@@ -620,11 +668,11 @@ private nonisolated let partnerIndexRecentMonth = "2026-11-01"
 private nonisolated let partnerIndexOldMonth = "2019-06-01"
 
 /// month为独立UTC年月，id/owner为合成身份；静态无stack照片只提供索引元数据，不读图片或Photos。
-private nonisolated func partnerIndexAsset(_ id: String, month: String, owner: String = partnerIndexOwner) throws -> TimelineAssetSummary {
+private nonisolated func partnerIndexAsset(_ id: String, month: String, owner: String = partnerIndexOwner, kind: TimelineMediaKind = .image) throws -> TimelineAssetSummary {
     let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime]
     let date = try #require(formatter.date(from: "\(month)-10T12:00:00Z"))
     return .init(id: id, ownerID: owner, capturedAt: date, uploadedAt: Date(timeIntervalSince1970: 1_800_000_000),
-                 localOffsetHours: 0, mediaKind: .image, durationMilliseconds: nil, aspectRatio: 4.0 / 3.0,
+                 localOffsetHours: 0, mediaKind: kind, durationMilliseconds: kind == .video ? 3000 : nil, aspectRatio: 4.0 / 3.0,
                  isFavorite: false, visibility: .timeline, livePhotoVideoID: nil, stack: nil, projectionType: nil,
                  thumbhash: nil, thumbnailRevision: Date(timeIntervalSince1970: 1_800_000_000))
 }

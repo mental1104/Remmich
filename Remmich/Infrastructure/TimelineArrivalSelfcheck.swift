@@ -37,25 +37,81 @@
             let generation = try await store.snapshot(scope: MediaAccountScope(session: account))?.generation
             await controller.discoverServerUpdates(visibleSummaries: photos.bucketSummaries)
             let after = try await store.snapshot(scope: MediaAccountScope(session: account))?.generation
-            return ["initialVisible": before == 1, "newPhotoPublished": current.contains("new-photo"),
-                    "newVideoPublishedInPhotos": current.contains("new-video"), "newVideoPublishedInVideos": videoIDs == ["new-video"],
-                    "oldPhotoPreserved": current.contains("old-photo"), "unchangedSummaryDoesNotReindex": generation == after,
-                    "publishedBeforeMaintenance": publishedBeforeMaintenance]
+            var checks = ["initialVisible": before == 1, "newPhotoPublished": current.contains("new-photo"),
+                          "newVideoPublishedInPhotos": current.contains("new-video"), "newVideoPublishedInVideos": videoIDs == ["new-video"],
+                          "oldPhotoPreserved": current.contains("old-photo"), "unchangedSummaryDoesNotReindex": generation == after,
+                          "publishedBeforeMaintenance": publishedBeforeMaintenance]
+            for legacy in [false, true] {
+                let prefix = legacy ? "legacy-" : "certified-"
+                let partialURL = folder.appendingPathComponent(prefix + "partial/catalog.sqlite")
+                let partialSource = ArrivalSource(partialMode: true)
+                let partialStore = SQLiteLibraryIndexStore(databaseURL: partialURL)
+                let scope = MediaAccountScope(session: account)
+                let sync = LibraryIndexSynchronizer(source: partialSource, store: partialStore)
+                _ = try await sync.fullSyncAndVerify(scope: scope)
+                if legacy {
+                    let certificateURL = partialURL.deletingLastPathComponent().appendingPathComponent("Accounts")
+                        .appendingPathComponent(scope.cacheNamespace).appendingPathComponent("partner-timeline-policy.json")
+                    try FileManager.default.removeItem(at: certificateURL)
+                }
+                await partialSource.addNewMedia()
+                let partial = try await sync.synchronizeRecent(scope: scope)
+                let coldStore = SQLiteLibraryIndexStore(databaseURL: partialURL)
+                let snapshot = try await coldStore.snapshot(scope: scope)
+                let ids = Set(snapshot?.assets.map(\.id) ?? [])
+                checks[prefix + "shortMonthNewPhotoAndVideoPublished"] = ids.isSuperset(of: ["new-photo", "new-video"])
+                checks[prefix + "shortMonthOmissionsUseOnlyCertifiedOldRows"] = ids.contains("temporarily-omitted") == !legacy
+                checks[prefix + "equalRetainedCountStillIncomplete"] = (legacy || partial.indexedAssetCount == partial.expectedAssetCount) && !partial.isComplete
+                let certificate = try await coldStore.loadPartnerTimelineCertificate(scope: scope)
+                checks[prefix + "incompleteMonthSurvivesColdCheckpoint"] = certificate?.incompleteBucketKeys == ["2026-11-01"]
+                do {
+                    _ = try await sync.fullSyncAndVerify(scope: scope)
+                    checks[prefix + "fullVerificationStillRejectsShortMonth"] = false
+                } catch PartnerTimelinePolicyError.incompleteMonths {
+                    checks[prefix + "fullVerificationStillRejectsShortMonth"] = true
+                }
+                await partialSource.repairMonth()
+                let repaired = try await LibraryIndexSynchronizer(source: partialSource, store: coldStore).synchronizeRecent(scope: scope)
+                let repairedSnapshot = try await coldStore.snapshot(scope: scope)
+                checks[prefix + "completeResponseCanRetireActuallyDeletedRows"] = repaired.isComplete
+                    && repairedSnapshot?.assets.contains(where: { $0.id == "temporarily-omitted" }) == false
+            }
+            return checks
         }
     }
 
-    private actor ArrivalSource: TimelineReading {
+    private actor ArrivalSource: TimelineReading, ManagementTimelineProviding, PartnerTimelinePolicyReading {
         private var added = false
+        private let partialMode: Bool
+        private var repaired = false
+        init(partialMode: Bool = false) {
+            self.partialMode = partialMode
+        }
+
+        func repairMonth() {
+            repaired = true
+        }
+
+        func managementTimelineReader() -> any TimelineReading {
+            self
+        }
+
+        func partnerTimelinePolicy(scope: MediaAccountScope) throws -> PartnerTimelinePolicy {
+            try .init(scope: scope, incoming: [])
+        }
+
+        func retirePartnerTimelineIndexReads(scope _: MediaAccountScope) {}
         func addNewMedia() {
             added = true
         }
 
         func bucketSummaries(query _: TimelineQuery) -> [TimelineBucketSummary] {
-            [.init(id: .init(rawValue: "2026-11-01"), assetCount: added ? 3 : 1)]
+            [.init(id: .init(rawValue: "2026-11-01"), assetCount: partialMode ? (added ? (repaired ? 3 : 4) : 2) : (added ? 3 : 1))]
         }
 
         func assets(in _: TimelineBucketID, query _: TimelineQuery) -> [TimelineAssetSummary] {
-            [asset("old-photo", .image)] + (added ? [asset("new-photo", .image), asset("new-video", .video)] : [])
+            [asset("old-photo", .image)] + (added ? [asset("new-photo", .image), asset("new-video", .video)]
+                : partialMode ? [asset("temporarily-omitted", .image)] : [])
         }
 
         func memories() -> [TimelineMemorySummary] {

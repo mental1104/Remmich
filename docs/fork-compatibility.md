@@ -1,3 +1,11 @@
+## iPhone arrivals blocked by incomplete months, 2026-12-01
+
+The actual phone catalog lacked all 259 previously reported November 29 items; its most recent accepted images/videos were November 24/22. A short November response (11,004 expected, 10,990 unique returned) and missing legacy scope certificate prevented publication. The shared synchronizer now accepts valid returned arrivals under an unchanged certified scope without deleting omitted certified rows. First enrollment without a certificate uses fresh policy-bound reads and copies no uncertified omissions. Full/date/policy-change verification and structural/account/cancellation gates remain strict.
+
+V3 accepted-row certificates record incomplete bucket keys, forcing rereads independently of equal row counts and surviving restart. They cannot report full completion. No API/DTO/authentication, server deployment, original-media, backup queue or consent change. Older clients that cannot decode v3 safely fall back to fresh verification.
+
+Remmich Debug/jobs 1 built successfully; cover install and normal iPhone launch succeeded with frozen backup/matching diagnostics unchanged. Nineteen isolated real-client SQLite/discovery/publication checks passed on the iPhone, and the expanded partner-index regression file typechecked. Real-server cohort acceptance failed because no endpoint was reachable; no post-fix 259/259, live-arrival delay, full-CI or iPad deployment claim is made. The ordinary zero-argument iPhone App was restored after the diagnostic run. Private evidence remains outside Git.
+
 ## Incremental preload and video preparation, 2026-12-01
 
 The shared iPhone/iPad client retains overlapping speculative thumbnail jobs and coalesces equal visible/preload requests through one image pipeline, while limiting speculative concurrency to two. Existing source/account generations, cancellation, original-read restrictions and rolling cache budgets remain authoritative. A deterministic standalone scheduler check passed. This is not a whole-library durable thumbnail queue or a promise that all 80k+ thumbnails are retained.
