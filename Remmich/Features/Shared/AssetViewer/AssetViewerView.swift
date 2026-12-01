@@ -3,6 +3,13 @@ import OSLog
 import SwiftUI
 import UIKit
 
+private struct ViewerVideoConnectionContext: Equatable {
+    let login: UUID
+    let route: UUID
+    let scope: MediaAccountScope?
+    let endpoint: URL?
+}
+
 private struct PlaceLoadRequest: Equatable {
     let assetID: String
     let coordinate: PlaceCoordinate?
@@ -71,6 +78,8 @@ struct AssetViewerView: View {
     @State private var renderedImageMetadataByAssetID: [String: AssetViewerRenderedImageMetadata] = [:]
     @State private var displayedShareImage: (assetID: String, revision: Date, image: UIImage, tier: MediaExportTier)?
     @State private var videoPlaybackSession: VideoPlaybackSession?
+    @State private var playbackOwnerSession: UUID
+    @State private var videoPreparationAutoplay = true
     @State private var videoFirstFrameReady = false
     @State private var videoControlsVisible = true
     @State private var videoRoutePickerPresented = false
@@ -164,6 +173,7 @@ struct AssetViewerView: View {
     ) {
         self.route = route
         self.media = media
+        _playbackOwnerSession = State(initialValue: media.playbackSessionGeneration)
         self.assetDetails = assetDetails
         self.tabBarTop = tabBarTop
         self.opensFromSource = opensFromSource
@@ -631,6 +641,11 @@ struct AssetViewerView: View {
     }
 
     /// 原有启动、视频、地点与详情任务保持修饰顺序和task身份；返回类型与主体/观察器分开推断。
+    private var videoConnectionContext: ViewerVideoConnectionContext {
+        .init(login: media.playbackSessionGeneration, route: media.management.generation,
+              scope: media.scope, endpoint: media.activeAPIURL)
+    }
+
     private var viewerPlaybackLoading: some View {
         viewerPresentation
             .task {
@@ -640,12 +655,16 @@ struct AssetViewerView: View {
             }
             // 同一资产在端点退休后会创建新会话；对象身份确保重新准备并取消旧任务。
             .task(id: openingBlocksInput ? nil : videoPlaybackSession.map { ObjectIdentifier($0) }) {
-                guard !openingBlocksInput, !isDismissing, let videoPlaybackSession else { return }
+                guard !openingBlocksInput, !isDismissing, playbackOwnerSession == media.playbackSessionGeneration,
+                      let videoPlaybackSession else { return }
+                let expectedContext = videoConnectionContext
                 updateVideoNowPlayingTitle()
                 seedVideoNowPlayingArtwork()
                 // 先读取只读详情确认 INSV 身份；详情失败时禁止猜测为普通鱼眼视频。
                 await loadAssetDetail(videoPlaybackSession.assetID)
-                guard !Task.isCancelled, session.selectedAssetID == videoPlaybackSession.assetID,
+                guard !Task.isCancelled, self.videoPlaybackSession === videoPlaybackSession,
+                      videoConnectionContext == expectedContext, playbackOwnerSession == expectedContext.login,
+                      session.selectedAssetID == videoPlaybackSession.assetID,
                       let detail = selectedAssetDetail
                 else {
                     if !Task.isCancelled {
@@ -655,9 +674,12 @@ struct AssetViewerView: View {
                 }
                 guard let selected = session.selectedAsset else { return }
                 let kind = await media.panoramaVideoKind(for: selected, filename: detail.originalFileName)
-                guard !Task.isCancelled, session.selectedAssetID == videoPlaybackSession.assetID else { return }
+                guard !Task.isCancelled, self.videoPlaybackSession === videoPlaybackSession,
+                      videoConnectionContext == expectedContext, playbackOwnerSession == expectedContext.login,
+                      session.selectedAssetID == videoPlaybackSession.assetID else { return }
                 videoPlaybackSession.configurePanorama(kind)
-                await videoPlaybackSession.prepare(using: media, autoplay: !videoPlaybackSession.isPanorama)
+                // INSV/全景重建后保持暂停，必须重新显式播放，不能因地址恢复自动POST生成窗口。
+                await videoPlaybackSession.prepare(using: media, autoplay: !videoPlaybackSession.isPanorama && videoPreparationAutoplay)
             }
     }
 
@@ -679,14 +701,16 @@ struct AssetViewerView: View {
                 guard !openingIsActive, !isDismissing, let asset = session.selectedAsset else { return }
                 await favorite.refresh(asset, manager: media.management, local: media.savedPhotosLibrary)
             }
-            .onChange(of: media.management.generation) { _, _ in
+            .onChange(of: videoConnectionContext) { old, current in
                 favorite.reset()
-                videoPlaybackSession?.close()
-            }
-            .onChange(of: media.activeAPIURL) { _, _ in
-                videoPlaybackSession?.close()
+                let previous = videoPlaybackSession
+                let ordinaryAutoplay = previous.map { !$0.isPanorama && ($0.isPlaybackIntended || $0.phase == .failed(.connectionRequired)) } ?? true
+                previous?.close()
                 videoPlaybackSession = nil
-                syncVideoPlaybackSession()
+                // 相同URL也可能换了路由代际；仅同一登录会话可以重建，绝不拿旧账号详情开新播放。
+                guard old.login == current.login, old.scope == current.scope,
+                      playbackOwnerSession == current.login, !isDismissing else { return }
+                syncVideoPlaybackSession(ordinaryAutoplay: ordinaryAutoplay)
             }
             .task(id: PlaceLoadRequest(assetID: session.selectedAssetID,
                                        coordinate: selectedPlaceCoordinate,
@@ -3106,7 +3130,10 @@ struct AssetViewerView: View {
         }
     }
 
-    private func syncVideoPlaybackSession() {
+    private func syncVideoPlaybackSession(ordinaryAutoplay: Bool = true) {
+        guard playbackOwnerSession == media.playbackSessionGeneration else {
+            videoPlaybackSession?.close(); videoPlaybackSession = nil; return
+        }
         guard let selectedAsset = session.selectedAsset,
               selectedAsset.mediaKind == .video
         else {
@@ -3124,6 +3151,7 @@ struct AssetViewerView: View {
         videoControlsVisible = true
         videoRoutePickerPresented = false
         resumesVideoAfterCancelledDismissal = false
+        videoPreparationAutoplay = ordinaryAutoplay
         videoPlaybackSession = VideoPlaybackSession(assetID: selectedAsset.id, revision: selectedAsset.thumbnailRevision)
     }
 
@@ -3203,16 +3231,25 @@ struct AssetViewerView: View {
             }
             if case let .failed(failure) = session.phase {
                 VStack(spacing: 10) {
-                    Text(session.panoramaMessage ?? videoPlaybackFailureMessage(failure))
+                    Text(L10n.string(session.panoramaMessage ?? videoPlaybackFailureMessage(failure)))
                         .font(.footnote)
                         .multilineTextAlignment(.center)
                     if failure.allowsRetry {
                         Button("Retry") {
                             Task { @MainActor in
+                                guard !isDismissing, playbackOwnerSession == media.playbackSessionGeneration,
+                                      videoPlaybackSession === session, !session.isClosed else { return }
+                                let expectedContext = videoConnectionContext
                                 await loadAssetDetail(session.assetID)
-                                guard let detail = selectedAssetDetail, detail.id == session.assetID, let selected = self.session.selectedAsset else { return }
+                                guard !Task.isCancelled, videoPlaybackSession === session, !session.isClosed,
+                                      videoConnectionContext == expectedContext, playbackOwnerSession == expectedContext.login,
+                                      self.session.selectedAssetID == session.assetID,
+                                      let detail = selectedAssetDetail, detail.id == session.assetID,
+                                      let selected = self.session.selectedAsset else { return }
                                 let kind = await media.panoramaVideoKind(for: selected, filename: detail.originalFileName)
-                                guard !Task.isCancelled, self.session.selectedAssetID == session.assetID else { return }
+                                guard !Task.isCancelled, videoPlaybackSession === session, !session.isClosed,
+                                      videoConnectionContext == expectedContext, playbackOwnerSession == expectedContext.login,
+                                      self.session.selectedAssetID == session.assetID else { return }
                                 session.configurePanorama(kind)
                                 await session.retry(using: media)
                             }

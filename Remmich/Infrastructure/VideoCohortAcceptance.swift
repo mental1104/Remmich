@@ -75,8 +75,14 @@
                     let selected = Dictionary(uniqueKeysWithValues: assets.map { ($0.id.lowercased(), $0.timelineAssetSummary) })
                     report = ["run": run.uuidString, "network": input.network, "expected": input.samples.count,
                               "endpointHost": endpoint?.host ?? "none", "wifiIPv4": Self.wifiIPv4() ?? "none",
-                              "method": "physicalIPadAppOwnedOrdinaryViewer", "physicalTouchMeasured": false,
+                              "method": "appOwnedOrdinaryViewer", "physicalTouchMeasured": false,
+                              "deviceModel": UIDevice.current.model, "systemVersion": UIDevice.current.systemVersion,
                               "startedAt": Date().timeIntervalSince1970]
+                    #if targetEnvironment(simulator)
+                        report["executionEnvironment"] = "simulator"
+                    #else
+                        report["executionEnvironment"] = "device"
+                    #endif
                     write("starting")
                     for (index, sample) in input.samples.enumerated() {
                         try Task.checkCancellation()
@@ -95,16 +101,33 @@
                         report["currentIndex"] = index + 1; report["currentGroup"] = sample.group
                         write("running")
                         var explicitPlayRequested = false
+                        var explicitPlayRequestSeconds: Double?
                         var noGenerationBeforePlay = false
                         while elapsed < (input.panorama == true ? 180 : 45) {
                             try await Task.sleep(for: .milliseconds(200))
-                            guard media.scope == scope, media.management.generation == owner,
-                                  media.activeAPIURL == endpoint, UIApplication.shared.applicationState == .active else { throw CancellationError() }
+                            // 保留原有中断保护，只细分原因；不记录账号身份、凭据或地址。
+                            let interruption: String? = if media.scope != scope {
+                                "accountScopeChanged"
+                            } else if media.management.generation != owner {
+                                "managementGenerationChanged"
+                            } else if media.activeAPIURL != endpoint {
+                                "endpointChanged"
+                            } else if UIApplication.shared.applicationState != .active {
+                                "applicationNotActive"
+                            } else {
+                                nil
+                            }
+                            if let interruption {
+                                report["interruptionReason"] = interruption
+                                throw CancellationError()
+                            }
                             elapsed = Date().timeIntervalSince(openedAt)
                             if let session {
                                 if input.panorama == true, !explicitPlayRequested, elapsed >= 3, session.phase == .paused {
                                     noGenerationBeforePlay = session.panoramaWindowRequests == 0
                                     explicitPlayRequested = true
+                                    // 与详情打开分开计时，避免将故意等待的约三秒算成点击后的播放延迟。
+                                    explicitPlayRequestSeconds = Date().timeIntervalSince(openedAt)
                                     await session.play()
                                 }
                                 if case .failed = session.phase {
@@ -174,6 +197,17 @@
                         row["decodedSize"] = decodedSize
                         if let firstFrame {
                             row["openToFirstFrameSeconds"] = firstFrame
+                        }
+                        if let requested = explicitPlayRequestSeconds {
+                            row["explicitPlayRequestSecondsFromOpen"] = requested
+                            if let firstFrame {
+                                if firstFrame >= requested {
+                                    row["playIntentToFirstFrameSeconds"] = firstFrame - requested
+                                } else {
+                                    // 已拼接 MP4 可能在暂停时预解码首帧，不能把负时间改写成零延迟。
+                                    row["firstFrameBeforeExplicitPlay"] = true
+                                }
+                            }
                         }
                         rows.append(row)
                         close()

@@ -49,6 +49,8 @@ final class MediaLibraryController {
 
     private(set) var scope: MediaAccountScope?
     private(set) var activeAPIURL: URL?
+    /// 登录会话代际不随同账号的地址重检变化；账号、凭证或登出会退休旧查看器。
+    private(set) var playbackSessionGeneration = UUID()
     private(set) var pipeline: ImagePipeline?
     private(set) var downloadService: MediaDownloadService?
     private let imageDataLoader: (any DataLoading)?
@@ -305,6 +307,9 @@ final class MediaLibraryController {
     }
 
     func configure(session: AccountSession, activeEndpoint: URL?) {
+        if self.session != session {
+            playbackSessionGeneration = UUID()
+        }
         photoBackups.localMatches = localMediaMatches
         localMediaMatches.backupAssociationLoader = { [weak backups = photoBackups] scope in
             try await backups?.matchingAssociations(scope: scope) ?? []
@@ -2011,6 +2016,7 @@ final class MediaLibraryController {
         prefetcher = nil
         viewerPrefetcher = nil
         downloadService = nil
+        playbackSessionGeneration = UUID()
         session = nil
         scope = nil
         activeAPIURL = nil
