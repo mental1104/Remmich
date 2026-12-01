@@ -394,6 +394,9 @@
                     for (key, value) in try await DownloadOriginSelfcheck.run() {
                         checks["downloadOrigin." + key] = value
                     }
+                    for (key, value) in try await StartupReadinessSelfcheck.run() {
+                        checks["startup." + key] = value
+                    }
                     observations["isolatedMetadataChecks"] = checks
                     observations["realServerAckWritten"] = false
                     completeAfterLayout(passed: checks.values.allSatisfy(\.self))

@@ -377,6 +377,9 @@ final class MediaLibraryController {
     func beginTimelinePresentation() {
         guard timelinePresentationStartedAt == nil else { return }
         timelinePresentationStartedAt = Date()
+        #if DEBUG
+            StartupReadinessTrace.record("timelinePresentation")
+        #endif
         didLogFirstTimelineThumbnail = false
         let startupElapsed = startupTraceStartedAt.map { Self.elapsedMilliseconds(since: $0) } ?? -1
         Self.logger.info(
@@ -393,6 +396,9 @@ final class MediaLibraryController {
         resumeOpeningPhotosHydration()
         awaitsFirstVisibleStartupPhoto = true
         startupTraceStartedAt = date
+        #if DEBUG
+            StartupReadinessTrace.begin(at: date)
+        #endif
         didLogShellPresentation = false
         timelinePresentationStartedAt = nil
         didLogFirstTimelineThumbnail = false
@@ -412,6 +418,9 @@ final class MediaLibraryController {
 
     func noteVisibleStartupPhoto() {
         guard awaitsFirstVisibleStartupPhoto else { return }
+        #if DEBUG
+            StartupReadinessTrace.record("firstVisiblePhoto")
+        #endif
         awaitsFirstVisibleStartupPhoto = false
         resumeOpeningPhotosHydration()
     }
@@ -419,6 +428,9 @@ final class MediaLibraryController {
     func logShellPresented() {
         guard !didLogShellPresentation else { return }
         didLogShellPresentation = true
+        #if DEBUG
+            StartupReadinessTrace.record("shellPresented")
+        #endif
         let startupElapsed = startupTraceStartedAt.map { Self.elapsedMilliseconds(since: $0) } ?? -1
         Self.logger.info("App shell appeared startupElapsedMs=\(startupElapsed)")
     }

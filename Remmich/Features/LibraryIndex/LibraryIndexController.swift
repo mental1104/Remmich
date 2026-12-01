@@ -471,9 +471,14 @@ final class LibraryIndexController {
         }
         let revisions = Dictionary(uniqueKeysWithValues: window.assets.map { ($0.id, $0.updatedAt.ISO8601Format()) })
         let records = window.thumbnails.filter { revisions[$0.assetID] == $0.sourceRevision }
-        guard mediaScope == .videos || !records.isEmpty else {
-            return nil
-        }
+        // Photos/standard image-pipeline caches are independent of the managed-download
+        // manifest. Publish the accepted bounded window without requiring that manifest;
+        // the normal thumbnail source policy still controls each actual image request.
+        #if DEBUG
+            if media != nil {
+                StartupReadinessTrace.record("openingWindowRead")
+            }
+        #endif
         let thumbnails = await thumbnailCache.indexedThumbnails(records: records, scope: nextScope)
         guard !Task.isCancelled, scope == nextScope, sessionRevision == revision,
               lastPublishedBootstrapGeneration == nil
@@ -481,6 +486,11 @@ final class LibraryIndexController {
             return nil
         }
         let snapshot = LibraryTimelineBootstrapBuilder.buildOpeningTimeline(from: window)
+        #if DEBUG
+            if media != nil {
+                StartupReadinessTrace.record("openingWindowPublished")
+            }
+        #endif
         if !thumbnails.isEmpty {
             media?.registerWarmedThumbnails(thumbnails, replacing: mediaScope == .photos)
         }

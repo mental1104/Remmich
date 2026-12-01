@@ -50,6 +50,13 @@ struct RootView: View {
             await controller.start()
             LibraryBackgroundSyncCoordinator.shared.scheduleNextSync()
         }
+        .onChange(of: loadingLabel) { _, label in
+            #if DEBUG
+                if label == nil, isSignedIn {
+                    StartupReadinessTrace.record("loadingOverlayReleased")
+                }
+            #endif
+        }
         .onChange(of: isSignedIn) { _, signedIn in
             if !signedIn {
                 primaryContentLoading = true
