@@ -139,11 +139,13 @@ nonisolated struct TimelineLatestScrollSpring {
 }
 
 private final class TimelineSemanticCollectionLayout: UICollectionViewLayout {
-    var frames: [CGRect] = [] {
-        didSet { frameIndex = TimelineFrameQueryIndex(frames: frames) }
-    }
-
+    private(set) var frames: [CGRect] = []
     private var frameIndex = TimelineFrameQueryIndex(frames: [])
+
+    func installFrames(_ frames: [CGRect], preparedIndex: TimelineFrameQueryIndex? = nil) {
+        self.frames = frames
+        frameIndex = preparedIndex ?? TimelineFrameQueryIndex(frames: frames)
+    }
 
     func intersectingIndices(in rect: CGRect) -> [Int] {
         frameIndex.indices(in: rect)
@@ -564,11 +566,13 @@ nonisolated enum TimelineSemanticTransitionPolicy {
     static func sourceIndexes(
         items: [TimelineSemanticProjection.Item],
         viewport: CGRect,
-        focus: CGPoint
+        focus: CGPoint,
+        candidateIndexes: [Int]? = nil
     ) -> [Int] {
         let area = viewport.insetBy(dx: 0, dy: -viewport.height * sourceOverscan)
-        let candidates = items.enumerated().filter {
-            !$0.element.isHeader && $0.element.frame.intersects(area)
+        let candidates = (candidateIndexes ?? Array(items.indices)).compactMap { index -> (offset: Int, element: TimelineSemanticProjection.Item)? in
+            guard items.indices.contains(index), !items[index].isHeader, items[index].frame.intersects(area) else { return nil }
+            return (index, items[index])
         }
         let visible = candidates.filter { $0.element.frame.intersects(viewport) }
         let visibleIndexes = Set(visible.map(\.offset))
@@ -582,10 +586,12 @@ nonisolated enum TimelineSemanticTransitionPolicy {
     static func warmIndexes(
         items: [TimelineSemanticProjection.Item],
         area: CGRect,
-        focus: CGPoint
+        focus: CGPoint,
+        candidateIndexes: [Int]? = nil
     ) -> [Int] {
-        items.enumerated().filter {
-            !$0.element.isHeader && $0.element.frame.intersects(area)
+        (candidateIndexes ?? Array(items.indices)).compactMap { index -> (offset: Int, element: TimelineSemanticProjection.Item)? in
+            guard items.indices.contains(index), !items[index].isHeader, items[index].frame.intersects(area) else { return nil }
+            return (index, items[index])
         }.sorted {
             hypot($0.element.frame.midX - focus.x, $0.element.frame.midY - focus.y)
                 < hypot($1.element.frame.midX - focus.x, $1.element.frame.midY - focus.y)
@@ -629,12 +635,16 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
 
     private nonisolated struct CompleteProjection: Sendable {
         let projection: TimelineSemanticProjection
+        let frames: [CGRect]
+        let frameIndex: TimelineFrameQueryIndex
         let verticalItems: [Int]
         let nodeItems: [Int]
         let headers: [Int]
 
         init(_ projection: TimelineSemanticProjection) {
             self.projection = projection
+            frames = projection.items.map(\.frame)
+            frameIndex = TimelineFrameQueryIndex(frames: frames)
             let indexes = projection.items.indices.filter { !projection.items[$0].isHeader }
             headers = projection.items.indices.filter { projection.items[$0].isHeader }
             nodeItems = indexes.sorted {
@@ -1288,6 +1298,12 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         let interval = Self.signposter.beginInterval("ProjectionBuild", id: Self.signposter.makeSignpostID())
         defer { Self.signposter.endInterval("ProjectionBuild", interval) }
         let complete = completeProjection(at: scale)
+        // UICollectionView already virtualizes cells. Keep asset metadata positions
+        // stable across fast scrolling instead of rebasing a 180-item window.
+        // No images or hosting controllers are materialized by this metadata array.
+        if scale.isAssets {
+            return complete
+        }
         let indexed = completeProjections[scale]
         return complete.window(
             catalog: catalog!, focusAssetIndex: focus, size: lastSize,
@@ -1325,6 +1341,15 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         }
         completeProjections[scale] = CompleteProjection(complete)
         return complete
+    }
+
+    /// Full asset grids reuse their prepared spatial index. Date-card windows
+    /// remain bounded, so their fallback never scans the full asset catalog.
+    private func projectionIndexes(_ value: TimelineSemanticProjection, in area: CGRect) -> [Int] {
+        if value.scale.isAssets, let prepared = completeProjections[value.scale] {
+            return prepared.frameIndex.indices(in: area)
+        }
+        return value.items.indices.filter { value.items[$0].frame.intersects(area) }
     }
 
     private func offset(for next: TimelineSemanticProjection, focus: Int, viewportY: CGFloat?, latest: Bool) -> CGFloat {
@@ -1365,7 +1390,8 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         }
         itemIndexes = Dictionary(uniqueKeysWithValues: next.items.enumerated().map { ($0.element.id, $0.offset) })
         scale = next.scale
-        layout.frames = next.items.map(\.frame)
+        let prepared = next.scale.isAssets ? completeProjections[next.scale] : nil
+        layout.installFrames(prepared?.frames ?? next.items.map(\.frame), preparedIndex: prepared?.frameIndex)
         layout.headerIndices = next.scale.isAssets ? next.items.indices.filter { next.items[$0].isHeader } : []
         layout.height = max(next.height, collection.bounds.height - collection.contentInset.bottom)
         let y = alignTop ? -collection.contentInset.top : offset(for: next, focus: focus, viewportY: viewportY, latest: latest)
@@ -1810,12 +1836,14 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         let sourceIndexes = TimelineSemanticTransitionPolicy.sourceIndexes(
             items: source.items,
             viewport: collection.bounds,
-            focus: CGPoint(x: pinchCentroid.x, y: collection.contentOffset.y + pinchCentroid.y)
+            focus: CGPoint(x: pinchCentroid.x, y: collection.contentOffset.y + pinchCentroid.y),
+            candidateIndexes: layout.intersectingIndices(in: collection.bounds.insetBy(dx: 0, dy: -collection.bounds.height * TimelineSemanticTransitionPolicy.sourceOverscan))
         )
         let sources = sourceIndexes.map { (offset: $0, element: source.items[$0]) }
         let targetArea = CGRect(x: 0, y: targetOffset, width: view.bounds.width, height: view.bounds.height)
             .insetBy(dx: 0, dy: -view.bounds.height * 0.25)
-        let destinations = next.items.filter { !$0.isHeader && $0.frame.intersects(targetArea) }
+        let targetCandidates = projectionIndexes(next, in: targetArea)
+        let destinations = targetCandidates.map { next.items[$0] }.filter { !$0.isHeader }
         var selectedSources: [String: String] = [:]
         var targetRepresentatives: [String: Int] = [:]
         for destination in destinations {
@@ -1921,14 +1949,15 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         }
         representativeAssets.merge(targetRepresentatives, uniquingKeysWith: { _, new in new })
         let assetLayoutOnly = scale.isAssets && nextScale.isAssets
-        let sourceFrames = source.items.map(\.frame)
-        let sourceHeaders = scale.isAssets ? source.items.indices.filter { source.items[$0].isHeader } : []
+        let sourceFrames = layout.frames
+        let sourceHeaders = layout.headerIndices
         let sourceTop = collection.contentOffset.y + layout.pinnedHeaderTopInset
         let sourcePinnedHeader = TimelinePinnedDayHeaderGeometry.activeIndex(
             frames: sourceFrames, headers: sourceHeaders, top: sourceTop
         )
-        let targetFrames = next.items.map(\.frame)
-        let targetHeaders = nextScale.isAssets ? next.items.indices.filter { next.items[$0].isHeader } : []
+        let preparedTarget = nextScale.isAssets ? completeProjections[nextScale] : nil
+        let targetFrames = preparedTarget?.frames ?? next.items.map(\.frame)
+        let targetHeaders = preparedTarget?.headers ?? []
         let targetTop = targetOffset + layout.pinnedHeaderTopInset
         let targetPinnedHeader = TimelinePinnedDayHeaderGeometry.activeIndex(
             frames: targetFrames, headers: targetHeaders, top: targetTop
@@ -1936,17 +1965,21 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         var carriedHeaderIDs = Set<String>()
         let sourceChromeArea = CGRect(x: 0, y: collection.contentOffset.y,
                                       width: collection.bounds.width, height: collection.bounds.height)
-        for (sourceIndex, sourceItem) in source.items.enumerated() where
-            (sourceItem.frame.intersects(sourceChromeArea) || sourceIndex == sourcePinnedHeader)
-            && (sourceItem.isHeader || !scale.isAssets)
-            && !snapshotsContainingChrome.contains(sourceItem.id)
-        {
+        var sourceChromeIndexes = Set(layout.intersectingIndices(in: sourceChromeArea))
+        if let sourcePinnedHeader {
+            sourceChromeIndexes.insert(sourcePinnedHeader)
+        }
+        for sourceIndex in sourceChromeIndexes.sorted() {
+            let sourceItem = source.items[sourceIndex]
+            guard (sourceItem.frame.intersects(sourceChromeArea) || sourceIndex == sourcePinnedHeader)
+                && (sourceItem.isHeader || !scale.isAssets)
+                && !snapshotsContainingChrome.contains(sourceItem.id) else { continue }
             let sourceFrame = sourceIndex == sourcePinnedHeader
                 ? TimelinePinnedDayHeaderGeometry.frame(at: sourceIndex, frames: sourceFrames, headers: sourceHeaders, top: sourceTop)
                 : sourceItem.frame
             let start = sourceFrame.offsetBy(dx: 0, dy: -collection.contentOffset.y)
             let matchingHeaderIndex = assetLayoutOnly && sourceItem.isHeader
-                ? next.items.firstIndex(where: { $0.isHeader && $0.id == sourceItem.id }) : nil
+                ? targetHeaders.first(where: { next.items[$0].id == sourceItem.id }) : nil
             let matchingHeaderFrame = matchingHeaderIndex.map { index in
                 index == targetPinnedHeader
                     ? TimelinePinnedDayHeaderGeometry.frame(at: index, frames: targetFrames,
@@ -1987,10 +2020,14 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
             transitionItems[transitionItems.count - 1].startHeaderAppearance = sourceAppearance
             transitionItems[transitionItems.count - 1].endHeaderAppearance = destinationAppearance
         }
-        for (destinationIndex, destination) in next.items.enumerated() where
-            (destination.frame.intersects(targetArea) || destinationIndex == targetPinnedHeader)
-            && (destination.isHeader || !nextScale.isAssets)
-        {
+        var destinationChromeIndexes = Set(targetCandidates)
+        if let targetPinnedHeader {
+            destinationChromeIndexes.insert(targetPinnedHeader)
+        }
+        for destinationIndex in destinationChromeIndexes.sorted() {
+            let destination = next.items[destinationIndex]
+            guard destination.frame.intersects(targetArea) || destinationIndex == targetPinnedHeader,
+                  destination.isHeader || !nextScale.isAssets else { continue }
             if assetLayoutOnly, destination.isHeader, carriedHeaderIDs.contains(destination.id) {
                 continue
             }
@@ -2722,7 +2759,8 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
             let ahead = bounds.offsetBy(dx: 0, dy: direction * bounds.height)
                 .union(bounds.offsetBy(dx: 0, dy: direction * bounds.height * 2))
             let behind = bounds.offsetBy(dx: 0, dy: -direction * bounds.height)
-            let nearby = projection.items.filter {
+            let candidateIndexes = Set(layout.intersectingIndices(in: ahead) + layout.intersectingIndices(in: behind))
+            let nearby = candidateIndexes.map { projection.items[$0] }.filter {
                 !$0.isHeader && !ids.contains($0.id) && ($0.frame.intersects(ahead) || $0.frame.intersects(behind))
             }.sorted {
                 func distance(_ item: TimelineSemanticProjection.Item) -> CGFloat {
@@ -2772,7 +2810,7 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
             warmedRequests = [:]
         }
         var descriptors: [MediaRequestDescriptor] = []
-        var chromePlans = projection.items.filter { $0.frame.intersects(collection.bounds) }.compactMap {
+        var chromePlans = layout.intersectingIndices(in: collection.bounds).map { projection.items[$0] }.compactMap {
             transitionChromePlan(for: $0, scale: scale, catalog: catalog)
         }
         let adjacentDirections = scale.isAssets ? [true, false] : [false, true]
@@ -2784,13 +2822,14 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
             let y = offset(for: next, focus: focus, viewportY: focused.frame.midY - collection.contentOffset.y, latest: false)
             let rect = CGRect(origin: CGPoint(x: 0, y: y), size: collection.bounds.size)
             let area = rect.insetBy(dx: 0, dy: -rect.height * 0.25)
-            chromePlans += next.items.filter { $0.frame.intersects(area) }.compactMap {
+            let candidateIndexes = projectionIndexes(next, in: area)
+            chromePlans += candidateIndexes.map { next.items[$0] }.compactMap {
                 transitionChromePlan(for: $0, scale: nextScale, catalog: catalog)
             }
             let warmIndexes = TimelineSemanticTransitionPolicy.warmIndexes(
                 items: next.items,
                 area: area,
-                focus: CGPoint(x: area.midX, y: rect.midY)
+                focus: CGPoint(x: area.midX, y: rect.midY), candidateIndexes: candidateIndexes
             )
             descriptors += warmIndexes.map { index in
                 let item = next.items[index]
@@ -2799,7 +2838,7 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
             }
         }
         let sourceArea = collection.bounds.insetBy(dx: 0, dy: -collection.bounds.height)
-        descriptors += projection.items.filter { !$0.isHeader && $0.frame.intersects(sourceArea) }
+        descriptors += layout.intersectingIndices(in: sourceArea).map { projection.items[$0] }.filter { !$0.isHeader }
             .sorted { abs($0.frame.midY - collection.bounds.midY) < abs($1.frame.midY - collection.bounds.midY) }
             .prefix(24).map { item -> MediaRequestDescriptor in
                 let asset = catalog.assets[representativeIndex(item)]
@@ -2890,7 +2929,7 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     private func scheduleWindowExpansion() {
-        guard windowExpansionTask == nil else { return }
+        guard !scale.isAssets, windowExpansionTask == nil else { return }
         windowExpansionTask = Task { @MainActor [weak self] in
             await Task.yield()
             guard !Task.isCancelled, let self else { return }
