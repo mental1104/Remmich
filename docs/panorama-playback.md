@@ -60,5 +60,5 @@
 - `Features/Shared/AssetViewer/PanoramaVideoSurface.swift`：透视 Metal 视图与 DEBUG 视口读回。
 - 同目录 `VideoPlaybackSession.swift`、`ViewerVideoSurface.swift`、`ViewerVideoControls.swift`、`AssetViewerView.swift`：播放、取消、范围、手势与详情生命周期接入。
 - `Infrastructure/VideoCohortAcceptance.swift`：仅显式 DEBUG UUID 批次可用的真实播放观测。
-- `RemmichTests/PanoramaVideoTests.swift`、`PanoramaRenderTests.swift`：合成协议与解码渲染验证。
+- `RemmichTests/PanoramaVideoTests.swift`、`PanoramaRenderTests.swift`、`VideoPlaybackSessionTests.swift`：合成协议、解码渲染与连接错误重试验证。
 - `change.log`、`docs/fork-compatibility.md`、本文：实际验证记录与兼容性边界。
