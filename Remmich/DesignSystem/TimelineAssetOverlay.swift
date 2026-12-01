@@ -30,12 +30,14 @@ struct TimelineAssetOverlay: View {
         ZStack {
             TimelineAssetBadgeOverlay(asset: asset, hiddenLivePhotoBadgeAssetID: hiddenLivePhotoBadgeAssetID)
             if asset.isFavorite {
-                Image(systemName: "heart")
-                    .font(.caption2.weight(.semibold))
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.white)
-                    .padding([.top, .trailing], 3)
+                    .frame(width: 22, height: 22)
+                    .background(.black.opacity(0.48), in: Circle())
+                    .padding([.top, .trailing], 5)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                    .shadow(radius: 3)
+                    .accessibilityLabel("Favorite")
             }
             if asset.mediaKind == .video {
                 Text(Self.duration(asset.durationMilliseconds))

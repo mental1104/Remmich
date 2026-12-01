@@ -1,3 +1,9 @@
+## Compact thumbnail chrome, 2026-12-01
+
+Source ribbons are now small circular glyphs with an on-demand legend; Photos identity and source-routing policy are unchanged. Favorites use a contrasting filled heart. The iPad grid/detail/return favorite sample and the source legend were visibly checked in Device Hub. No favorite mutation, source classification, upload, download or official API behavior was changed by this visual revision. Filmstrip and long-press preview favorite marks are not part of this acceptance claim.
+
+The final Debug/jobs 1 build succeeded, both physical devices accepted the same verified signed package and normally launched, and small saved progress snapshots were unchanged across installation. This is not a full database audit, full test run, scrolling performance benchmark or native Photos parity claim.
+
 ## Landing preheat and source presence, 2026-12-01
 
 The shared client now prioritizes visible descriptors and a spatially bounded predicted landing window, with 144 speculative descriptors and concurrency two. Only transient photoSourceNotConfirmed readiness failures get up to two additional attempts while desired. Rejected identity evidence and generic network/server failures are not weakened by this policy. Existing cache, source/account generation, permission and cancellation guards remain authoritative.

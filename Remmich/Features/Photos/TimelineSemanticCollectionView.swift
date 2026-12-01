@@ -358,7 +358,7 @@ final class TimelineSemanticCollectionCell: UICollectionViewCell {
     var nodeID: String?
     private var hostingController: UIHostingController<AnyView>?
     private let selectionBadge = UIImageView()
-    private let presenceBadge = UILabel()
+    private let presenceBadge = UIImageView()
     private var displayedPresence: TimelineAssetPresence?
     private let headerTitleMaterialView = TimelineHeaderMaterialView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
     private let headerCountMaterialView = TimelineHeaderMaterialView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
@@ -420,29 +420,24 @@ final class TimelineSemanticCollectionCell: UICollectionViewCell {
         guard presence != displayedPresence || (presence != nil && presenceBadge.isHidden) else { return }
         displayedPresence = presence
         guard let presence else { presenceBadge.isHidden = true; return }
-        let title: String, symbol: String, description: String
+        let symbol: String, description: String
         switch presence {
         case .photos:
-            title = L10n.string("Photos / iCloud"); symbol = "photo.on.rectangle"
+            symbol = "photo.fill"
             description = L10n.string("Photos library item, including iCloud optimized items")
         case .immichUnlinked:
-            title = L10n.string("Immich (unlinked)"); symbol = "server.rack"
+            symbol = "cloud"
             description = L10n.string("Immich display confirmed; no verified Photos association")
         case .pending:
-            title = L10n.string("Checking source"); symbol = "questionmark.circle"
+            symbol = "ellipsis"
             description = L10n.string("Photo source has not been confirmed")
         }
-        let attachment = NSTextAttachment()
-        attachment.image = UIImage(systemName: symbol)?.withTintColor(.white, renderingMode: .alwaysOriginal)
-        attachment.bounds = CGRect(x: 0, y: -1, width: 10, height: 10)
-        let text = NSMutableAttributedString(string: "  ")
-        text.append(NSAttributedString(attachment: attachment))
-        text.append(NSAttributedString(string: " " + title + "  "))
-        presenceBadge.attributedText = text
-        presenceBadge.font = .systemFont(ofSize: 10, weight: .semibold)
-        presenceBadge.textColor = .white
-        presenceBadge.backgroundColor = UIColor.black.withAlphaComponent(0.72)
-        presenceBadge.layer.cornerRadius = 5
+        presenceBadge.image = UIImage(systemName: symbol,
+                                      withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
+        presenceBadge.contentMode = .center
+        presenceBadge.tintColor = presence == .photos ? .systemMint : .white
+        presenceBadge.backgroundColor = UIColor.black.withAlphaComponent(0.48)
+        presenceBadge.layer.cornerRadius = 11
         presenceBadge.clipsToBounds = true
         presenceBadge.isUserInteractionEnabled = false
         presenceBadge.isHidden = false
@@ -457,8 +452,7 @@ final class TimelineSemanticCollectionCell: UICollectionViewCell {
 
     private func layoutPresenceBadge() {
         guard !presenceBadge.isHidden else { return }
-        let width = min(max(0, contentView.bounds.width - 8), ceil(presenceBadge.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: 18)).width))
-        presenceBadge.frame = CGRect(x: 4, y: 4, width: width, height: 18)
+        presenceBadge.frame = CGRect(x: 5, y: 5, width: 22, height: 22)
         contentView.bringSubviewToFront(presenceBadge)
     }
 

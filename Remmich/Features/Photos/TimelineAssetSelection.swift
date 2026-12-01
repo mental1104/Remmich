@@ -32,6 +32,7 @@ final class TimelineAssetSelection {
 struct TimelineSelectionActions: View {
     let selection: TimelineAssetSelection
     let media: MediaLibraryController
+    @State private var showingSourceLegend = false
     @State private var confirming = false
     @State private var snapshot: [TimelineAssetSummary] = []
     @State private var namespace: String?
@@ -40,6 +41,20 @@ struct TimelineSelectionActions: View {
     var body: some View {
         HStack(spacing: 20) {
             Text("\(selection.assets.count) selected").font(.headline)
+            Button { showingSourceLegend = true } label: {
+                Image(systemName: "info.circle").font(.body)
+            }
+            .accessibilityLabel("Photo source")
+            .popover(isPresented: $showingSourceLegend) {
+                VStack(alignment: .leading, spacing: 16) {
+                    Label { Text("Photos / iCloud") } icon: { Image(systemName: "photo.fill").foregroundStyle(.green) }
+                    Label("Immich (unlinked)", systemImage: "cloud")
+                    Label("Checking source", systemImage: "ellipsis")
+                }
+                .font(.subheadline)
+                .padding(20)
+                .presentationCompactAdaptation(.popover)
+            }
             Spacer()
             Button {
                 snapshot = selection.assets.values.sorted { $0.id < $1.id }
