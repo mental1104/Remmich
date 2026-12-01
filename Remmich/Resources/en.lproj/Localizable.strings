@@ -1820,3 +1820,9 @@
 "Checking Photos availability. Try again shortly." = "Checking Photos availability. Try again shortly.";
 
 "SVG originals cannot be saved to Photos. Share the original file to Files instead." = "SVG originals cannot be saved to Photos. Share the original file to Files instead.";
+
+"Download selected items?" = "Download selected items?";
+
+"Original photos and videos will be saved to Photos. Items already in Photos will be skipped." = "Original photos and videos will be saved to Photos. Items already in Photos will be skipped.";
+
+"%lld selected" = "%lld selected";

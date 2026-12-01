@@ -397,6 +397,9 @@
                     for (key, value) in try await StartupReadinessSelfcheck.run() {
                         checks["startup." + key] = value
                     }
+                    for (key, value) in TimelineAssetSelection.selfcheck() {
+                        checks["selection." + key] = value
+                    }
                     observations["isolatedMetadataChecks"] = checks
                     observations["realServerAckWritten"] = false
                     completeAfterLayout(passed: checks.values.allSatisfy(\.self))

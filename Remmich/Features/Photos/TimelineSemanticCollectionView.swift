@@ -67,6 +67,7 @@ struct TimelineSemanticCollectionView: UIViewControllerRepresentable {
     var openingTileDisplayed: (() -> Void)?
     var scenePlan: TimelineScenePlan?
     var assetSelectionActive = false
+    var selectedAssetIDs: Set<String> = []
     var toggleScene: (String) -> Bool = { _ in false }
     let hiddenThumbnailID: String?
     let hiddenLivePhotoID: String?
@@ -323,6 +324,7 @@ final class TimelineSemanticCollectionCell: UICollectionViewCell {
     var coverImageAssetID: String?
     var nodeID: String?
     private var hostingController: UIHostingController<AnyView>?
+    private let selectionBadge = UIImageView()
     private let headerTitleMaterialView = TimelineHeaderMaterialView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
     private let headerCountMaterialView = TimelineHeaderMaterialView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
     private let headerTitleLabel = UILabel()
@@ -357,6 +359,23 @@ final class TimelineSemanticCollectionCell: UICollectionViewCell {
     @available(*, unavailable)
     required init?(coder _: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    func setSelection(active: Bool, selected: Bool) {
+        selectionBadge.isHidden = !active
+        selectionBadge.isUserInteractionEnabled = false
+        selectionBadge.image = UIImage(systemName: selected ? "checkmark.circle.fill" : "circle",
+                                       withConfiguration: UIImage.SymbolConfiguration(pointSize: 24, weight: .semibold))
+        selectionBadge.tintColor = selected ? .systemBlue : .white
+        selectionBadge.backgroundColor = UIColor.black.withAlphaComponent(0.3)
+        selectionBadge.layer.cornerRadius = 14
+        selectionBadge.clipsToBounds = true
+        if selectionBadge.superview == nil {
+            contentView.addSubview(selectionBadge)
+        }
+        contentView.bringSubviewToFront(selectionBadge)
+        selectionBadge.frame = CGRect(x: max(0, contentView.bounds.width - 34), y: max(0, contentView.bounds.height - 34), width: 28, height: 28)
+        accessibilityValue = active ? L10n.string(selected ? "Selected" : "Not selected") : nil
     }
 
     func setHostedContent(_ content: some View, parent: UIViewController,
@@ -490,6 +509,10 @@ final class TimelineSemanticCollectionCell: UICollectionViewCell {
             layoutHeaderLabel(headerCountLabel, materialView: headerCountMaterialView, trailing: true)
         }
         hostingController?.view.frame = contentView.bounds
+        if !selectionBadge.isHidden {
+            contentView.bringSubviewToFront(selectionBadge)
+            selectionBadge.frame = CGRect(x: max(0, contentView.bounds.width - 34), y: max(0, contentView.bounds.height - 34), width: 28, height: 28)
+        }
     }
 
     private func layoutHeaderLabel(_ label: UILabel, materialView: UIVisualEffectView, trailing: Bool) {
@@ -512,6 +535,7 @@ final class TimelineSemanticCollectionCell: UICollectionViewCell {
     override func prepareForReuse() {
         super.prepareForReuse()
         clearContent()
+        setSelection(active: false, selected: false)
         coverAssetID = nil
         coverImage = nil
         coverImageAssetID = nil
@@ -982,6 +1006,14 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
             deferredInput = nil
         }
         input = value
+        // Selection-only changes update UIKit badges, never recreate image roots or projections.
+        if previous?.selectedAssetIDs != value.selectedAssetIDs || previous?.assetSelectionActive != value.assetSelectionActive {
+            for cell in collection.visibleCells {
+                guard let cell = cell as? TimelineSemanticCollectionCell else { continue }
+                cell.setSelection(active: value.assetSelectionActive && cell.coverAssetID != nil && scale.isAssets,
+                                  selected: cell.coverAssetID.map(value.selectedAssetIDs.contains) ?? false)
+            }
+        }
         if previous == nil, pendingRootReturn == nil {
             pendingRootReturn = value.runtime.browsingAnchor
         }
@@ -1466,7 +1498,7 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
                                                       toggle: { [weak self] in self?.toggleSceneGroup(at: asset.id) }))
                     .environment(\.timelineAssetPreviewAction, TimelineAssetPreviewAction { [weak self] asset, image, _ in
                         guard let self, gesture == nil, animator == nil,
-                              let input = self.input, input.isActive else { return }
+                              let input = self.input, input.isActive, !input.assetSelectionActive else { return }
                         input.previewAsset?.open(asset, image, Array(catalog.assets[max(0, assetIndex - 80) ..< min(catalog.assets.count, assetIndex + 81)].reversed()))
                     }),
                 parent: self
@@ -1526,6 +1558,8 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
             cell.accessibilityLabel = "\(group.route.navigationTitle), \(group.assets.count) items"
             cell.accessibilityTraits = .button
         }
+        cell.setSelection(active: input.assetSelectionActive && !item.isHeader && scale.isAssets,
+                          selected: input.selectedAssetIDs.contains(asset.id))
         cell.setPresentationVisible(transitionSurface == nil || (isPresentationCrossfading && !item.isHeader))
     }
 
@@ -1535,6 +1569,9 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
               let index = catalog.assetIndexes[assetID] else { return }
         if let group = resolvedScenes?.covers[index], !group.expanded, !input.assetSelectionActive, toggleSceneGroup(at: assetID) {
             return
+        }
+        if input.assetSelectionActive {
+            input.selectAsset(catalog.assets[index], []); return
         }
         input.selectAsset(catalog.assets[index], Array(catalog.assets[max(0, index - 80) ..< min(catalog.assets.count, index + 81)].reversed()))
     }

@@ -1820,3 +1820,9 @@
 "Checking Photos availability. Try again shortly." = "正在恢复系统照片关联，请稍后重试。";
 
 "SVG originals cannot be saved to Photos. Share the original file to Files instead." = "SVG 原文件无法保存到系统照片，请通过分享将原文件存入“文件”。";
+
+"Download selected items?" = "下载所选项目？";
+
+"Original photos and videos will be saved to Photos. Items already in Photos will be skipped." = "将原始照片和视频保存到系统照片，已存在的项目会跳过。";
+
+"%lld selected" = "已选择 %lld 项";

@@ -423,6 +423,32 @@ struct PhotosView: View {
     @State private var semanticLatestTask: Task<Void, Never>?
     @State private var scenes = PhotosSceneState()
     @State private var sceneReloadRequest = 0
+    @State private var selection = TimelineAssetSelection()
+
+    private var isSelectingAssets: Bool {
+        assetSelectionActive || selection.active
+    }
+
+    private var selectionToggle: some View {
+        Button(selection.active ? "Cancel" : "Select") {
+            if selection.active {
+                selection.cancel()
+            } else {
+                if !semanticScale.isAssets {
+                    semanticScaleChanged(.square)
+                }
+                selection.begin()
+            }
+        }
+        .buttonStyle(.glass).buttonBorderShape(.capsule)
+        .accessibilityIdentifier("timeline-select-toggle")
+    }
+
+    private var showsSelectionControl: Bool {
+        collectionTitle == nil && libraryMemories == nil && navigationPath.isEmpty
+            && libraryRange == .all && isTabContentActivated && viewerRoute == nil && !hasInteractivePreview
+            && (tabDestination == .photos || tabDestination == .videos)
+    }
 
     init(
         store: PhotosTimelineStore,
@@ -507,13 +533,13 @@ struct PhotosView: View {
     }
 
     private var isSceneActive: Bool {
-        showsSceneControl && scenePhase == .active && semanticScale.isAssets && !assetSelectionActive
+        showsSceneControl && scenePhase == .active && semanticScale.isAssets && !isSelectingAssets
             && !store.isOpeningWindow && !semanticCatalogIsOpeningWindow
     }
 
     /// 原目录不一致/打开选择模式立即回退；不可用分组不触碰原catalog或Viewer范围。
     private var renderedScenePlan: TimelineScenePlan? {
-        guard isSceneRoot, !assetSelectionActive, !store.isOpeningWindow, !semanticCatalogIsOpeningWindow,
+        guard isSceneRoot, !isSelectingAssets, !store.isOpeningWindow, !semanticCatalogIsOpeningWindow,
               semanticCatalogRevision == store.semanticContentRevision else { return nil }
         return scenes.renderPlan(owner: media.management.generation, revision: store.semanticContentRevision)
     }
@@ -537,7 +563,13 @@ struct PhotosView: View {
     private var sceneAwareTimeline: some View {
         timelineWithNavigationBar
             .task(id: sceneContext) { scheduleScenes() }
-            .onChange(of: media.management.generation) { _, _ in scenes.invalidate() }
+            .onChange(of: media.management.generation) { _, _ in scenes.invalidate(); selection.cancel() }
+            .onChange(of: store.semanticContentRevision) { _, _ in selection.cancel() }
+            .onChange(of: isTabContentActivated) {
+                _, active in if !active {
+                    selection.cancel()
+                }
+            }
             .onChange(of: media.management.revision) { _, _ in scenes.reloadEvidence(); scheduleScenes() }
             .onDisappear { scenes.pause() }
     }
@@ -738,7 +770,10 @@ struct PhotosView: View {
                     TimelineRangeNavigationTitle(title: title)
                 }
             }
-            if let showAccount {
+            if UIDevice.current.userInterfaceIdiom == .pad, showsSelectionControl {
+                ToolbarItem(placement: .topBarTrailing) { selectionToggle }
+                    .sharedBackgroundVisibility(.hidden)
+            } else if let showAccount, !showsSelectionControl {
                 AccountToolbarButton {
                     dismissPreview()
                     showAccount()
@@ -1128,13 +1163,17 @@ struct PhotosView: View {
                         openingStore: store,
                         openingTileDisplayed: waitsForOpeningTile ? { openingLoaderReleased = true } : nil,
                         scenePlan: renderedScenePlan,
-                        assetSelectionActive: assetSelectionActive,
+                        assetSelectionActive: isSelectingAssets,
+                        selectedAssetIDs: selection.ids,
                         toggleScene: scenes.toggle,
                         hiddenThumbnailID: hiddenReturningThumbnailAssetID ?? assetPreview?.hiddenSourceAssetID,
                         hiddenLivePhotoID: hiddenLivePhotoBadgeAssetID,
                         additionalHiddenThumbnailIDs: viewerPresentations?.hiddenSourceIDs(ownerID: viewerPresentationOwnerID) ?? [],
                         additionalHiddenBadgeIDs: viewerPresentations?.hiddenBadgeIDs(ownerID: viewerPresentationOwnerID) ?? [],
                         selectAsset: { asset, assets in
+                            if selection.active {
+                                selection.toggle(asset); return
+                            }
                             presentViewer(AssetViewerRoute(selectedAsset: asset, initialAssets: assets,
                                                            origin: .timeline(bucketID: semanticBucketID(for: asset), contentName: contentName)))
                         },
@@ -1205,10 +1244,21 @@ struct PhotosView: View {
             .overlay(alignment: .top) {
                 semanticMemoryLane(topInset: topInset + sceneHeaderClearance)
             }
+            .overlay(alignment: .topTrailing) {
+                if UIDevice.current.userInterfaceIdiom == .phone, showsSelectionControl {
+                    selectionToggle.padding(.trailing, 16).padding(.top, topInset + 8)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if selection.active {
+                    TimelineSelectionActions(selection: selection, media: media)
+                        .padding(.bottom, bottomClearance + 12)
+                }
+            }
             .overlay(alignment: .topLeading) {
                 if showsSceneControl {
                     PhotosSceneControl(state: scenes, reload: reloadScenes)
-                        .disabled(assetSelectionActive).padding(.leading, 16).padding(.top, topInset + 8)
+                        .disabled(isSelectingAssets).padding(.leading, 16).padding(.top, topInset + 8)
                 }
             }
             .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: compactChrome)
@@ -1495,7 +1545,7 @@ struct PhotosView: View {
 
     private var previewAction: TimelineAssetPreviewAction {
         TimelineAssetPreviewAction { asset, image, assets in
-            guard viewerRoute == nil, !hasInteractivePreview, isTabContentActivated, scenePhase == .active else { return }
+            guard !isSelectingAssets, viewerRoute == nil, !hasInteractivePreview, isTabContentActivated, scenePhase == .active else { return }
             retireDismissedPreview()
             let origin: AssetViewerOrigin = navigationPath.last.map { .scoped(route: $0, contentName: contentName) }
                 ?? .timeline(bucketID: semanticBucketID(for: asset), contentName: contentName)
