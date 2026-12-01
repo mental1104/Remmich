@@ -591,7 +591,6 @@ struct PhotosView: View {
         timelineWithNavigationBar
             .task(id: sceneContext) { scheduleScenes() }
             .onChange(of: media.management.generation) { _, _ in scenes.invalidate(); selection.cancel(); sidebarPresented = false }
-            .onChange(of: store.semanticContentRevision) { _, _ in selection.cancel() }
             .onChange(of: isTabContentActivated) {
                 _, active in if !active {
                     selection.cancel()
@@ -1218,6 +1217,9 @@ struct PhotosView: View {
                             }
                             presentViewer(AssetViewerRoute(selectedAsset: asset, initialAssets: assets,
                                                            origin: .timeline(bucketID: semanticBucketID(for: asset), contentName: contentName)))
+                        },
+                        applySelection: { selected, deselected in
+                            selection.apply(selected: selected, deselected: deselected)
                         },
                         previewAsset: previewAction,
                         selectGroup: { route, coverID in

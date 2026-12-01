@@ -7,23 +7,66 @@ final class TimelineAssetSelection {
     private(set) var active = false
     private(set) var assets: [String: TimelineAssetSummary] = [:]
 
-    var ids: Set<String> {
-        Set(assets.keys)
-    }
+    private(set) var ids = Set<String>()
 
     func begin() {
-        assets = [:]; active = true
+        assets = [:]; ids = []; active = true
     }
 
     func cancel() {
-        active = false; assets = [:]
+        active = false; assets = [:]; ids = []
     }
 
     func toggle(_ asset: TimelineAssetSummary) {
         guard active, UUID(uuidString: asset.id) != nil else { return }
         if assets.removeValue(forKey: asset.id) == nil {
-            assets[asset.id] = asset
+            assets[asset.id] = asset; ids.insert(asset.id)
+        } else {
+            ids.remove(asset.id)
         }
+    }
+
+    /// 一次手势增量只发布一次，不按每个cell反复重建整个选中ID集合。
+    func apply(selected: [TimelineAssetSummary], deselected: [TimelineAssetSummary]) {
+        guard active else { return }
+        var next = assets, nextIDs = ids
+        for asset in deselected {
+            next[asset.id] = nil; nextIDs.remove(asset.id)
+        }
+        for asset in selected where UUID(uuidString: asset.id) != nil {
+            next[asset.id] = asset; nextIDs.insert(asset.id)
+        }
+        assets = next; ids = nextIDs
+    }
+}
+
+/// 拖选回滑只撤销离开区间的增量；原来已选择的项目由调用方恢复，不枚举全图库。
+nonisolated struct TimelineDragSelectionRange {
+    let anchor: Int
+    private(set) var range: Range<Int>
+
+    init(anchor: Int) {
+        self.anchor = anchor; range = anchor ..< anchor
+    }
+
+    mutating func advance(to index: Int) -> (entered: [Range<Int>], exited: [Range<Int>]) {
+        let next = min(anchor, index) ..< (max(anchor, index) + 1)
+        let result = (Self.subtract(next, range), Self.subtract(range, next))
+        range = next
+        return result
+    }
+
+    private static func subtract(_ source: Range<Int>, _ other: Range<Int>) -> [Range<Int>] {
+        guard !source.isEmpty else { return [] }
+        guard source.overlaps(other) else { return [source] }
+        var result: [Range<Int>] = []
+        if source.lowerBound < other.lowerBound {
+            result.append(source.lowerBound ..< other.lowerBound)
+        }
+        if source.upperBound > other.upperBound {
+            result.append(other.upperBound ..< source.upperBound)
+        }
+        return result
     }
 }
 

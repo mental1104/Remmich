@@ -31,6 +31,27 @@
             let frameIntervalUnit = "seconds"
         }
 
+        private nonisolated struct SelectionReport: Encodable, Sendable {
+            let events: [String: Int]
+            let maximumChangedCount: Int
+            let recordedAt: Date
+        }
+
+        private var selectionEvents: [String: Int] = [:]
+        private var maximumSelectionChanges = 0
+
+        func recordSelectionEvent(_ event: String, delta: Int = 0, flush: Bool = false) {
+            selectionEvents[event, default: 0] += 1
+            maximumSelectionChanges = max(maximumSelectionChanges, delta)
+            guard flush else { return }
+            let report = SelectionReport(events: selectionEvents, maximumChangedCount: maximumSelectionChanges, recordedAt: Date())
+            Self.writer.async {
+                let directory = URL.applicationSupportDirectory
+                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try? JSONEncoder().encode(report).write(to: directory.appendingPathComponent("selection-gesture-debug.json"), options: .atomic)
+            }
+        }
+
         private static let writer = DispatchQueue(label: "Remmich.ScrollPerformanceDiagnostics", qos: .utility)
         private weak var scrollView: UIScrollView?
         private var eligible: (@MainActor () -> Bool)?

@@ -75,6 +75,7 @@ struct TimelineSemanticCollectionView: UIViewControllerRepresentable {
     var additionalHiddenThumbnailIDs: Set<String> = []
     var additionalHiddenBadgeIDs: Set<String> = []
     let selectAsset: (TimelineAssetSummary, [TimelineAssetSummary]) -> Void
+    var applySelection: ([TimelineAssetSummary], [TimelineAssetSummary]) -> Void = { _, _ in }
     var previewAsset: TimelineAssetPreviewAction?
     let selectGroup: (PhotosRangeRoute, String?) -> Void
     let scaleChanged: (TimelineSemanticScale) -> Void
@@ -676,6 +677,10 @@ nonisolated enum TimelineSemanticTransitionPolicy {
     }
 }
 
+private final class TimelineSemanticCollectionSurface: UICollectionView, NativeTabPageGestureBlocking {
+    var blocksNativeRootPaging = false
+}
+
 @MainActor
 final class TimelineSemanticCollectionController: UIViewController, UICollectionViewDataSource, UICollectionViewDelegate, UIGestureRecognizerDelegate {
     private static let signposter = OSSignposter(subsystem: "io.github.ender-wang.Remmich", category: "SemanticZoom")
@@ -789,6 +794,20 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     private var scrollLandingY: CGFloat?
     private var lastPrefetchIDs: [String] = []
     private var lastVisibleIDs = Set<String>()
+    private lazy var rangeSelectionPan = UIPanGestureRecognizer(target: self, action: #selector(dragSelected(_:)))
+    private struct SelectionDrag {
+        var plan: TimelineDragSelectionRange
+        let baseline: Set<String>
+        let selects: Bool
+        let revision: UInt64
+        let owner: UUID
+    }
+
+    private var selectionDrag: SelectionDrag?
+    private var selectionDragPoint = CGPoint.zero
+    private var selectionDragStartPoint = CGPoint.zero
+    private var selectionScrollLink: CADisplayLink?
+    private var selectionScrollTime: CFTimeInterval = 0
     private var selectionPresenceTask: Task<Void, Never>?
     private var selectionPresenceIDs = Set<String>()
     private var selectionPresenceOwner: UUID?
@@ -872,7 +891,7 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     override func loadView() {
         view = UIView()
         view.backgroundColor = .clear
-        collection = UICollectionView(frame: .zero, collectionViewLayout: layout)
+        collection = TimelineSemanticCollectionSurface(frame: .zero, collectionViewLayout: layout)
         collection.backgroundColor = .clear
         collection.contentInsetAdjustmentBehavior = .never
         collection.automaticallyAdjustsScrollIndicatorInsets = false
@@ -888,6 +907,14 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         pinch.name = "timeline-semantic-pinch"
         pinch.cancelsTouchesInView = true
         collection.addGestureRecognizer(pinch)
+        rangeSelectionPan.minimumNumberOfTouches = 1
+        rangeSelectionPan.maximumNumberOfTouches = 1
+        rangeSelectionPan.delegate = self
+        rangeSelectionPan.cancelsTouchesInView = true
+        rangeSelectionPan.isEnabled = false
+        collection.addGestureRecognizer(rangeSelectionPan)
+        // 横向起手归拖选，竖向起手立即失败并交回普通滚动，不同时移动内容和选区。
+        collection.panGestureRecognizer.require(toFail: rangeSelectionPan)
         collection.panGestureRecognizer.maximumNumberOfTouches = 1
         let refreshControl = UIRefreshControl()
         refreshControl.addTarget(self, action: #selector(refreshRequested), for: .valueChanged)
@@ -1016,6 +1043,13 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
 
     func update(_ value: TimelineSemanticCollectionView) {
         loadViewIfNeeded()
+        if !value.isActive || !value.assetSelectionActive || value.revision != revision
+            || value.scale != scale || input?.media !== value.media
+        {
+            finishSelectionDrag()
+        }
+        rangeSelectionPan.isEnabled = value.isActive && value.assetSelectionActive && value.scale.isAssets
+        (collection as? TimelineSemanticCollectionSurface)?.blocksNativeRootPaging = value.isActive && value.assetSelectionActive
         #if DEBUG
             if !value.isActive || !value.scale.isAssets {
                 scrollPerformanceDiagnostics.stop()
@@ -1860,6 +1894,118 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         }
     }
 
+    private func selectionAssetIndex(at point: CGPoint) -> Int? {
+        guard let projection else { return nil }
+        let location = collection.convert(point, from: view)
+        if let path = collection.indexPathForItem(at: location), projection.items.indices.contains(path.item),
+           !projection.items[path.item].isHeader
+        {
+            return projection.items[path.item].assetRange.lowerBound
+        }
+        // 间隙、日期行或边缘只查当前可见空间窗口，不能扫描八万项catalog。
+        return projectionIndexes(projection, in: collection.bounds).map { projection.items[$0] }
+            .filter { !$0.isHeader }.min {
+                hypot($0.frame.midX - location.x, $0.frame.midY - location.y)
+                    < hypot($1.frame.midX - location.x, $1.frame.midY - location.y)
+            }?.assetRange.lowerBound
+    }
+
+    @objc private func dragSelected(_ pan: UIPanGestureRecognizer) {
+        selectionDragPoint = pan.location(in: view)
+        switch pan.state {
+        case .began:
+            guard let input, input.isActive, input.assetSelectionActive, let catalog, let anchor = selectionAssetIndex(at: selectionDragStartPoint), catalog.assets.indices.contains(anchor) else { return }
+            collection.setContentOffset(collection.contentOffset, animated: false)
+            selectionDrag = SelectionDrag(plan: .init(anchor: anchor), baseline: input.selectedAssetIDs,
+                                          selects: !input.selectedAssetIDs.contains(catalog.assets[anchor].id),
+                                          revision: input.revision, owner: input.media.management.generation)
+            #if DEBUG
+                scrollPerformanceDiagnostics.recordSelectionEvent("began")
+            #endif
+            updateDragSelection()
+            selectionScrollTime = 0
+            let link = CADisplayLink(target: self, selector: #selector(scrollSelectionEdge(_:)))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+            link.add(to: .main, forMode: .common)
+            selectionScrollLink = link
+        case .changed:
+            updateDragSelection()
+        case .ended:
+            updateDragSelection(); finishSelectionDrag()
+        case .cancelled, .failed:
+            finishSelectionDrag()
+        default: break
+        }
+    }
+
+    private func updateDragSelection() {
+        guard var drag = selectionDrag, let input, input.isActive, input.assetSelectionActive,
+              drag.revision == revision, drag.owner == input.media.management.generation,
+              let catalog, let index = selectionAssetIndex(at: selectionDragPoint),
+              catalog.assets.indices.contains(index) else { finishSelectionDrag(); return }
+        let changes = drag.plan.advance(to: index)
+        let count = changes.entered.reduce(0) { $0 + $1.count } + changes.exited.reduce(0) { $0 + $1.count }
+        guard count <= 1024 else { finishSelectionDrag(); return }
+        selectionDrag = drag
+        #if DEBUG
+            if count > 0 {
+                scrollPerformanceDiagnostics.recordSelectionEvent("applied", delta: count)
+            }
+        #endif
+        guard count > 0 else { return }
+        var selected: [TimelineAssetSummary] = [], deselected: [TimelineAssetSummary] = []
+        for range in changes.entered {
+            for index in range {
+                let asset = catalog.assets[index]
+                if drag.selects {
+                    selected.append(asset)
+                } else {
+                    deselected.append(asset)
+                }
+            }
+        }
+        for range in changes.exited {
+            for index in range {
+                let asset = catalog.assets[index]
+                if drag.baseline.contains(asset.id) {
+                    selected.append(asset)
+                } else {
+                    deselected.append(asset)
+                }
+            }
+        }
+        input.applySelection(selected, deselected)
+    }
+
+    @objc private func scrollSelectionEdge(_ link: CADisplayLink) {
+        guard selectionDrag != nil, let input, input.isActive, input.assetSelectionActive else {
+            finishSelectionDrag(); return
+        }
+        let elapsed = selectionScrollTime == 0 ? 1.0 / 30 : min(0.05, link.timestamp - selectionScrollTime)
+        selectionScrollTime = link.timestamp
+        let top = max(0, input.topClearance) + 40
+        let bottom = max(top + 1, view.bounds.height - input.bottomClearance - 80 - 40)
+        let y = selectionDragPoint.y
+        let speed: CGFloat = y < top ? -min(600, (top - y) * 6) : y > bottom ? min(600, (y - bottom) * 6) : 0
+        guard speed != 0 else { return }
+        let minimum = -collection.adjustedContentInset.top
+        let maximum = max(minimum, collection.contentSize.height - collection.bounds.height + collection.adjustedContentInset.bottom)
+        let next = min(maximum, max(minimum, collection.contentOffset.y + speed * elapsed))
+        guard abs(next - collection.contentOffset.y) > 0.1 else { return }
+        collection.setContentOffset(CGPoint(x: collection.contentOffset.x, y: next), animated: false)
+        updateDragSelection()
+    }
+
+    private func finishSelectionDrag() {
+        #if DEBUG
+            if selectionDrag != nil {
+                scrollPerformanceDiagnostics.recordSelectionEvent("finished", flush: true)
+            }
+        #endif
+        selectionScrollLink?.invalidate(); selectionScrollLink = nil
+        selectionDrag = nil; selectionScrollTime = 0
+    }
+
     @objc private func pinched(_ recognizer: UIPinchGestureRecognizer) {
         switch recognizer.state {
         case .began:
@@ -2589,6 +2735,7 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     @objc private func interrupted() {
+        finishSelectionDrag()
         #if DEBUG
             scrollPerformanceDiagnostics.stop()
         #endif
@@ -3154,15 +3301,42 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         return AssetViewerDismissalTarget(imageFrame: frame, cornerRadius: radius(scale), fillsFrame: true)
     }
 
+    func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if recognizer === rangeSelectionPan {
+            // 起点来自touch-down，不能用首次合并move事件的位置或速度反推。
+            selectionDragStartPoint = touch.location(in: view)
+            #if DEBUG
+                scrollPerformanceDiagnostics.recordSelectionEvent("touch")
+            #endif
+        }
+        return true
+    }
+
     func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+        if recognizer === rangeSelectionPan {
+            guard input?.isActive == true, input?.assetSelectionActive == true, scale.isAssets,
+                  gesture == nil, animator == nil else { return false }
+            let position = rangeSelectionPan.location(in: view)
+            let delta = CGPoint(x: position.x - selectionDragStartPoint.x, y: position.y - selectionDragStartPoint.y)
+            let accepted = abs(delta.x) > max(4, abs(delta.y) * 1.15)
+                && selectionAssetIndex(at: selectionDragStartPoint) != nil
+            #if DEBUG
+                scrollPerformanceDiagnostics.recordSelectionEvent(accepted ? "horizontalAccepted" : "verticalRejected", flush: true)
+            #endif
+            return accepted
+        }
+        guard selectionDrag == nil else { return false }
         let active = input?.isActive == true
         let hasFocus = focusedItem(at: recognizer.location(in: collection)) != nil
         return active && hasFocus
     }
 
-    func gestureRecognizer(_: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer) -> Bool {
+    func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        if recognizer === rangeSelectionPan || other === rangeSelectionPan {
+            return false
+        }
         // UIKit/SwiftUI ancestor recognizers must not veto the two-finger path.
         // Our one-finger pan is explicitly suspended once the pinch begins.
-        true
+        return true
     }
 }
