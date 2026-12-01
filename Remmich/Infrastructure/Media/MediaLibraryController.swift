@@ -1165,7 +1165,7 @@ final class MediaLibraryController {
                 Self.isCompatibleExportIdentity($0, tier: tier) && seen.insert($0).inserted
             }
         }
-        let candidates = Dictionary(uniqueKeysWithValues: MediaExportTier.choices(video: asset.mediaKind == .video, live: asset.livePhotoVideoID != nil)
+        let candidates = Dictionary(uniqueKeysWithValues: MediaExportTier.cachedRepresentationChoices(video: asset.mediaKind == .video, live: asset.livePhotoVideoID != nil)
             .map { ($0, keys(assetID: asset.id, tier: $0)) })
         let motionKeys = asset.livePhotoVideoID.map { keys(assetID: $0, tier: .original) }
         let available = await Task.detached(priority: .utility) {

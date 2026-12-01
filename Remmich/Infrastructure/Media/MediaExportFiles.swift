@@ -267,10 +267,13 @@ nonisolated enum MediaExportFailure: LocalizedError {
     case message(String)
     case photosRejected(String)
     case connectionRequired
+    case originalsOnly
     var errorDescription: String? {
         switch self {
         case let .message(text), let .photosRejected(text):
             text
+        case .originalsOnly:
+            "Only originals can be saved to Photos. Previews stay in the app cache."
         case .connectionRequired:
             "Connection required: this complete media file is not cached."
         }

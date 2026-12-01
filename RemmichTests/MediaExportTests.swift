@@ -66,9 +66,9 @@ struct MediaExportTests {
     }
 
     @Test func tiersAndNamesNeverMislabelVideoOrLivePhotos() {
-        #expect(MediaExportTier.choices(video: true, live: false) == [.playback, .original])
+        #expect(MediaExportTier.choices(video: true, live: false) == [.original])
         #expect(MediaExportTier.choices(video: false, live: true) == [.original])
-        #expect(MediaExportTier.choices(video: false, live: false) == [.thumbnail, .preview, .full, .original])
+        #expect(MediaExportTier.choices(video: false, live: false) == [.original])
         #expect(MediaExportTier.preview.filename(source: "../../Folder/IMG_1234.HEIC", extension: "jpg") == "IMG_1234_Preview.jpg")
         #expect(MediaExportTier.original.filename(source: "clip.MOV", extension: "mov") == "clip_Original.mov")
         #expect(MediaExportStage.saving.isActive)
@@ -366,7 +366,7 @@ struct MediaExportTests {
         try await wait { exports.ready }
         exports.enqueue(asset: asset("one"), tier: .original)
         try await wait { exports.jobs.first?.stage == .preparing }
-        exports.enqueue(asset: asset("two"), tier: .preview)
+        exports.enqueue(asset: asset("two"), tier: .original)
         try await wait { exports.jobs.count == 2 }
         // Await the ordered journal writes, rather than assuming UI insertion
         // means the queue already reached SQLite.

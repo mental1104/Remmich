@@ -114,6 +114,7 @@ actor MediaPhotosWriter: MediaPhotosWriting {
     }
 
     func save(job: MediaExportJob, file: URL, motion: URL?, albumID: String) async throws -> MediaPhotosReceipt {
+        guard job.tier.canSaveToPhotos else { throw MediaExportFailure.originalsOnly }
         guard let album = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [albumID], options: nil).firstObject else {
             throw MediaExportFailure.message("The Remmich album is no longer available.")
         }

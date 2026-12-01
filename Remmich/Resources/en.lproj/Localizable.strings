@@ -1806,3 +1806,5 @@
 "Couldn’t update favorite. Try again." = "Couldn’t update favorite. Try again.";
 
 "Image loading details" = "Image loading details";
+
+"Only originals can be saved to Photos. Previews stay in the app cache." = "Only originals can be saved to Photos. Previews stay in the app cache.";

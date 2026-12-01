@@ -398,7 +398,7 @@ struct MediaDownloadButton<Content: View>: View {
                 .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
                 .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: saved)
         }
-        .accessibilityLabel(L10n.string(saved ? "Saved to Photos. Choose quality" : "Save to Photos"))
+        .accessibilityLabel(L10n.string(saved ? "Saved to Photos" : "Save to Photos"))
         .sheet(item: $presentation) { selection in
             GeometryReader { container in
                 ZStack {
@@ -535,6 +535,10 @@ private struct MediaExportQualityView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     VStack(spacing: 0) {
+                        Text("Only originals can be saved to Photos. Previews stay in the app cache.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.bottom, 8)
                         let tiers = MediaExportTier.choices(video: asset.mediaKind == .video, live: asset.livePhotoVideoID != nil)
                         ForEach(tiers) { tier in
                             let saved = media.exports.isSaved(asset: asset, tier: tier)
@@ -543,7 +547,7 @@ private struct MediaExportQualityView: View {
                                 media.exports.enqueue(asset: asset, tier: tier, expectedNamespace: namespace)
                             } label: {
                                 HStack(spacing: 12) {
-                                    Text(tier.rawValue + (asset.mediaKind == .video ? " video" : ""))
+                                    Text(L10n.string(tier.rawValue))
                                         .font(.body.weight(.medium))
                                     Spacer()
                                     Group {

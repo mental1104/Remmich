@@ -269,6 +269,7 @@ final class MediaExportController: NSObject {
                 guard generation == owner else { return }
                 var loaded = try await store.loadMediaExports(scope: scope)
                 guard generation == owner else { return }
+                loaded.retireDerivativeSaves(reason: L10n.string(MediaExportFailure.originalsOnly.localizedDescription))
                 for index in loaded.jobs.indices where loaded.jobs[index].stage.isActive {
                     let committing = loaded.jobs[index].stage == .saving
                     loaded.jobs[index].stage = committing ? .uncertain : .queued
@@ -592,7 +593,7 @@ final class MediaExportController: NSObject {
     }
 
     func resume(_ id: UUID) {
-        guard ready, let scope, journal.jobs.contains(where: { $0.id == id && $0.stage == .paused }) else { return }
+        guard ready, let scope, journal.jobs.contains(where: { $0.id == id && $0.tier.canSaveToPhotos && $0.stage == .paused }) else { return }
         let owner = generation
         let previous = cancellationTasks[id]
         cancellationTasks[id] = Task {
@@ -775,7 +776,7 @@ final class MediaExportController: NSObject {
               Set(receipts.map(\.photosID)) == Set(journal.receipts.map(\.photosID)) else { return }
         verifiedReceiptKeys = verified.verified
         deletedReceiptKeys = verified.deleted
-        savedAssetRevisions = Set(receipts.filter { verified.verified.contains($0.key) }.map { "\($0.assetID)|\($0.revision.timeIntervalSince1970)" })
+        savedAssetRevisions = Set(receipts.filter { $0.tier.canSaveToPhotos && verified.verified.contains($0.key) }.map { "\($0.assetID)|\($0.revision.timeIntervalSince1970)" })
     }
 
     private func observePhotosIfAuthorized() {
@@ -850,7 +851,7 @@ final class MediaExportController: NSObject {
             do {
                 let transferOwner = try await media.exportTransferOwner(using: transfers)
                 guard generation == owner, !Task.isCancelled else { return }
-                for job in journal.jobs.reversed() where [.queued, .preparing, .downloading, .awaitingPhotos].contains(job.stage) {
+                for job in journal.jobs.reversed() where job.tier.canSaveToPhotos && [.queued, .preparing, .downloading, .awaitingPhotos].contains(job.stage) {
                     var components: [(assetID: String, tier: MediaExportTier, name: String)] = [(job.assetID, job.tier, "media")]
                     if let motion = job.motionID {
                         components.append((motion, .original, "motion"))
@@ -921,6 +922,7 @@ final class MediaExportController: NSObject {
         var committing = false
         var savedInPhotos = false
         do {
+            guard job.tier.canSaveToPhotos else { throw MediaExportFailure.originalsOnly }
             try await transition(job.id, to: .preparing, owner: owner)
             if photos is MediaPhotosWriter, PHPhotoLibrary.authorizationStatus(for: .readWrite) != .authorized,
                !permissionIntents.contains(job.id)

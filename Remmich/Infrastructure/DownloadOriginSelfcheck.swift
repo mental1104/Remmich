@@ -8,6 +8,48 @@
     enum DownloadOriginSelfcheck {
         @MainActor static func run() async throws -> [String: Bool] {
             var checks: [String: Bool] = [:]
+            checks["photosMenuOnlyOffersOriginals"] = [(false, false), (true, false), (false, true)].allSatisfy {
+                MediaExportTier.choices(video: $0.0, live: $0.1) == [.original]
+            }
+            checks["previewCacheChoicesRemainAvailable"] = MediaExportTier.cachedRepresentationChoices(video: false, live: false) == [.thumbnail, .preview, .full, .original]
+            var legacyJobs: [MediaExportJob] = []
+            let derivativeStages: [MediaExportStage] = [.queued, .preparing, .downloading, .waiting, .paused, .awaitingPhotos, .saving, .uncertain, .completed, .failed, .cancelled]
+            for tier in MediaExportTier.allCases {
+                for stage in derivativeStages {
+                    var value = MediaExportJob(id: UUID(), assetID: UUID().uuidString, revision: .distantPast, capturedAt: .distantPast,
+                                               localOffsetHours: 0, video: tier == .playback, motionID: nil, tier: tier,
+                                               metadata: .init(assetID: "synthetic", detail: nil))
+                    value.stage = stage
+                    legacyJobs.append(value)
+                }
+            }
+            let receipt = MediaPhotosReceipt(key: "legacy-preview", assetID: "synthetic", revision: .distantPast,
+                                             tier: .preview, photosID: "synthetic", albumID: "synthetic", savedAt: .distantPast)
+            var legacy = MediaExportJournal(jobs: legacyJobs, receipts: [receipt], albumID: "synthetic")
+            legacy.retireDerivativeSaves(reason: "originals only")
+            checks["legacyDerivativeWorkCannotRestart"] = zip(legacyJobs, legacy.jobs).allSatisfy { before, after in
+                if before.tier == .original {
+                    return before.stage == after.stage
+                }
+                switch before.stage {
+                case .queued, .preparing, .downloading, .waiting, .paused, .awaitingPhotos: return after.stage == .cancelled && !after.canRetry
+                case .saving: return after.stage == .uncertain && !after.canRetry
+                default: return before.stage == after.stage && !after.canRetry
+                }
+            }
+            checks["legacySavedCopiesAndReceiptsPreserved"] = legacy.receipts.map(\.photosID) == [receipt.photosID]
+                && legacy.jobs.count == legacyJobs.count && legacy.jobs.filter { $0.stage == .completed }.count == MediaExportTier.allCases.count
+            let once = try JSONEncoder().encode(legacy)
+            legacy.retireDerivativeSaves(reason: "originals only")
+            checks["legacyRetirementIsIdempotent"] = try JSONDecoder().decode(MediaExportJournal.self, from: once).jobs.map(\.stage) == legacy.jobs.map(\.stage)
+            for tier in MediaExportTier.allCases where !tier.canSaveToPhotos {
+                let job = legacyJobs.first { $0.tier == tier }!
+                do {
+                    _ = try await MediaPhotosWriter().save(job: job, file: URL(fileURLWithPath: "/nonexistent-synthetic"), motion: nil, albumID: "synthetic")
+                    checks["writerRejectsDerivative.\(tier.rawValue)"] = false
+                } catch MediaExportFailure.originalsOnly { checks["writerRejectsDerivative.\(tier.rawValue)"] = true }
+                catch { checks["writerRejectsDerivative.\(tier.rawValue)"] = false }
+            }
             do {
                 let root = FileManager.default.temporaryDirectory.appendingPathComponent("download-origin-check-" + UUID().uuidString)
                 try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

@@ -38,7 +38,16 @@ nonisolated enum MediaExportTier: String, Codable, CaseIterable, Identifiable, S
         }
     }
 
-    static func choices(video: Bool, live: Bool) -> [Self] {
+    /// Derivatives are display/cache representations, never Photos imports.
+    var canSaveToPhotos: Bool {
+        self == .original
+    }
+
+    static func choices(video _: Bool, live _: Bool) -> [Self] {
+        [.original]
+    }
+
+    static func cachedRepresentationChoices(video: Bool, live: Bool) -> [Self] {
         if live {
             return [.original]
         }
@@ -165,7 +174,7 @@ nonisolated struct MediaExportJob: Codable, Identifiable, Sendable {
     }
 
     var canRetry: Bool {
-        stage == .failed || stage == .cancelled
+        tier.canSaveToPhotos && (stage == .failed || stage == .cancelled)
     }
 }
 
@@ -194,6 +203,22 @@ nonisolated struct MediaExportJournal: Codable, Sendable {
     var jobs: [MediaExportJob] = []
     var receipts: [MediaPhotosReceipt] = []
     var albumID: String?
+
+    /// Preserve historical receipts and uncertain commits; retire only unfinished derivative imports.
+    mutating func retireDerivativeSaves(reason: String, at date: Date = .now) {
+        for index in jobs.indices where !jobs[index].tier.canSaveToPhotos {
+            switch jobs[index].stage {
+            case .queued, .preparing, .downloading, .waiting, .paused, .awaitingPhotos:
+                jobs[index].stage = .cancelled
+                jobs[index].error = reason
+                jobs[index].finishedAt = date
+            case .saving:
+                jobs[index].stage = .uncertain
+                jobs[index].error = reason
+            case .completed, .cancelled, .failed, .uncertain: break
+            }
+        }
+    }
 }
 
 nonisolated struct MediaPhotosVerification: Sendable {

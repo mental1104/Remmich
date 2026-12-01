@@ -1806,3 +1806,5 @@
 "Couldn’t update favorite. Try again." = "喜欢状态尚未确认，请稍后重试。";
 
 "Image loading details" = "图像加载详情";
+
+"Only originals can be saved to Photos. Previews stay in the app cache." = "仅将原片保存到系统照片。预览图只保留在应用缓存中。";
