@@ -12,6 +12,9 @@ nonisolated struct LibraryIndexFailureDiagnostic: Codable, Equatable, Sendable {
     var uniqueIDCount: Int? = nil
     var wrongMonthCount: Int? = nil
     var mismatchedBucketCount: Int? = nil
+    var conflictingBucketCount: Int? = nil
+    var sameCalendarMonthConflictCount: Int? = nil
+    var differingRevisionConflictCount: Int? = nil
 }
 
 typealias LibraryIndexFailureReporter = @Sendable (LibraryIndexFailureDiagnostic) async -> Void

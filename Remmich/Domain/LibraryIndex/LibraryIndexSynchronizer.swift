@@ -231,13 +231,13 @@ actor LibraryIndexSynchronizer {
                 var assets = try await reader.assets(in: summary.id, query: .init())
                 try await validateContext?()
                 if usesOrdinaryReader, partnerPolicy != nil,
-                   assets.count < summary.assetCount,
+                   assets.count != summary.assetCount,
                    Set(assets.map { $0.id.lowercased() }).count == assets.count,
                    assets.allSatisfy({ Self.belongsToMonth($0.captureLocalDate, bucket: summary.id) }),
                    let provider = source as? any ManagementTimelineProviding
                 {
-                    // 普通队列可能重放较旧的月成员，但摘要已经更新。只对这个短响应绕过缓存复核一次。
-                    // fresh仍须满足同一摘要的数量/身份/月份和账号代际检查，不能拼入部分结果或循环重试。
+                    // 普通队列可能重放较旧的月成员，但摘要已经更新。只对这个数量不一致的响应绕过缓存复核一次。
+                    // fresh仍核身份/月份和账号代际，数量不一致保持未完成状态，不能循环重试。
                     try Task.checkCancellation()
                     let fresh = try await provider.managementTimelineReader()
                     try await validateContext?()
@@ -258,7 +258,7 @@ actor LibraryIndexSynchronizer {
                             await failureReporter?(.init(stage: .selectedMonth, reason: reason, expectedCount: summary.assetCount,
                                                          actualCount: assets.count, uniqueIDCount: uniqueIDCount, wrongMonthCount: wrongMonthCount))
                             if canRetainIncompleteMonths || canPublishFreshIncompleteMonths, reason == .countMismatch,
-                               assets.count < summary.assetCount, uniqueIDCount == assets.count, wrongMonthCount == 0
+                               assets.count != summary.assetCount, uniqueIDCount == assets.count, wrongMonthCount == 0
                             {
                                 // A malformed month must not hide valid arrivals in that same month.
                                 // Under the unchanged certified scope, merge returned current rows
@@ -309,19 +309,42 @@ actor LibraryIndexSynchronizer {
             }
 
             // 串行完整月仍可能在并发迁移中重复非目标资产；先核全局唯一，避免SQLite覆盖行而groups重复计数。
-            let verifiedDateAssets = dateProjections.isEmpty && partnerPolicy == nil ? nil : mergedAssets(
+            var verifiedDateAssets = dateProjections.isEmpty && partnerPolicy == nil ? nil : mergedAssets(
                 previous: fullReconciliation ? nil : previous,
                 replacing: replacements
             )
-            if let verifiedDateAssets {
-                let uniqueIDCount = Set(verifiedDateAssets.map { $0.id.lowercased() }).count
-                guard uniqueIDCount == verifiedDateAssets.count else {
+            if let candidates = verifiedDateAssets {
+                let byID = Dictionary(grouping: candidates, by: { $0.id.lowercased() })
+                let uniqueIDCount = byID.count
+                if uniqueIDCount != candidates.count {
                     if partnerPolicy != nil {
-                        await failureReporter?(.init(stage: .mergedCatalog, reason: .duplicateIDs, expectedCount: verifiedDateAssets.count,
-                                                     actualCount: verifiedDateAssets.count, uniqueIDCount: uniqueIDCount))
-                        throw PartnerTimelinePolicyError.incompleteMonths
+                        let conflicts = byID.filter { $0.value.count > 1 }
+                        let cachedConflicts = canRetainIncompleteMonths
+                            ? previous?.assets.filter { conflicts[$0.id.lowercased()] != nil } ?? [] : []
+                        let affectedBuckets = Set(conflicts.values.flatMap { $0.map(\.bucketKey) } + cachedConflicts.map(\.bucketKey))
+                        await failureReporter?(.init(stage: .mergedCatalog, reason: .duplicateIDs, expectedCount: candidates.count,
+                                                     actualCount: candidates.count, uniqueIDCount: uniqueIDCount,
+                                                     conflictingBucketCount: affectedBuckets.count,
+                                                     sameCalendarMonthConflictCount: conflicts.values.count { Set($0.map(\.monthKey)).count == 1 },
+                                                     differingRevisionConflictCount: conflicts.values.count { Set($0.map(\.updatedAt)).count > 1 }))
+                        guard canRetainIncompleteMonths || canPublishFreshIncompleteMonths else { throw PartnerTimelinePolicyError.incompleteMonths }
+                        // A cross-month conflict cannot select its own winner. Keep only a previously
+                        // certified cached observation (if any), quarantine all conflicting fresh
+                        // representations and publish unrelated rows under the ordinary partial contract.
+                        var safe = candidates.filter { conflicts[$0.id.lowercased()] == nil }
+                        safe += cachedConflicts
+                        guard Set(safe.map { $0.id.lowercased() }).count == safe.count else { throw PartnerTimelinePolicyError.incompleteMonths }
+                        for key in affectedBuckets {
+                            replacements[key] = safe.filter { $0.bucketKey == key }
+                        }
+                        deferredBucketReadCount += affectedBuckets.subtracting(incompleteBucketKeys).count
+                        incompleteBucketKeys.formUnion(affectedBuckets)
+                        progressCounts = Self.progress(from: safe, expectedAssetCount: expectedCount)
+                        await progress?(progressCounts)
+                        verifiedDateAssets = safe
+                    } else {
+                        throw AssetMetadataError.dateProjectionChanged
                     }
-                    throw AssetMetadataError.dateProjectionChanged
                 }
             }
 

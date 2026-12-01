@@ -511,8 +511,8 @@ nonisolated struct PartnerTimelineIndexTests {
         #expect(!reads.contains("retire"))
     }
 
-    @Test(arguments: [false, true])
-    func shortSameMonthPublishesArrivalsAndRetainsItsIncompleteCheckpoint(_ legacy: Bool) async throws {
+    @Test(arguments: [false, true], [false, true])
+    func shortSameMonthPublishesArrivalsAndRetainsItsIncompleteCheckpoint(_ legacy: Bool, _ overfull: Bool) async throws {
         let fixture = try PartnerIndexFixture(); defer { fixture.cleanup() }
         let kept = "20000000-0000-4000-8000-000000000010"
         let omitted = "20000000-0000-4000-8000-000000000011"
@@ -530,7 +530,7 @@ nonisolated struct PartnerTimelineIndexTests {
         let returned = try [partnerIndexAsset(kept, month: "2026-11"), partnerIndexAsset(photo, month: "2026-11"),
                             partnerIndexAsset(video, month: "2026-11", kind: .video)]
         await source.replace(buckets: [partnerIndexRecentMonth: returned], enabled: false)
-        await source.overrideSummaryResponse([.init(id: .init(rawValue: partnerIndexRecentMonth), assetCount: 4)])
+        await source.overrideSummaryResponse([.init(id: .init(rawValue: partnerIndexRecentMonth), assetCount: overfull ? 2 : 4)])
         let result = try await sync.synchronizeRecent(scope: fixture.scope)
         let cold = SQLiteLibraryIndexStore(databaseURL: fixture.database)
         let snapshot = try #require(try await cold.snapshot(scope: fixture.scope))
@@ -548,7 +548,7 @@ nonisolated struct PartnerTimelineIndexTests {
                         "2027-01-01": [partnerIndexAsset("20000000-0000-4000-8000-000000000015", month: "2027-01")]]
         await source.replace(buckets: next, enabled: false)
         try await source.retirePartnerTimelineIndexReads(scope: fixture.scope)
-        await source.overrideSummaryResponse(next.map { .init(id: .init(rawValue: $0.key), assetCount: $0.key == partnerIndexRecentMonth ? 4 : $0.value.count) })
+        await source.overrideSummaryResponse(next.map { .init(id: .init(rawValue: $0.key), assetCount: $0.key == partnerIndexRecentMonth ? (overfull ? 2 : 4) : $0.value.count) })
         await source.clearReads()
         let pending = try await LibraryIndexSynchronizer(source: source, store: cold).synchronizeRecent(scope: fixture.scope)
         #expect(!pending.isComplete && pending.deferredBucketReadCount == 1)
