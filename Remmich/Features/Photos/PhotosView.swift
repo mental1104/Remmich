@@ -1193,7 +1193,7 @@ struct PhotosView: View {
                 if let semanticCatalog {
                     TimelineSemanticCollectionView(
                         catalog: semanticCatalog, revision: semanticCatalogRevision,
-                        scale: semanticScale, media: media, namespace: viewerNamespace,
+                        scale: semanticScale, media: media, presenceRevision: isSelectingAssets ? media.localMediaMatches.revision : 0, namespace: viewerNamespace,
                         bottomClearance: bottomClearance, topClearance: topClearance,
                         pinnedHeaderTopClearance: pinnedHeaderTopClearance,
                         runtime: semanticRuntime,

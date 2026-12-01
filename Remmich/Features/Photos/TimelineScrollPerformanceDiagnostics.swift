@@ -25,6 +25,9 @@
             let duration: Double
             let sampleRecordedAt: Date
             let sampleLimitReached: Bool
+            let preheatPlansEvaluated: Int
+            let maximumPrefetchCount: Int
+            let maximumLookaheadScreens: Double
             let frameIntervalUnit = "seconds"
         }
 
@@ -37,6 +40,9 @@
         private var firstTimestamp: CFTimeInterval?
         private var lastTimestamp: CFTimeInterval?
         private var overTwoFrames = 0
+        private var preheatPlansEvaluated = 0
+        private var maximumPrefetchCount = 0
+        private var maximumLookaheadScreens = 0.0
         private let limit = 2048
 
         isolated deinit { displayLink?.invalidate() }
@@ -62,6 +68,15 @@
             current.totalSeconds += seconds
             current.maximumSeconds = max(current.maximumSeconds, seconds)
             work[name] = current
+        }
+
+        func recordPreheat(prefetchCount: Int, lookaheadScreens: Double) {
+            guard displayLink != nil else { return }
+            preheatPlansEvaluated += 1
+            maximumPrefetchCount = max(maximumPrefetchCount, prefetchCount)
+            if lookaheadScreens.isFinite {
+                maximumLookaheadScreens = max(maximumLookaheadScreens, abs(lookaheadScreens))
+            }
         }
 
         private func sample(_ link: CADisplayLink) {
@@ -96,6 +111,7 @@
                 intervals.removeAll(keepingCapacity: true)
                 work.removeAll(keepingCapacity: true)
                 firstTimestamp = nil; lastTimestamp = nil; overTwoFrames = 0
+                preheatPlansEvaluated = 0; maximumPrefetchCount = 0; maximumLookaheadScreens = 0
             }
             guard !intervals.isEmpty, let firstTimestamp, let lastTimestamp else { return }
             let sorted = intervals.sorted()
@@ -105,7 +121,9 @@
             let report = Report(sampleCount: sorted.count, work: work, frameIntervalP50: percentile(0.5),
                                 frameIntervalP95: percentile(0.95), frameIntervalMax: sorted[sorted.count - 1],
                                 intervalsOver2ExpectedFrames: overTwoFrames, duration: max(0, lastTimestamp - firstTimestamp),
-                                sampleRecordedAt: Date(), sampleLimitReached: sorted.count == limit)
+                                sampleRecordedAt: Date(), sampleLimitReached: sorted.count == limit,
+                                preheatPlansEvaluated: preheatPlansEvaluated, maximumPrefetchCount: maximumPrefetchCount,
+                                maximumLookaheadScreens: maximumLookaheadScreens)
             Self.writer.async {
                 do {
                     let directory = URL.applicationSupportDirectory

@@ -9,6 +9,7 @@ import Foundation
         var cancelled = 0
         var completed = 0
         var failed = 0
+        var retried = 0
         var peakRunning = 0
     }
 
@@ -20,6 +21,7 @@ import Foundation
     private let limit: Int
     private var desired: [Key] = []
     private var finished = Set<Key>()
+    private var failed = Set<Key>()
     private var running: [Key: Running] = [:]
     private var operation: (@MainActor @Sendable (Key) async -> Bool)?
     private var changed: (@MainActor () -> Void)?
@@ -36,6 +38,7 @@ import Foundation
         desired = keys.filter { unique.insert($0).inserted }.prefix(144).map(\.self)
         let wanted = Set(desired)
         finished.formIntersection(wanted)
+        failed.formIntersection(wanted)
         for key in Array(running.keys) {
             if wanted.contains(key) {
                 statistics.retained += 1
@@ -50,9 +53,21 @@ import Foundation
         changed?()
     }
 
+    /// Only explicitly retryable failures may re-enter the current desired queue.
+    /// Successful, running and offscreen keys are never restarted by this hook.
+    func retryFailures(_ keys: Set<Key>) {
+        let retries = keys.intersection(failed).intersection(Set(desired))
+        finished.subtract(retries)
+        failed.subtract(retries)
+        statistics.retried += retries.count
+        pump()
+        changed?()
+    }
+
     func cancelAll() {
         desired = []
         finished = []
+        failed = []
         operation = nil
         for value in running.values {
             value.task.cancel()
@@ -78,6 +93,7 @@ import Foundation
                     statistics.completed += 1
                 } else {
                     statistics.failed += 1
+                    failed.insert(key)
                 }
                 pump()
                 changed?()

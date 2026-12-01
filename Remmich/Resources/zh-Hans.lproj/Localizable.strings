@@ -1842,3 +1842,11 @@
 "Unable to open collection" = "无法打开集合";
 
 "Please open the sidebar and try again." = "请打开侧栏并重试。";
+
+/* Selection source presence */
+"Photos / iCloud" = "本机 / iCloud";
+"Immich (unlinked)" = "Immich（未关联）";
+"Checking source" = "待确认";
+"Photos library item, including iCloud optimized items" = "系统照片中存在，包含已优化存储的 iCloud 项目";
+"Immich display confirmed; no verified Photos association" = "已确认 Immich 展示来源，尚无已验证的系统照片关联";
+"Photo source has not been confirmed" = "照片来源尚待确认";

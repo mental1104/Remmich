@@ -53,6 +53,7 @@ struct TimelineSemanticCollectionView: UIViewControllerRepresentable {
     let revision: UInt64
     let scale: TimelineSemanticScale
     let media: MediaLibraryController
+    var presenceRevision: Int = 0
     let namespace: Namespace.ID?
     let bottomClearance: CGFloat
     var topClearance: CGFloat = 0
@@ -135,6 +136,36 @@ nonisolated struct TimelineLatestScrollSpring {
             return true
         }
         return false
+    }
+}
+
+/// Predict only bounded thumbnail neighborhoods; no image work or full-library scan.
+nonisolated enum TimelineThumbnailPreheatGeometry {
+    static func regions(viewport: CGRect, velocity: CGFloat, landingY: CGFloat?, contentHeight: CGFloat) -> (nearby: CGRect, landing: CGRect) {
+        let height = max(1, viewport.height)
+        let speed = velocity.isFinite ? velocity : 0
+        let knownLanding = landingY.flatMap { $0.isFinite ? $0 : nil }
+        let proposed = knownLanding ?? (viewport.minY + speed * 0.22)
+        let bounded = min(max(0, proposed), max(0, contentHeight - height))
+        // Two spatial queries stay bounded even when the OS landing is far away.
+        let travel = knownLanding == nil ? min(height * 6, max(-height * 6, bounded - viewport.minY)) : bounded - viewport.minY
+        let predicted = viewport.offsetBy(dx: 0, dy: travel)
+        return (viewport.insetBy(dx: 0, dy: -height * 0.75), predicted.insetBy(dx: 0, dy: -height * 0.35))
+    }
+
+    static func orderedIndices(_ candidates: [Int], frames: [CGRect], viewport: CGRect, velocity: CGFloat, landing: CGRect, limit: Int = 144) -> [Int] {
+        let height = max(1, viewport.height)
+        let direction: CGFloat = velocity < 0 ? -1 : 1
+        func score(_ index: Int) -> CGFloat {
+            let delta = frames[index].midY - viewport.midY
+            let nearby = abs(delta) / height + (delta * direction < 0 ? 1 : 0)
+            let predicted = abs(frames[index].midY - landing.midY) / height + 0.5
+            return min(nearby, predicted)
+        }
+        return Set(candidates).filter { frames.indices.contains($0) }.sorted {
+            let left = score($0), right = score($1)
+            return left == right ? $0 < $1 : left < right
+        }.prefix(max(0, limit)).map(\.self)
     }
 }
 
@@ -327,6 +358,8 @@ final class TimelineSemanticCollectionCell: UICollectionViewCell {
     var nodeID: String?
     private var hostingController: UIHostingController<AnyView>?
     private let selectionBadge = UIImageView()
+    private let presenceBadge = UILabel()
+    private var displayedPresence: TimelineAssetPresence?
     private let headerTitleMaterialView = TimelineHeaderMaterialView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
     private let headerCountMaterialView = TimelineHeaderMaterialView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
     private let headerTitleLabel = UILabel()
@@ -365,6 +398,9 @@ final class TimelineSemanticCollectionCell: UICollectionViewCell {
 
     func setSelection(active: Bool, selected: Bool) {
         selectionBadge.isHidden = !active
+        if !active {
+            presenceBadge.isHidden = true
+        }
         selectionBadge.isUserInteractionEnabled = false
         selectionBadge.image = UIImage(systemName: selected ? "checkmark.circle.fill" : "circle",
                                        withConfiguration: UIImage.SymbolConfiguration(pointSize: 24, weight: .semibold))
@@ -378,6 +414,52 @@ final class TimelineSemanticCollectionCell: UICollectionViewCell {
         contentView.bringSubviewToFront(selectionBadge)
         selectionBadge.frame = CGRect(x: max(0, contentView.bounds.width - 34), y: max(0, contentView.bounds.height - 34), width: 28, height: 28)
         accessibilityValue = active ? L10n.string(selected ? "Selected" : "Not selected") : nil
+    }
+
+    func setPresence(_ presence: TimelineAssetPresence?) {
+        guard presence != displayedPresence || (presence != nil && presenceBadge.isHidden) else { return }
+        displayedPresence = presence
+        guard let presence else { presenceBadge.isHidden = true; return }
+        let title: String, symbol: String, description: String
+        switch presence {
+        case .photos:
+            title = L10n.string("Photos / iCloud"); symbol = "photo.on.rectangle"
+            description = L10n.string("Photos library item, including iCloud optimized items")
+        case .immichUnlinked:
+            title = L10n.string("Immich (unlinked)"); symbol = "server.rack"
+            description = L10n.string("Immich display confirmed; no verified Photos association")
+        case .pending:
+            title = L10n.string("Checking source"); symbol = "questionmark.circle"
+            description = L10n.string("Photo source has not been confirmed")
+        }
+        let attachment = NSTextAttachment()
+        attachment.image = UIImage(systemName: symbol)?.withTintColor(.white, renderingMode: .alwaysOriginal)
+        attachment.bounds = CGRect(x: 0, y: -1, width: 10, height: 10)
+        let text = NSMutableAttributedString(string: "  ")
+        text.append(NSAttributedString(attachment: attachment))
+        text.append(NSAttributedString(string: " " + title + "  "))
+        presenceBadge.attributedText = text
+        presenceBadge.font = .systemFont(ofSize: 10, weight: .semibold)
+        presenceBadge.textColor = .white
+        presenceBadge.backgroundColor = UIColor.black.withAlphaComponent(0.72)
+        presenceBadge.layer.cornerRadius = 5
+        presenceBadge.clipsToBounds = true
+        presenceBadge.isUserInteractionEnabled = false
+        presenceBadge.isHidden = false
+        presenceBadge.accessibilityLabel = description
+        presenceBadge.isAccessibilityElement = true
+        if presenceBadge.superview == nil {
+            contentView.addSubview(presenceBadge)
+        }
+        contentView.bringSubviewToFront(presenceBadge)
+        layoutPresenceBadge()
+    }
+
+    private func layoutPresenceBadge() {
+        guard !presenceBadge.isHidden else { return }
+        let width = min(max(0, contentView.bounds.width - 8), ceil(presenceBadge.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: 18)).width))
+        presenceBadge.frame = CGRect(x: 4, y: 4, width: width, height: 18)
+        contentView.bringSubviewToFront(presenceBadge)
     }
 
     func setHostedContent(_ content: some View, parent: UIViewController,
@@ -511,6 +593,7 @@ final class TimelineSemanticCollectionCell: UICollectionViewCell {
             layoutHeaderLabel(headerCountLabel, materialView: headerCountMaterialView, trailing: true)
         }
         hostingController?.view.frame = contentView.bounds
+        layoutPresenceBadge()
         if !selectionBadge.isHidden {
             contentView.bringSubviewToFront(selectionBadge)
             selectionBadge.frame = CGRect(x: max(0, contentView.bounds.width - 34), y: max(0, contentView.bounds.height - 34), width: 28, height: 28)
@@ -709,7 +792,12 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     private var latestScrollTimestamp: CFTimeInterval?
     private var scrollSampleTimestamp: CFTimeInterval?
     private var scrollVelocity: CGFloat = 0
+    private var scrollLandingY: CGFloat?
+    private var lastPrefetchIDs: [String] = []
     private var lastVisibleIDs = Set<String>()
+    private var selectionPresenceTask: Task<Void, Never>?
+    private var selectionPresenceIDs = Set<String>()
+    private var selectionPresenceOwner: UUID?
     private var gesture: TimelineSemanticZoomGesture?
     private var pinchCentroid = CGPoint.zero
     private var target: TimelineSemanticProjection?
@@ -955,6 +1043,7 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
                 viewerPresentationPending = false
             }
             input = value
+            cancelSelectionPresence()
             collection.isUserInteractionEnabled = false
             collection.accessibilityElementsHidden = true
             cancelLatestScroll()
@@ -1024,6 +1113,10 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
                                   selected: cell.coverAssetID.map(value.selectedAssetIDs.contains) ?? false)
             }
         }
+        if previous?.presenceRevision != value.presenceRevision {
+            selectionPresenceIDs = []
+        }
+        refreshSelectionPresence()
         if previous == nil, pendingRootReturn == nil {
             pendingRootReturn = value.runtime.browsingAnchor
         }
@@ -1586,6 +1679,7 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         }
         cell.setSelection(active: input.assetSelectionActive && !item.isHeader && scale.isAssets,
                           selected: input.selectedAssetIDs.contains(asset.id))
+        cell.setPresence(input.assetSelectionActive && !item.isHeader && scale.isAssets ? input.media.selectionPresence(for: asset) : nil)
         cell.setPresentationVisible(transitionSurface == nil || (isPresentationCrossfading && !item.isHeader))
     }
 
@@ -2514,6 +2608,7 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     func stop() {
+        cancelSelectionPresence()
         sceneGeometryTask?.cancel(); sceneGeometryTask = nil
         preparedSceneGeometry = nil; pendingSceneInput = nil; sceneGeometryKey = nil
         stopStartupPhotoDisplayCheck()
@@ -2606,6 +2701,9 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     func scrollViewWillBeginDragging(_: UIScrollView) {
+        scrollLandingY = nil
+        scrollSampleTimestamp = nil
+        scrollVelocity = 0
         cancelLatestScroll()
         guard input?.isActive == true, gesture == nil, animator == nil else { return }
         #if DEBUG
@@ -2618,6 +2716,14 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         cancelTransitionWarmup()
         olderExpansionRearmOffset = nil
         newerExpansionRearmOffset = nil
+    }
+
+    func scrollViewWillEndDragging(_: UIScrollView, withVelocity _: CGPoint, targetContentOffset: UnsafeMutablePointer<CGPoint>) {
+        scrollLandingY = targetContentOffset.pointee.y
+        // Publish the OS-predicted landing region before deceleration begins.
+        viewportTask?.cancel()
+        viewportTask = nil
+        publishViewport()
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -2678,6 +2784,8 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     func scrollViewDidEndDecelerating(_: UIScrollView) {
+        scrollLandingY = nil
+        scrollVelocity = 0
         #if DEBUG
             scrollPerformanceDiagnostics.stop()
         #endif
@@ -2691,6 +2799,8 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
 
     func scrollViewDidEndDragging(_: UIScrollView, willDecelerate decelerate: Bool) {
         if !decelerate {
+            scrollLandingY = nil
+            scrollVelocity = 0
             #if DEBUG
                 scrollPerformanceDiagnostics.stop()
             #endif
@@ -2729,6 +2839,7 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         #endif
         guard let input, input.isActive, let catalog, let projection, collection != nil,
               gesture == nil, animator == nil, transitionSurface == nil, !isInstalling else { return }
+        refreshSelectionPresence()
         let visibleItems = collection.indexPathsForVisibleItems.compactMap { path -> TimelineSemanticProjection.Item? in
             guard projection.items.indices.contains(path.item) else { return nil }
             let item = projection.items[path.item]
@@ -2749,32 +2860,68 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
         if !collection.isDragging, !collection.isDecelerating {
             scheduleTransitionWarmup()
         }
-        guard ids != lastVisibleIDs || target != lastPublishedTarget || scale != lastPublishedScale else { return }
+        var prefetch: [TimelineAssetSummary] = []
+        if scale.isAssets {
+            let regions = TimelineThumbnailPreheatGeometry.regions(viewport: collection.bounds, velocity: scrollVelocity,
+                                                                   landingY: scrollLandingY, contentHeight: layout.height)
+            let candidates = (layout.intersectingIndices(in: regions.nearby) + layout.intersectingIndices(in: regions.landing)).filter {
+                !projection.items[$0].isHeader && !ids.contains(projection.items[$0].id)
+            }
+            let ordered = TimelineThumbnailPreheatGeometry.orderedIndices(candidates, frames: layout.frames,
+                                                                          viewport: collection.bounds, velocity: scrollVelocity, landing: regions.landing)
+            prefetch = ordered.map { catalog.assets[representativeIndex(projection.items[$0])] }
+            #if DEBUG
+                scrollPerformanceDiagnostics.recordPreheat(prefetchCount: prefetch.count,
+                                                           lookaheadScreens: Double((regions.landing.midY - collection.bounds.midY) / max(1, collection.bounds.height)))
+            #endif
+        }
+        let prefetchIDs = prefetch.map(\.id)
+        guard ids != lastVisibleIDs || target != lastPublishedTarget || scale != lastPublishedScale || prefetchIDs != lastPrefetchIDs else { return }
         lastVisibleIDs = ids
+        lastPrefetchIDs = prefetchIDs
         lastPublishedTarget = target
         lastPublishedScale = scale
-        if scale.isAssets {
-            let bounds = collection.bounds
-            let direction: CGFloat = scrollVelocity < 0 ? -1 : 1
-            let ahead = bounds.offsetBy(dx: 0, dy: direction * bounds.height)
-                .union(bounds.offsetBy(dx: 0, dy: direction * bounds.height * 2))
-            let behind = bounds.offsetBy(dx: 0, dy: -direction * bounds.height)
-            let candidateIndexes = Set(layout.intersectingIndices(in: ahead) + layout.intersectingIndices(in: behind))
-            let nearby = candidateIndexes.map { projection.items[$0] }.filter {
-                !$0.isHeader && !ids.contains($0.id) && ($0.frame.intersects(ahead) || $0.frame.intersects(behind))
-            }.sorted {
-                func distance(_ item: TimelineSemanticProjection.Item) -> CGFloat {
-                    let delta = item.frame.midY - bounds.midY
-                    return abs(delta) + (delta * direction < 0 ? bounds.height * 2 : 0)
-                }
-                return distance($0) < distance($1)
-            }.prefix(144)
-            input.runtime.thumbnailPreheatPlan = .init(newestAssets: [], viewportAssets: assets,
-                                                       prefetchAssets: nearby.map { catalog.assets[representativeIndex($0)] })
-        } else {
-            input.runtime.thumbnailPreheatPlan = nil
-        }
+        input.runtime.thumbnailPreheatPlan = scale.isAssets
+            ? .init(newestAssets: [], viewportAssets: assets, prefetchAssets: prefetch)
+            : nil
         input.visibleAssetsChanged(assets, target, scale)
+    }
+
+    private func cancelSelectionPresence() {
+        selectionPresenceTask?.cancel(); selectionPresenceTask = nil
+        selectionPresenceIDs = []; selectionPresenceOwner = nil
+    }
+
+    private func selectionVisibleAssets() -> [(TimelineSemanticCollectionCell, TimelineAssetSummary)] {
+        guard let catalog, let projection else { return [] }
+        return collection.indexPathsForVisibleItems.compactMap { path in
+            guard projection.items.indices.contains(path.item), !projection.items[path.item].isHeader,
+                  let cell = collection.cellForItem(at: path) as? TimelineSemanticCollectionCell else { return nil }
+            return (cell, catalog.assets[representativeIndex(projection.items[path.item])])
+        }
+    }
+
+    private func refreshSelectionPresence() {
+        guard let input, input.isActive, input.assetSelectionActive, scale.isAssets, collection != nil else {
+            cancelSelectionPresence(); return
+        }
+        let visible = selectionVisibleAssets()
+        for (cell, asset) in visible {
+            cell.setPresence(input.media.selectionPresence(for: asset))
+        }
+        let assets = visible.map(\.1), ids = Set(assets.map(\.id)), owner = input.media.management.generation
+        guard ids != selectionPresenceIDs || owner != selectionPresenceOwner else { return }
+        selectionPresenceIDs = ids; selectionPresenceOwner = owner
+        selectionPresenceTask?.cancel()
+        let media = input.media
+        selectionPresenceTask = Task { @MainActor [weak self] in
+            await media.prepareSelectionPresence(assets)
+            guard !Task.isCancelled, let self, let current = self.input, current.isActive,
+                  current.assetSelectionActive, current.media === media, media.management.generation == owner else { return }
+            for (cell, asset) in selectionVisibleAssets() {
+                cell.setPresence(media.selectionPresence(for: asset))
+            }
+        }
     }
 
     private func scheduleTransitionWarmup() {

@@ -1,5 +1,18 @@
 import SwiftUI
 
+/// Identity presence, independent of whether iCloud has evicted original bytes.
+nonisolated enum TimelineAssetPresence: Equatable, Sendable {
+    case photos, immichUnlinked, pending
+
+    static func classify(ready: Bool, hasPhotosIdentity: Bool, permitsImmichDisplay: Bool) -> Self {
+        guard ready else { return .pending }
+        if hasPhotosIdentity {
+            return .photos
+        }
+        return permitsImmichDisplay ? .immichUnlinked : .pending
+    }
+}
+
 /// Source-thumbnail chrome also used by the viewer's opening surface.
 struct TimelineAssetOverlay: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

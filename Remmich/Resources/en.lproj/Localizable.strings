@@ -1842,3 +1842,11 @@
 "Unable to open collection" = "Unable to open collection";
 
 "Please open the sidebar and try again." = "Please open the sidebar and try again.";
+
+/* Selection source presence */
+"Photos / iCloud" = "Photos / iCloud";
+"Immich (unlinked)" = "Immich (unlinked)";
+"Checking source" = "Checking source";
+"Photos library item, including iCloud optimized items" = "Photos library item, including iCloud optimized items";
+"Immich display confirmed; no verified Photos association" = "Immich display confirmed; no verified Photos association";
+"Photo source has not been confirmed" = "Photo source has not been confirmed";

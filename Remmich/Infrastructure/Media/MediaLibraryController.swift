@@ -229,6 +229,10 @@ final class MediaLibraryController {
     @ObservationIgnored private var viewerMotionCleanup: Task<Void, Never>?
     private var residencyLoadTask: Task<Void, Never>?
     @ObservationIgnored private let thumbnailPreloader = IncrementalThumbnailPreloader<MediaRequestDescriptor>()
+    @ObservationIgnored private var thumbnailPreheatDesired = Set<MediaRequestDescriptor>()
+    @ObservationIgnored private var thumbnailPreheatPending = Set<MediaRequestDescriptor>()
+    @ObservationIgnored private var thumbnailPreheatRetryCounts: [MediaRequestDescriptor: Int] = [:]
+    @ObservationIgnored private var thumbnailPreheatRetryTask: Task<Void, Never>?
     private var lastTimelinePlan = TimelineResidencyPlan.empty
     private var lastTimelineTargetPixels: MediaPixelSize?
     private var residencyScopeGeneration = 0
@@ -1598,8 +1602,11 @@ final class MediaLibraryController {
             guard !Task.isCancelled, let self, residencyPreloadGeneration == generation else { return }
             try? await localMediaMatches.warmDisplaySources(warm, using: management)
         }
-        guard let pipeline, let scope else { thumbnailPreloader.cancelAll(); return }
+        guard let pipeline, let scope else { cancelThumbnailPreloading(); return }
         let keys = Self.preloadAssets(in: plan).map { Self.thumbnailDescriptor(for: $0, targetPixels: targetPixels) }
+        thumbnailPreheatDesired = Set(keys)
+        thumbnailPreheatPending.formIntersection(thumbnailPreheatDesired)
+        thumbnailPreheatRetryCounts = thumbnailPreheatRetryCounts.filter { thumbnailPreheatDesired.contains($0.key) }
         // At most two speculative consumers share the visible pipeline's six loading
         // slots. Nuke coalesces equal current-source requests and raises visible priority.
         thumbnailPreloader.update(keys, operation: { [weak self] descriptor in
@@ -1616,13 +1623,93 @@ final class MediaLibraryController {
                 guard self.scope == scope, self.pipeline === pipeline,
                       residencyScopeGeneration == scopeGeneration else { return false }
                 await residency.retain(response.container, for: descriptor, scopeGeneration: scopeGeneration)
+                #if DEBUG
+                    if thumbnailPreheatRetryCounts[descriptor, default: 0] > 0 {
+                        recordThumbnailRoute("prefetch.recovered.sourcePending", descriptor: descriptor)
+                    }
+                #endif
                 return true
-            } catch { return false }
+            } catch {
+                if Self.isPendingThumbnailSource(error) {
+                    schedulePendingThumbnailRetry(descriptor)
+                }
+                #if DEBUG
+                    let category: String = if Task.isCancelled || error is CancellationError {
+                        "cancelled"
+                    } else if error is LocalPhotoDisplayEvidencePending {
+                        "sourcePending"
+                    } else if let failure = error as? ImagePipeline.Error {
+                        switch failure {
+                        case .cancelled: "cancelled"
+                        case .dataMissingInCache: "cacheMiss"
+                        case let .dataLoadingFailed(underlying):
+                            if underlying is LocalPhotoDisplayEvidencePending {
+                                "sourcePending"
+                            } else if let status = underlying as? DataLoader.Error, case let .statusCodeUnacceptable(code) = status {
+                                (500 ... 599).contains(code) ? "http5xx" : "httpOther"
+                            } else {
+                                "sourceOrTransport"
+                            }
+                        default: "pipelineOther"
+                        }
+                    } else {
+                        "contextOrSource"
+                    }
+                    recordThumbnailRoute("prefetch.failure." + category, descriptor: descriptor)
+                #endif
+                return false
+            }
         }, changed: { [weak self] in
             #if DEBUG
                 self?.scheduleThumbnailRouteSave()
             #endif
         })
+    }
+
+    private nonisolated static func isPendingThumbnailSource(_ error: any Error) -> Bool {
+        let evidence = (error as? LocalPhotoDisplayEvidencePending)
+            ?? ((error as? ImagePipeline.Error)?.dataLoadingError as? LocalPhotoDisplayEvidencePending)
+        return evidence == .photoSourceNotConfirmed
+    }
+
+    private func schedulePendingThumbnailRetry(_ descriptor: MediaRequestDescriptor) {
+        guard thumbnailPreheatDesired.contains(descriptor), thumbnailPreheatRetryCounts[descriptor, default: 0] < 2 else { return }
+        thumbnailPreheatRetryCounts[descriptor, default: 0] += 1
+        thumbnailPreheatPending.insert(descriptor)
+        guard thumbnailPreheatRetryTask == nil else { return }
+        thumbnailPreheatRetryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            thumbnailPreheatRetryTask = nil
+            let keys = thumbnailPreheatPending.intersection(thumbnailPreheatDesired)
+            thumbnailPreheatPending.removeAll()
+            thumbnailPreloader.retryFailures(keys)
+        }
+    }
+
+    private func cancelThumbnailPreloading() {
+        thumbnailPreheatRetryTask?.cancel()
+        thumbnailPreheatRetryTask = nil
+        thumbnailPreheatPending.removeAll()
+        thumbnailPreheatRetryCounts.removeAll()
+        thumbnailPreheatDesired.removeAll()
+        thumbnailPreloader.cancelAll()
+    }
+
+    func selectionPresence(for asset: TimelineAssetSummary) -> TimelineAssetPresence {
+        if let savedPhotosLibrary, savedPhotosLibrary.item(timelineID: asset.id) != nil {
+            return .photos
+        }
+        return .classify(ready: scope != nil && localMediaMatches.enabled && localMediaMatches.sourcePolicyReady,
+                         hasPhotosIdentity: localMediaMatches.hasLocalPhotoIdentity(assetID: asset.id, revision: asset.thumbnailRevision),
+                         permitsImmichDisplay: localMediaMatches.permitsImmichFallback(assetID: asset.id, revision: asset.thumbnailRevision))
+    }
+
+    /// Read only persisted identity facts for visible cells. No original, upload or full scan.
+    func prepareSelectionPresence(_ assets: [TimelineAssetSummary]) async {
+        let descriptors = Self.sourceWarmupAssets(in: .init(newestAssets: [], viewportAssets: assets, prefetchAssets: []))
+            .map { Self.thumbnailDescriptor(for: $0, targetPixels: .init(width: 128, height: 128)) }
+        try? await localMediaMatches.warmDisplaySources(descriptors, using: management)
     }
 
     func retainTimelineThumbnail(
@@ -1830,7 +1917,7 @@ final class MediaLibraryController {
     }
 
     func handleMemoryPressure() {
-        thumbnailPreloader.cancelAll()
+        cancelThumbnailPreloading()
         Self.logger.notice("Memory warning received; purging decoded media caches")
         pipeline?.cache.removeAll(caches: .memory)
         prefetcher?.stopPrefetching()
@@ -1841,7 +1928,7 @@ final class MediaLibraryController {
     }
 
     func handleBackgroundTransition() {
-        thumbnailPreloader.cancelAll()
+        cancelThumbnailPreloading()
         localMediaMatches.suspendFullLibraryMatching()
         localMediaMatches.pauseCompletedAssociationRecovery()
         photoBackups.automaticConditionsChanged(using: management, scope: scope, active: false)
@@ -1864,7 +1951,7 @@ final class MediaLibraryController {
     }
 
     func clearAll() {
-        thumbnailPreloader.cancelAll()
+        cancelThumbnailPreloading()
         localPhotoFallbackPipeline?.invalidate()
         localPhotoFallbackPipeline = nil; localPhotoFallbackOwner = nil
         management.configure(session: nil, endpoint: nil)
@@ -2087,7 +2174,7 @@ final class MediaLibraryController {
         in plan: TimelineResidencyPlan
     ) -> [TimelineAssetSummary] {
         var seen = Set<String>()
-        return (plan.prefetchAssets + plan.viewportAssets + plan.newestAssets)
+        return (plan.viewportAssets + plan.prefetchAssets + plan.newestAssets)
             .filter { seen.insert($0.id).inserted }
             .prefix(144)
             .map(\.self)
