@@ -687,6 +687,9 @@ final class VideoPlaybackSession {
             toleranceAfter: .zero
         )
         guard !isClosed, sequence == seekSequence else { return }
+        if isPanorama {
+            panoramaVideoOutput?.requestNotificationOfMediaDataChange(withAdvanceInterval: 0)
+        }
         bufferingSeekTarget = nil
         updateTimelineState(currentSeconds: player.currentTime().seconds, generation: generation)
         savedPosition = max(0, seconds)
