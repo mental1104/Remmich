@@ -4,7 +4,7 @@ import Foundation
 /// 热循环只读一项/写一项；扫描及界面冷快照不进入这个接口，避免每个检查点遍历完整历史。
 nonisolated protocol PhotoBackupWorkStoring: Sendable {
     /// scope为已认证账号；返回按扫描顺序排列的下一项，不隐式claim或恢复暂停项。
-    func saveDownloadBinding(_ binding: MediaDownloadBinding, scope: MediaAccountScope) async throws
+    func persistDownloadedCopyBinding(_ binding: MediaDownloadBinding, scope: MediaAccountScope) async throws
     func nextQueuedPhotoBackup(scope: MediaAccountScope) async throws -> PhotoBackupJob?
     /// job必须已经由显式扫描创建，成功落盘后才能进行下一外部副作用。
     func savePhotoBackupJob(_ job: PhotoBackupJob, scope: MediaAccountScope) async throws
@@ -12,10 +12,14 @@ nonisolated protocol PhotoBackupWorkStoring: Sendable {
     func pausePhotoBackupWork(scope: MediaAccountScope) async throws
 }
 
-extension SQLiteLibraryIndexStore: PhotoBackupWorkStoring {}
+extension SQLiteLibraryIndexStore: PhotoBackupWorkStoring {
+    func persistDownloadedCopyBinding(_ binding: MediaDownloadBinding, scope: MediaAccountScope) async throws {
+        try saveDownloadBinding(binding, scope: scope)
+    }
+}
 
 extension PhotoBackupWorkStoring {
-    func saveDownloadBinding(_: MediaDownloadBinding, scope _: MediaAccountScope) async throws {
+    func persistDownloadedCopyBinding(_: MediaDownloadBinding, scope _: MediaAccountScope) async throws {
         throw LibraryWriteError.unavailable
     }
 }
@@ -137,7 +141,7 @@ nonisolated struct PhotoBackupRunResult: Sendable {
                             observedOrigin.metadata = preflight?.uploadMetadata[job.source]
                             let binding = MediaDownloadBinding(origin: observedOrigin, photosID: job.source.localID, modifiedAt: job.source.modifiedAt,
                                                                kind: job.source.kind == .video ? "video" : job.source.kind == .livePhoto ? "livePhoto" : "image", cloudPublished: false)
-                            try await store.saveDownloadBinding(binding, scope: scope)
+                            try await store.persistDownloadedCopyBinding(binding, scope: scope)
                             try checkContext(validateContext)
                             downloadedMatch(binding)
                             try job.confirmDownloadedCopyMatch()

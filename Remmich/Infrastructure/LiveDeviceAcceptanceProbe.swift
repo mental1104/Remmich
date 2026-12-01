@@ -309,10 +309,27 @@
                     let wanted = Set(input.assetIDs.map { $0.uuidString.lowercased() })
                     let snapshot = try await SQLiteLibraryIndexStore().snapshot(scope: scope)
                     let records = snapshot?.assets.filter { wanted.contains($0.id.lowercased()) } ?? []
-                    guard records.count == wanted.count else { throw CancellationError() }
+                    let downloadedSource = ProcessInfo.processInfo.arguments.contains("-remmich-cohort-downloaded-source")
+                        || ProcessInfo.processInfo.arguments.contains("-remmich-cohort-verify-download")
+                    let descriptors: [MediaRequestDescriptor]
+                    if downloadedSource {
+                        for _ in 0 ..< 50 where !media.exports.ready {
+                            try await Task.sleep(for: .milliseconds(100))
+                        }
+                        let bindings = input.assetIDs.compactMap { media.exports.binding(for: $0) }
+                        guard bindings.count == wanted.count else { throw LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed }
+                        descriptors = bindings.map { .init(assetID: $0.origin.assetID.uuidString.lowercased(), updatedAt: $0.origin.remoteRevision,
+                                                           derivative: .thumbnail, targetPixels: .init(width: 256, height: 256)) }
+                        observations["photos"] = bindings.count { !$0.origin.video }
+                        observations["videos"] = bindings.count { $0.origin.video }
+                        observations["locatedFromPersistentDownloadBinding"] = true
+                    } else {
+                        guard records.count == wanted.count else { throw CancellationError() }
+                        descriptors = records.map { .init(assetID: $0.id, updatedAt: $0.updatedAt, derivative: .thumbnail, targetPixels: .init(width: 256, height: 256)) }
+                        observations["photos"] = records.count { $0.kind == .image }
+                        observations["videos"] = records.count { $0.kind == .video }
+                    }
                     observations["expected"] = wanted.count
-                    observations["photos"] = records.count { $0.kind == .image }
-                    observations["videos"] = records.count { $0.kind == .video }
                     let cacheOnly = ProcessInfo.processInfo.arguments.contains("-remmich-cohort-cache-only")
                     observations["imageNetworkAllowed"] = !cacheOnly
                     let originalBefore = media.probeGridOriginalReadCount
@@ -320,11 +337,9 @@
                         try await Task.sleep(for: .milliseconds(200))
                     }
                     var warm = 0, cold = 0, photos = 0, server = 0
-                    for (index, record) in records.enumerated() {
+                    for (index, descriptor) in descriptors.enumerated() {
                         try Task.checkCancellation()
                         guard !finished, media.scope == scope, let pipeline = media.pipeline else { throw CancellationError() }
-                        let descriptor = MediaRequestDescriptor(assetID: record.id, updatedAt: record.updatedAt,
-                                                                derivative: .thumbnail, targetPixels: .init(width: 256, height: 256))
                         if !cacheOnly, let request = media.imageRequest(for: descriptor) {
                             if let response = try? await pipeline.imageTask(with: request).response, response.image.size.width > 0 {
                                 warm += 1
@@ -348,11 +363,22 @@
                         }
                     }
                     observations["gridOriginalReaderCalls"] = media.probeGridOriginalReadCount - originalBefore
+                    var downloadPassed = true
+                    if ProcessInfo.processInfo.arguments.contains("-remmich-cohort-verify-download") {
+                        observations["backupVerificationUsesTemporaryQueue"] = true
+                        observations["backupVerificationUploadPortRejectsAllWrites"] = true
+                        observations["cloudIDWithheldForBackupRaceCheck"] = true
+                        let checks = try await DownloadedCopyDeviceCheck.run(media: media, assetIDs: input.assetIDs)
+                        observations["downloadChecks"] = checks
+                        downloadPassed = !checks.isEmpty && checks.values.allSatisfy(\.self)
+                    }
                     observations["coldReadUsesIndependentCache"] = true
                     observations["coldReadCanLoadMissingImages"] = false
-                    completeAfterLayout(passed: cold == records.count && media.probeGridOriginalReadCount == originalBefore)
+                    completeAfterLayout(passed: downloadPassed && cold == descriptors.count && media.probeGridOriginalReadCount == originalBefore)
                 } catch {
                     observations["failure"] = "cohortIdentityOrCacheCheckFailed"
+                    observations["failureDomain"] = (error as NSError).domain
+                    observations["failureCode"] = (error as NSError).code
                     finish(passed: false)
                 }
             }

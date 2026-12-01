@@ -93,6 +93,10 @@
                 } catch { checks["mismatchedBindingRejectsReceipt"] = true }
                 checks["failedReceiptTransactionPreservesQueue"] = try await store.loadMediaExports(scope: scope).receipts.isEmpty
                 try await store.recordMediaReceipt(receipt, jobID: job.id, filename: "preview.jpg", scope: scope, downloadBinding: binding)
+                // This concrete actor call must resolve to SQLite, not an async protocol default.
+                // The Worker exercises a protocol existential separately below.
+                try await store.saveDownloadBinding(binding, scope: scope)
+                checks["concreteActorBindingWriteUsesSQLite"] = try await store.downloadBindings(scope: scope) == [binding]
                 let cold = SQLiteLibraryIndexStore(databaseURL: root.appendingPathComponent("catalog.sqlite"))
                 let restored = try await cold.downloadBindings(scope: scope)
                 checks["coldBindingAvailableBeforeCloudID"] = restored == [binding] && restored.first?.identity?.localIdentifier == receipt.photosID
