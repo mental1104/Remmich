@@ -4,6 +4,26 @@ import Testing
 @testable import Remmich
 
 struct AuthenticatedVideoStreamSourceTests {
+    @Test(arguments: ["empty", "timeout", "drip", "valid", "no-map", "external-map", "oversize", "mp4"])
+    func legacyClassificationDoesNotPreflightAnotherSession(_ mode: String) async throws {
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [HLSInitializationFixtureProtocol.self]
+        let url = try #require(URL(string: "https://hls-init-fixture.invalid/api/assets/\(mode)/video/playback"))
+        let configuration = AuthenticatedVideoStreamConfiguration(assetID: mode, url: url, authorization: "Bearer fixture")
+        // 兼容入口只分类响应，不为预热另建 HLS 会话或读取初始化分片。
+        let asset = try await AuthenticatedVideoStreamSource.nativeHLSAssetIfNeeded(configuration: configuration, sessionConfiguration: session)
+        #expect((asset == nil) == (mode == "mp4"))
+    }
+
+    @Test func initializationProbesCannotEscapeTheAssetOrOrigin() throws {
+        let base = try #require(URL(string: "https://media.example/api/assets/id/video/playback"))
+        let configuration = AuthenticatedVideoStreamConfiguration(assetID: "id", url: base, authorization: "Bearer fixture")
+        #expect(AuthenticatedVideoStreamSource.scopedHLSURL("stream/init.mp4", relativeTo: base, configuration: configuration) != nil)
+        for bad in ["https://other.example/api/assets/id/init.mp4", "../../../admin", "https://user:pass@media.example/api/assets/id/init.mp4", "../../other/init.mp4"] {
+            #expect(AuthenticatedVideoStreamSource.scopedHLSURL(bad, relativeTo: base, configuration: configuration) == nil)
+        }
+    }
+
     @Test func playlistResponsesUseNativeHLSInsteadOfProgressiveByteLoading() {
         for mime in ["application/vnd.apple.mpegurl", "APPLICATION/X-MPEGURL; charset=utf-8", "audio/mpegurl", "audio/x-mpegurl"] {
             #expect(AuthenticatedVideoStreamSource.isHLS(mimeType: mime))
@@ -120,7 +140,7 @@ struct AuthenticatedVideoStreamSourceTests {
         policy.update(duration: 100, ahead: 9)
         #expect(policy.chunkBytes(contentLength: 20_000_000) == 200_000)
         policy.update(duration: .nan, ahead: 0)
-        #expect(policy.chunkBytes(contentLength: 20_000_000) == 65536)
+        #expect(policy.chunkBytes(contentLength: 20_000_000) == 262_144)
         policy.update(duration: 1, ahead: 0)
         #expect(policy.chunkBytes(contentLength: Int64.max) == 2_097_152)
     }
@@ -129,6 +149,19 @@ struct AuthenticatedVideoStreamSourceTests {
         var policy = VideoStreamBufferPolicy()
         policy.update(duration: 1000, ahead: 0)
         #expect(policy.chunkBytes(contentLength: 10000) == 20)
+    }
+
+    @Test func rangePumpDoesNotDelayStarvingPlaybackAndStillThrottlesBufferedPlayback() {
+        var policy = VideoStreamBufferPolicy()
+        #expect(policy.pumpDelayMilliseconds == 0)
+        policy.update(duration: 180, ahead: 1)
+        #expect(policy.pumpDelayMilliseconds == 0 && !policy.isThrottled)
+        policy.update(duration: 180, ahead: 8)
+        #expect(policy.pumpDelayMilliseconds == 20 && !policy.isThrottled)
+        policy.update(duration: 180, ahead: 10)
+        #expect(policy.isThrottled)
+        policy.update(duration: 180, ahead: 4)
+        #expect(policy.pumpDelayMilliseconds == 0 && !policy.isThrottled)
     }
 
     @Test(arguments: ["video-fast-start", "video-tail-moov"])
@@ -204,6 +237,78 @@ struct AuthenticatedVideoStreamSourceTests {
                 requestsToEnd: false
             )
         }
+    }
+}
+
+private final nonisolated class HLSInitializationFixtureProtocol: URLProtocol, @unchecked Sendable {
+    private let stopLock = NSLock()
+    private var stopped = false
+
+    private func drip() {
+        guard stopLock.withLock({ !stopped }) else { return }
+        client?.urlProtocol(self, didLoad: Data("#padding\n".utf8))
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.drip() }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "hls-init-fixture.invalid"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url, request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture" else {
+            client?.urlProtocol(self, didFailWithError: URLError(.userAuthenticationRequired)); return
+        }
+        let mode = url.pathComponents[3]
+        if mode == "timeout", request.value(forHTTPHeaderField: "Range") == nil {
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut)); return
+        }
+        if mode == "drip", request.value(forHTTPHeaderField: "Range") == nil {
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                           headerFields: ["Content-Type": "application/vnd.apple.mpegurl"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data("#EXTM3U\n".utf8))
+            drip()
+            return
+        }
+        let body: Data
+        let mime: String
+        if url.lastPathComponent == "init.mp4" {
+            guard request.value(forHTTPHeaderField: "Range") == "bytes=0-1" else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse)); return
+            }
+            body = mode == "empty" ? Data() : Data([0, 1]); mime = "video/mp4"
+        } else if mode == "mp4" {
+            body = Data([0, 1]); mime = "video/mp4"
+        } else {
+            mime = "application/vnd.apple.mpegurl"
+            let playlist = if mode == "oversize" {
+                "#EXTM3U\n" + String(repeating: "#padding\n", count: 33000)
+            } else if mode == "no-map" {
+                "#EXTM3U\n#EXTINF:2,\nsegment.ts\n#EXT-X-ENDLIST\n"
+            } else if mode == "external-map" {
+                "#EXTM3U\n#EXT-X-MAP:URI=\"https://elsewhere.invalid/init.mp4\"\n"
+            } else if url.lastPathComponent == "playback" {
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100000\nstream/main.m3u8\n"
+            } else {
+                "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\nsegment.m4s\n#EXT-X-ENDLIST\n"
+            }
+            body = Data(playlist.utf8)
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": mime, "Content-Length": String(body.count)])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !body.isEmpty {
+            client?.urlProtocol(self, didLoad: body)
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {
+        stopLock.withLock { stopped = true }
     }
 }
 

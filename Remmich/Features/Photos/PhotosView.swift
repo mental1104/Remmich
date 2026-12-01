@@ -854,6 +854,16 @@ struct PhotosView: View {
                         probe.startMetadataSelfcheck()
                     } else if probe.scenario == .cohort, tabDestination == .photos {
                         probe.startCohort(media: media)
+                    } else if probe.scenario == .video, probe.wantsVideoBatch, tabDestination == .videos {
+                        probe.startVideoBatch(media: media, open: { asset in
+                            presentViewer(AssetViewerRoute(selectedAsset: asset, initialAssets: [asset],
+                                                           origin: .timeline(bucketID: semanticBucketID(for: asset), contentName: contentName)))
+                        }, close: {
+                            if let id = viewerPresentationID {
+                                viewerPresentations?.finish(id: id)
+                            }
+                            closeViewer()
+                        })
                     } else if probe.scenario == .video, probe.wantsServerOnlyVideo, tabDestination == .videos {
                         if let asset = await probe.serverOnlyVideoCandidate(media: media), probe.claimNavigation(.video) {
                             presentViewer(AssetViewerRoute(selectedAsset: asset, initialAssets: [asset],

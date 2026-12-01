@@ -59,6 +59,15 @@ final class MediaLibraryController {
     @ObservationIgnored private let localLivePhotoRemote: (any LocalMediaMatchingReading)?
     @ObservationIgnored private var mediaReadOrigins: [MediaReadOriginKey: MediaReadOriginBox] = [:]
     @ObservationIgnored private var mediaReadOriginClock: UInt64 = 0
+    @ObservationIgnored private var hlsCapability: (owner: UUID, endpoint: URL, enabled: Bool, expires: Date)?
+    private struct HLSFallbackKey: Hashable {
+        let assetID: String
+        let revision: Date
+        let owner: UUID
+        let endpoint: URL
+    }
+
+    @ObservationIgnored private var hlsFallbackUntil: [HLSFallbackKey: Date] = [:]
     #if DEBUG
         @ObservationIgnored private var thumbnailRouteCounts: [String: Int] = [:]
         @ObservationIgnored private var mediaRequestFactoryCounts: [String: Int] = [:]
@@ -1662,6 +1671,32 @@ final class MediaLibraryController {
         return Self.mediaURL(for: descriptor, apiURL: activeAPIURL)
     }
 
+    /// 查询账号/地址绑定的能力，构造本次打开的单会话 HLS URL；旧服务端返回 nil。
+    /// - Parameters: assetID 为资产 UUID；playbackID 在同一详情重试前保持稳定。
+    /// - Returns: 不触发转码的配置；网络/鉴权故障抛出，不自动转读原片。
+    func forkHLSPlayback(assetID: String, playbackID: UUID) async throws -> ForkHLSPlayback? {
+        guard let session, let endpoint = activeAPIURL, let scope, UUID(uuidString: assetID) != nil else {
+            throw AuthenticatedVideoStreamError.invalidRequest
+        }
+        let owner = management.generation
+        let enabled: Bool
+        if let cached = hlsCapability, cached.owner == owner, cached.endpoint == endpoint, cached.expires > Date() {
+            enabled = cached.enabled
+        } else {
+            enabled = try await ForkHLSPlayback.supported(baseURL: endpoint, authorization: "Bearer \(session.accessToken)")
+            try validateLocalMediaContext(scope: scope, accountGeneration: owner)
+            guard activeAPIURL == endpoint else { throw CancellationError() }
+            hlsCapability = (owner, endpoint, enabled, Date().addingTimeInterval(60))
+        }
+        try Task.checkCancellation()
+        try validateLocalMediaContext(scope: scope, accountGeneration: owner)
+        guard activeAPIURL == endpoint else { throw CancellationError() }
+        guard enabled else { return nil }
+        return ForkHLSPlayback(stream: .init(assetID: assetID,
+                                             url: endpoint.appending(path: "fork/video-playback/\(assetID)/\(playbackID.uuidString.lowercased())/main.m3u8"),
+                                             authorization: "Bearer \(session.accessToken)"), assetRoot: endpoint.appending(path: "assets/\(assetID)"))
+    }
+
     func videoStreamConfiguration(
         assetID: String,
         original: Bool = false
@@ -1676,6 +1711,24 @@ final class MediaLibraryController {
             url: url,
             authorization: "Bearer \(session.accessToken)"
         )
+    }
+
+    /// Short account/endpoint/version-bound transport hint; Photos selection still runs first.
+    func prefersOriginalVideoTransport(assetID: String, revision: Date) -> Bool {
+        guard scope != nil, let endpoint = activeAPIURL else { return false }
+        let key = HLSFallbackKey(assetID: assetID, revision: revision, owner: management.generation, endpoint: endpoint)
+        return hlsFallbackUntil[key].map { $0 > Date() } ?? false
+    }
+
+    func deferHLSVideoTransport(assetID: String, revision: Date) {
+        guard scope != nil, let endpoint = activeAPIURL else { return }
+        let now = Date()
+        hlsFallbackUntil = hlsFallbackUntil.filter { $0.value > now }
+        if hlsFallbackUntil.count >= 64, let oldest = hlsFallbackUntil.min(by: { $0.value < $1.value })?.key {
+            hlsFallbackUntil[oldest] = nil
+        }
+        let key = HLSFallbackKey(assetID: assetID, revision: revision, owner: management.generation, endpoint: endpoint)
+        hlsFallbackUntil[key] = now.addingTimeInterval(120)
     }
 
     func livePhotoPlayerItem(assetID: String) async throws -> AVPlayerItem {

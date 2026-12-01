@@ -577,6 +577,21 @@
             }
         }
 
+        var wantsVideoBatch: Bool {
+            ProcessInfo.processInfo.arguments.contains("-remmich-video-batch")
+        }
+
+        private var videoBatch: VideoCohortAcceptance?
+
+        /// 只在显式视频批次启动时复用普通详情处理器，不改变任何播放读源或账号配置。
+        func startVideoBatch(media: MediaLibraryController, open: @escaping (TimelineAssetSummary) -> Void, close: @escaping () -> Void) {
+            guard wantsVideoBatch, claimNavigation(.video) else { return }
+            timeout?.cancel()
+            let batch = VideoCohortAcceptance(run: run)
+            videoBatch = batch
+            batch.start(media: media, open: open, close: close) { [weak self] passed in self?.finish(passed: passed) }
+        }
+
         var wantsServerOnlyVideo: Bool {
             ProcessInfo.processInfo.arguments.contains("-remmich-server-only-video")
         }
@@ -588,7 +603,8 @@
                 try? await Task.sleep(for: .milliseconds(200))
             }
             guard let snapshot = try? await SQLiteLibraryIndexStore().snapshot(scope: scope) else { return nil }
-            let candidates = snapshot.assets.filter { $0.kind == .video && (1000 ... 20000).contains($0.durationMilliseconds ?? 0)
+            let durationBounds = ProcessInfo.processInfo.arguments.contains("-remmich-video-long") ? 120_000 ... 600_000 : 1000 ... 20000
+            let candidates = snapshot.assets.filter { $0.kind == .video && durationBounds.contains($0.durationMilliseconds ?? 0)
                 && !media.localMediaMatches.hasLocalPhotoIdentity(assetID: $0.id, revision: $0.updatedAt)
             }
             .sorted { ($0.durationMilliseconds ?? 0) < ($1.durationMilliseconds ?? 0) }
@@ -597,6 +613,12 @@
                 _ = try? await media.localMediaMatches.resolveDisplayAssociation(assetID: asset.id, revision: asset.updatedAt, using: media.management)
                 if media.localMediaMatches.permitsImmichFallback(assetID: asset.id, revision: asset.updatedAt) {
                     observations["serverOnlyVideoRequested"] = true
+                    // Explicit Debug acceptance only: exercise the ordinary original recovery
+                    // transport after the same live account/Photos source gate has passed.
+                    if ProcessInfo.processInfo.arguments.contains("-remmich-video-original") {
+                        media.deferHLSVideoTransport(assetID: asset.id, revision: asset.updatedAt)
+                        observations["originalTransportRequested"] = true
+                    }
                     return asset.timelineAssetSummary
                 }
             }
@@ -663,11 +685,13 @@
         func videoSourceSelected(_ origin: MediaReadOrigin) {
             guard scenario == .video, !finished else { return }
             observations["videoSource"] = origin == .devicePhotos ? "PhotoKit" : "ImmichOrCache"
+            VideoCohortAcceptance.current?.source(origin == .devicePhotos ? "PhotoKit" : "ImmichOrCache")
         }
 
         func videoTransportSelected(_ transport: String) {
             guard scenario == .video, !finished else { return }
             observations["videoTransport"] = transport
+            VideoCohortAcceptance.current?.transport(transport)
         }
 
         func videoSourceGate(_ values: [String: Bool]) {
@@ -700,6 +724,9 @@
             maximumVideoPosition = max(maximumVideoPosition, position.isFinite ? position : 0)
             observations["videoDurationSeconds"] = duration.isFinite ? duration : 0
             observations["videoFailed"] = failed
+            if wantsVideoBatch {
+                return
+            }
             if failed {
                 completeAfterLayout(passed: false)
             } else {
@@ -708,6 +735,7 @@
         }
 
         private func evaluateVideo() {
+            guard !wantsVideoBatch else { return }
             observations["firstFrameReadyForDisplay"] = readyForVideoDisplay
             observations["maximumPlaybackPositionSeconds"] = maximumVideoPosition
             observations["manualOriginalAction"] = false

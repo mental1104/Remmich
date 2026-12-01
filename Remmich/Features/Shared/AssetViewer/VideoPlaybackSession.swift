@@ -114,6 +114,9 @@ final class VideoPlaybackSession {
     private var preparationScope: MediaAccountScope?
     private var preparationAccountGeneration = UUID()
     private var selectedNativeHLS = false
+    private var forkPlayback: ForkHLSPlayback?
+    private var playbackOpenID = UUID()
+    private var hlsStartupCapReleased = false
     private var attemptedOriginalRecovery = false
     private var audioActivationTask: Task<Void, Never>?
     private var intendedPlayback = true
@@ -183,8 +186,19 @@ final class VideoPlaybackSession {
     }
 
     func prepare(using media: MediaLibraryController, autoplay: Bool = true) async {
-        attemptedOriginalRecovery = false
-        await prepareItem(using: media, autoplay: autoplay, originalTransport: false)
+        playbackOpenID = UUID()
+        var originalTransport = false
+        #if DEBUG
+            // 原片仅由显式、带 UUID 的验收选择；生产 HLS 超时不能切到高码率原片。
+            if LiveDeviceAcceptanceProbe.current != nil, ProcessInfo.processInfo.arguments.contains("-remmich-video-original") {
+                originalTransport = revision.map { media.prefersOriginalVideoTransport(assetID: assetID, revision: $0) } ?? false
+            }
+        #endif
+        attemptedOriginalRecovery = originalTransport
+        #if DEBUG
+            playbackDiagnostics = autoplay ? VideoPreparationDiagnostics() : nil
+        #endif
+        await prepareItem(using: media, autoplay: autoplay, originalTransport: originalTransport)
     }
 
     private func prepareItem(using media: MediaLibraryController, autoplay: Bool, originalTransport: Bool) async {
@@ -197,7 +211,7 @@ final class VideoPlaybackSession {
         preparationAccountGeneration = media.management.generation
         phase = .preparing
         #if DEBUG
-            playbackDiagnostics = autoplay ? VideoPreparationDiagnostics() : nil
+            playbackDiagnostics?.mark(originalTransport ? "originalAttemptStarted" : "preferredAttemptStarted")
         #endif
         intendedPlayback = autoplay
         resumesPreparationAfterSuspension = false
@@ -222,7 +236,7 @@ final class VideoPlaybackSession {
             try Task.checkCancellation()
             guard accepts(generation: preparationGeneration) else { return }
             #if DEBUG
-                playbackDiagnostics?.mark("sourceResolved")
+                playbackDiagnostics?.mark(originalTransport ? "originalSourceResolved" : "sourceResolved")
             #endif
             let item: AVPlayerItem
             if let local {
@@ -230,11 +244,30 @@ final class VideoPlaybackSession {
             } else {
                 try Task.checkCancellation()
                 let configuration = try media.videoStreamConfiguration(assetID: assetID, original: originalTransport)
-                if !originalTransport, let hls = try await AuthenticatedVideoStreamSource.nativeHLSAssetIfNeeded(configuration: configuration) {
+                let reusable = originalTransport ? nil : try await media.forkHLSPlayback(assetID: assetID, playbackID: playbackOpenID)
+                try Task.checkCancellation()
+                guard accepts(generation: preparationGeneration), media.scope == preparationScope,
+                      media.management.generation == preparationAccountGeneration else { throw CancellationError() }
+                if let revision, !media.localMediaMatches.permitsImmichFallback(assetID: assetID, revision: revision) {
+                    throw LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed
+                }
+                let hls: AVURLAsset? = if let reusable {
+                    try reusable.asset()
+                } else {
+                    originalTransport ? nil : try await AuthenticatedVideoStreamSource.nativeHLSAssetIfNeeded(configuration: configuration)
+                }
+                forkPlayback = reusable
+                if originalTransport {
+                    item = try AVPlayerItem(asset: AuthenticatedVideoStreamSource.nativeOriginalAsset(configuration: configuration))
+                    #if DEBUG
+                        LiveDeviceAcceptanceProbe.current?.videoTransportSelected("nativeAuthenticatedOriginal")
+                    #endif
+                } else if let hls {
                     item = AVPlayerItem(asset: hls)
                     selectedNativeHLS = true
                     #if DEBUG
-                        LiveDeviceAcceptanceProbe.current?.videoTransportSelected("nativeAuthenticatedHLS")
+                        playbackDiagnostics?.mark(reusable == nil ? "legacyNativeHLS" : "singleSessionNativeHLS")
+                        LiveDeviceAcceptanceProbe.current?.videoTransportSelected(reusable == nil ? "nativeAuthenticatedHLS" : "singleSessionNativeHLS")
                     #endif
                 } else {
                     let source = try AuthenticatedVideoStreamSource(
@@ -267,11 +300,15 @@ final class VideoPlaybackSession {
             #endif
             applyNowPlayingMetadata(to: item)
             item.preferredForwardBufferDuration = 10
+            hlsStartupCapReleased = false
+            if selectedNativeHLS {
+                item.preferredPeakBitRate = 1_500_000
+            }
             playerItem = item
             installObservers(for: item, generation: preparationGeneration)
             player.replaceCurrentItem(with: item)
             #if DEBUG
-                playbackDiagnostics?.mark("itemInstalled", origin: selectedOrigin.rawValue)
+                playbackDiagnostics?.mark(originalTransport ? "originalItemInstalled" : "itemInstalled", origin: selectedOrigin.rawValue)
             #endif
             installPeriodicTimeObserver(generation: preparationGeneration)
             metadataTask = Task { @MainActor [weak self] in
@@ -732,8 +769,24 @@ final class VideoPlaybackSession {
     private func updateTimelineState(currentSeconds: Double, generation: Int) {
         guard accepts(generation: generation), let playerItem else { return }
         let position = currentSeconds.isFinite ? max(0, currentSeconds) : 0
+        #if DEBUG
+            if position >= 0.1 {
+                playbackDiagnostics?.mark("playbackAdvanced")
+            }
+        #endif
+        // 稳定起播后撤销初始低码率上限，继续由 AVFoundation 根据实际吞吐升降档。
+        if selectedNativeHLS, !hlsStartupCapReleased, position >= 8,
+           Self.bufferedSecondsAhead(timeRanges: playerItem.loadedTimeRanges, currentSeconds: position) >= 5
+        {
+            hlsStartupCapReleased = true
+            playerItem.preferredPeakBitRate = 0
+        }
         let duration = playerItem.duration.seconds
         let resolvedDuration = duration.isFinite ? max(0, duration) : 0
+        #if DEBUG
+            playbackDiagnostics?.samplePlayback(position: position, duration: resolvedDuration,
+                                                bufferedAhead: Self.bufferedSecondsAhead(timeRanges: playerItem.loadedTimeRanges, currentSeconds: position))
+        #endif
         streamSource?.updateBuffering(
             duration: resolvedDuration,
             secondsAhead: Self.bufferedSecondsAhead(
@@ -830,9 +883,6 @@ final class VideoPlaybackSession {
                 }
             }
         #endif
-        if recoverNativeHLSTransport(error, generation: generation) {
-            return
-        }
         guard let failure = Self.normalizedFailure(for: error) else { return }
         fail(failure, generation: generation)
     }
@@ -848,17 +898,18 @@ final class VideoPlaybackSession {
         firstFrameWatchdog = nil
     }
 
-    /// HLS可以既不报错也不出画面；八秒后仅为仍停在起点、未显示首帧的远端项目尝试一次原有字节流回退。
+    /// 为服务端冷转码保留三十秒首帧窗口；超时显示可重试状态，不自动改读原片。
     private func watchNativeHLSFirstFrame(generation expected: Int) {
         firstFrameWatchdog?.cancel()
         firstFrameWatchdog = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
             guard let self, accepts(generation: expected), phase != .suspended, phase != .paused || endedBeforeFirstFrame,
                   !phase.isFailed, Self.canRecoverHLSStartupStall(position: timelineState.positionSeconds, hasFrame: displayedVideoFrame) else { return }
             #if DEBUG
+                playbackDiagnostics?.mark("hlsFirstFrameStalled")
                 LiveDeviceAcceptanceProbe.current?.videoTransportSelected("nativeHLSFirstFrameStalled")
             #endif
-            _ = recoverNativeHLSTransport(NSError(domain: "RemmichHLSStartup", code: 1), generation: expected, startupStall: true)
+            fail(.firstFrameTimedOut, generation: expected)
         }
     }
 
@@ -866,51 +917,10 @@ final class VideoPlaybackSession {
         !hasFrame && position.isFinite && position >= 0 && position < 0.5
     }
 
-    /// A broken HLS initialization segment does not prove the original is unplayable.
-    /// Retry once through authenticated, bounded byte reads. Photos source selection is
-    /// performed again by prepareItem; a known Photos object can never reach this fallback.
-    private func recoverNativeHLSTransport(_ error: any Error, generation expectedGeneration: Int, startupStall: Bool = false) -> Bool {
-        guard accepts(generation: expectedGeneration) else { return false }
-        // KVO and FailedToPlayToEnd can report the same failed item before replacement.
-        if transportRecoveryTask != nil {
+    nonisolated static func canRecoverHLSFormatFailure(_ error: any Error) -> Bool {
+        if let error = error as? AuthenticatedVideoStreamError, error == .emptyHLSInitialization || error == .hlsInitializationTimedOut {
             return true
         }
-        #if DEBUG
-            LiveDeviceAcceptanceProbe.current?.videoSourceGate([
-                "recoveryNativeHLS": selectedNativeHLS,
-                "recoveryAlreadyAttempted": attemptedOriginalRecovery,
-                "recoveryHasMedia": preparationMedia != nil,
-                "recoveryAccountCurrent": preparationMedia.map { $0.scope == preparationScope && $0.management.generation == preparationAccountGeneration } ?? false,
-                "recoveryHasRevision": revision != nil,
-                "recoveryCachedFallbackAllowed": preparationMedia.flatMap { media in revision.map { media.localMediaMatches.permitsImmichFallback(assetID: assetID, revision: $0) } } ?? false,
-            ])
-        #endif
-        guard selectedNativeHLS, !attemptedOriginalRecovery,
-              transportRecoveryTask == nil,
-              startupStall ? Self.canRecoverHLSStartupStall(position: timelineState.positionSeconds, hasFrame: displayedVideoFrame) : timelineState.positionSeconds == 0,
-              startupStall || Self.canRecoverHLSFormatFailure(error), let media = preparationMedia,
-              media.scope == preparationScope, media.management.generation == preparationAccountGeneration,
-              revision != nil
-        else { return false }
-        // 字典刷新可能已撤销旧的fallback租约。重新走prepareItem内的当前来源核验，
-        // 不把暂时缺少旧租约视作永远不可重试，也不跳过新出现的Photos身份。
-        attemptedOriginalRecovery = true
-        let resumePlayback = startupStall ? true : intendedPlayback
-        phase = .preparing
-        player.pause()
-        let scope = preparationScope, accountGeneration = preparationAccountGeneration
-        transportRecoveryTask = Task { @MainActor [weak self, weak media] in
-            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
-            guard let self, let media, accepts(generation: expectedGeneration),
-                  phase != .suspended, !phase.isFailed,
-                  media.scope == scope, media.management.generation == accountGeneration else { return }
-            transportRecoveryTask = nil
-            await prepareItem(using: media, autoplay: resumePlayback, originalTransport: true)
-        }
-        return true
-    }
-
-    nonisolated static func canRecoverHLSFormatFailure(_ error: any Error) -> Bool {
         var current: NSError? = error as NSError
         for _ in 0 ..< 5 {
             guard let value = current else { return false }
@@ -941,6 +951,16 @@ final class VideoPlaybackSession {
     }
 
     private func resetItem() {
+        if let playback = forkPlayback, let media = preparationMedia {
+            let scope = preparationScope, owner = preparationAccountGeneration
+            // 旧账号、旧地址的关闭回调不允许在新会话下发认证请求；遗留租约由服务端过期回收。
+            Task { @MainActor [weak media] in
+                guard let media, media.scope == scope, media.management.generation == owner,
+                      media.activeAPIURL.map(MediaAccountScope.canonicalServerIdentity) == MediaAccountScope.canonicalServerIdentity(playback.assetRoot.deletingLastPathComponent().deletingLastPathComponent()) else { return }
+                await playback.release()
+            }
+        }
+        forkPlayback = nil
         firstFrameWatchdog?.cancel()
         firstFrameWatchdog = nil
         displayedVideoFrame = false
@@ -989,9 +1009,10 @@ final class VideoPlaybackSession {
         if let streamError = error as? AuthenticatedVideoStreamError {
             return switch streamError {
             case .unauthorized: .authentication
-            case .unavailable: .unavailable
+            case let .unavailable(code): code == 429 || code >= 500 ? .network(retryable: true) : .unavailable
             case let .network(retryable): .network(retryable: retryable)
             case .invalidRange: .invalidRange
+            case .emptyHLSInitialization, .hlsInitializationTimedOut: .network(retryable: true)
             case .cancelled: nil
             case .invalidRequest: .unknown
             case .invalidResponse: .network(retryable: true)
