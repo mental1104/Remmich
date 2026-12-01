@@ -72,8 +72,31 @@ final class MediaExportController: NSObject {
         reconcileDownloadOrigins()
     }
 
+    #if DEBUG
+        @ObservationIgnored private var originDiagnosticHistory: [[String: Any]] = []
+        private func writeOriginDiagnostics(_ state: String, error: Error? = nil) {
+            originDiagnosticHistory.append(["state": state, "at": Date().timeIntervalSince1970, "errorDomain": error.map { ($0 as NSError).domain } ?? "", "errorCode": error.map { ($0 as NSError).code } ?? 0])
+            if originDiagnosticHistory.count > 16 {
+                originDiagnosticHistory.removeFirst(originDiagnosticHistory.count - 16)
+            }
+            let payload: [String: Any] = ["history": originDiagnosticHistory, "state": state, "recordedAt": Date().timeIntervalSince1970,
+                                          "ready": ready, "foreground": foregroundAvailable, "bindingCount": downloadBindings.count,
+                                          "identifiedCount": downloadBindings.filter { $0.identity != nil }.count,
+                                          "publishedCount": downloadBindings.filter(\.cloudPublished).count,
+                                          "photosReadAccess": PHPhotoLibrary.authorizationStatus(for: .readWrite).rawValue,
+                                          "taskExists": originReconciliation != nil, "scopeMatches": media?.scope == scope,
+                                          "errorDomain": error.map { ($0 as NSError).domain } ?? "", "errorCode": error.map { ($0 as NSError).code } ?? 0]
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
+                try? data.write(to: URL.documentsDirectory.appendingPathComponent("remmich-download-origin-diagnostics.json"), options: .atomic)
+            }
+        }
+    #endif
+
     /// Public Photos metadata only; retry is durable across launches and account-scoped.
     func reconcileDownloadOrigins() {
+        #if DEBUG
+            writeOriginDiagnostics("requested")
+        #endif
         guard ready, foregroundAvailable, originReconciliation == nil, !downloadBindings.isEmpty,
               let scope, let media else { return }
         let owner = generation
@@ -91,13 +114,57 @@ final class MediaExportController: NSObject {
                 let reader = PhotoKitLocalPhotoMetadataReader()
                 bindingBatches: for offset in stride(from: 0, to: pending.count, by: 64) {
                     let batch = Array(pending[offset ..< min(offset + 64, pending.count)])
+                    // Local Photos identity must become durable before the potentially slow,
+                    // uncancellable public iCloud-ID mapping call. No media pixels are read here.
+                    let bootstrap = batch.filter { $0.identity == nil }
+                    if !bootstrap.isEmpty {
+                        do {
+                            #if DEBUG
+                                writeOriginDiagnostics("readingLocalIdentity")
+                            #endif
+                            let local = PhotoKitLocalPhotoMetadataReader(cloudIDs: { _ in [:] })
+                            let observed = try await local.snapshots(for: Array(Set(bootstrap.map(\.photosID))).sorted(), validateContext: {
+                                guard self.generation == owner, self.scope == scope, media.scope == scope else { throw CancellationError() }
+                            })
+                            for snapshot in observed {
+                                for saved in bootstrap where saved.photosID == snapshot.identity.localIdentifier {
+                                    var value = saved
+                                    value.modifiedAt = snapshot.identity.modificationDate
+                                    value.kind = snapshot.identity.mediaKind == .video ? "video" : snapshot.identity.mediaKind == .livePhoto ? "livePhoto" : "image"
+                                    try await store.saveDownloadBinding(value, scope: scope)
+                                    guard generation == owner, media.scope == scope else { return }
+                                    if let index = downloadBindings.firstIndex(where: { $0.origin.importID == value.origin.importID }) {
+                                        downloadBindings[index] = value
+                                    }
+                                    media.localMediaMatches.acceptDownloadedBinding(value, using: media.management)
+                                }
+                            }
+                            #if DEBUG
+                                writeOriginDiagnostics(observed.isEmpty ? "localObjectMissing" : "localIdentityPersisted")
+                            #endif
+                        } catch is CancellationError { return }
+                        catch {
+                            #if DEBUG
+                                writeOriginDiagnostics("localIdentityReadFailed", error: error)
+                            #endif
+                            continue
+                        }
+                    }
                     let snapshots: [LocalPhotoSnapshot]
                     do {
-                        snapshots = try await reader.snapshots(for: batch.map(\.photosID), validateContext: {
+                        #if DEBUG
+                            writeOriginDiagnostics("readingCloudIdentity")
+                        #endif
+                        snapshots = try await reader.snapshots(for: Array(Set(batch.map(\.photosID))).sorted(), validateContext: {
                             guard self.generation == owner, self.scope == scope, media.scope == scope else { throw CancellationError() }
                         })
                     } catch is CancellationError { return }
-                    catch { continue }
+                    catch {
+                        #if DEBUG
+                            writeOriginDiagnostics("cloudIdentityReadFailed", error: error)
+                        #endif
+                        continue
+                    }
                     let byID = Dictionary(snapshots.map { ($0.identity.localIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
                     for saved in batch {
                         guard let snapshot = byID[saved.photosID] else { continue }
@@ -139,7 +206,13 @@ final class MediaExportController: NSObject {
                         }
                     }
                 }
+                #if DEBUG
+                    writeOriginDiagnostics("waitingForCloudIdentity")
+                #endif
                 if downloadBindings.allSatisfy({ $0.cloudPublished && $0.identity != nil }) {
+                    #if DEBUG
+                        writeOriginDiagnostics("completed")
+                    #endif
                     return
                 }
                 attempt = min(attempt + 1, 5)
