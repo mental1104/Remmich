@@ -41,10 +41,10 @@
                           "newVideoPublishedInPhotos": current.contains("new-video"), "newVideoPublishedInVideos": videoIDs == ["new-video"],
                           "oldPhotoPreserved": current.contains("old-photo"), "unchangedSummaryDoesNotReindex": generation == after,
                           "publishedBeforeMaintenance": publishedBeforeMaintenance]
-            for legacy in [false, true] {
-                let prefix = legacy ? "legacy-" : "certified-"
+            for (legacy, overfull) in [(false, false), (true, false), (false, true), (true, true)] {
+                let prefix = (legacy ? "legacy-" : "certified-") + (overfull ? "overfull-" : "")
                 let partialURL = folder.appendingPathComponent(prefix + "partial/catalog.sqlite")
-                let partialSource = ArrivalSource(partialMode: true)
+                let partialSource = ArrivalSource(partialMode: true, overfull: overfull)
                 let partialStore = SQLiteLibraryIndexStore(databaseURL: partialURL)
                 let scope = MediaAccountScope(session: account)
                 let sync = LibraryIndexSynchronizer(source: partialSource, store: partialStore)
@@ -61,7 +61,7 @@
                 let ids = Set(snapshot?.assets.map(\.id) ?? [])
                 checks[prefix + "shortMonthNewPhotoAndVideoPublished"] = ids.isSuperset(of: ["new-photo", "new-video"])
                 checks[prefix + "shortMonthOmissionsUseOnlyCertifiedOldRows"] = ids.contains("temporarily-omitted") == !legacy
-                checks[prefix + "equalRetainedCountStillIncomplete"] = (legacy || partial.indexedAssetCount == partial.expectedAssetCount) && !partial.isComplete
+                checks[prefix + "equalRetainedCountStillIncomplete"] = (legacy || overfull || partial.indexedAssetCount == partial.expectedAssetCount) && !partial.isComplete
                 let certificate = try await coldStore.loadPartnerTimelineCertificate(scope: scope)
                 checks[prefix + "incompleteMonthSurvivesColdCheckpoint"] = certificate?.incompleteBucketKeys == ["2026-11-01"]
                 do {
@@ -76,6 +76,40 @@
                 checks[prefix + "completeResponseCanRetireActuallyDeletedRows"] = repaired.isComplete
                     && repairedSnapshot?.assets.contains(where: { $0.id == "temporarily-omitted" }) == false
             }
+            for legacy in [false, true] {
+                let prefix = legacy ? "legacy-conflict-" : "certified-conflict-"
+                let url = folder.appendingPathComponent(prefix + "catalog/catalog.sqlite")
+                let store = SQLiteLibraryIndexStore(databaseURL: url)
+                let source = ArrivalSource(crossMonthMode: true)
+                let scope = MediaAccountScope(session: account)
+                let sync = LibraryIndexSynchronizer(source: source, store: store)
+                _ = try await sync.fullSyncAndVerify(scope: scope)
+                if legacy {
+                    try FileManager.default.removeItem(at: url.deletingLastPathComponent().appendingPathComponent("Accounts")
+                        .appendingPathComponent(scope.cacheNamespace).appendingPathComponent("partner-timeline-policy.json"))
+                }
+                await source.addNewMedia()
+                let result = try await sync.synchronizeRecent(scope: scope)
+                let snapshot = try await store.snapshot(scope: scope)
+                let rows = snapshot?.assets ?? []
+                checks[prefix + "unrelatedArrivalsPublished"] = Set(rows.map(\.id)).isSuperset(of: ["new-photo", "new-video"])
+                checks[prefix + "ambiguousRowsNeverSelected"] = rows.filter { $0.id == "moving" }.count == (legacy ? 0 : 1)
+                    && !rows.contains { $0.id == "moving" && $0.bucketKey == "2026-12-01" }
+                checks[prefix + "catalogStillUniqueAndIncomplete"] = !result.isComplete && Set(rows.map(\.id)).count == rows.count
+                let cold = SQLiteLibraryIndexStore(databaseURL: url)
+                checks[prefix + "conflictEvidencePersisted"] = try await cold.loadPartnerTimelineCertificate(scope: scope)?.incompleteBucketKeys == ["2026-11-01", "2026-12-01"]
+                do {
+                    _ = try await sync.fullSyncAndVerify(scope: scope)
+                    checks[prefix + "fullConflictVerificationStillFails"] = false
+                } catch PartnerTimelinePolicyError.incompleteMonths {
+                    checks[prefix + "fullConflictVerificationStillFails"] = true
+                }
+                await source.repairMonth()
+                let repaired = try await LibraryIndexSynchronizer(source: source, store: cold).synchronizeRecent(scope: scope)
+                let repairedSnapshot = try await cold.snapshot(scope: scope)
+                checks[prefix + "resolvedConflictCanComplete"] = repaired.isComplete
+                    && repairedSnapshot?.assets.first { $0.id == "moving" }?.bucketKey == "2026-12-01"
+            }
             return checks
         }
     }
@@ -84,8 +118,12 @@
         private var added = false
         private let partialMode: Bool
         private var repaired = false
-        init(partialMode: Bool = false) {
+        private let overfull: Bool
+        private let crossMonthMode: Bool
+        init(partialMode: Bool = false, overfull: Bool = false, crossMonthMode: Bool = false) {
             self.partialMode = partialMode
+            self.overfull = overfull
+            self.crossMonthMode = crossMonthMode
         }
 
         func repairMonth() {
@@ -106,11 +144,21 @@
         }
 
         func bucketSummaries(query _: TimelineQuery) -> [TimelineBucketSummary] {
-            [.init(id: .init(rawValue: "2026-11-01"), assetCount: partialMode ? (added ? (repaired ? 3 : 4) : 2) : (added ? 3 : 1))]
+            if crossMonthMode {
+                return [.init(id: .init(rawValue: "2026-11-01"), assetCount: repaired ? 1 : 2)]
+                    + (added ? [.init(id: .init(rawValue: "2026-12-01"), assetCount: 3)] : [])
+            }
+            return [.init(id: .init(rawValue: "2026-11-01"), assetCount: partialMode ? (added ? (repaired ? 3 : (overfull ? 2 : 4)) : 2) : (added ? 3 : 1))]
         }
 
-        func assets(in _: TimelineBucketID, query _: TimelineQuery) -> [TimelineAssetSummary] {
-            [asset("old-photo", .image)] + (added ? [asset("new-photo", .image), asset("new-video", .video)]
+        func assets(in bucket: TimelineBucketID, query _: TimelineQuery) -> [TimelineAssetSummary] {
+            if crossMonthMode {
+                if bucket.rawValue == "2026-12-01" {
+                    return [asset("moving", .image, december: true), asset("new-photo", .image, december: true), asset("new-video", .video, december: true)]
+                }
+                return [asset("old-photo", .image)] + (repaired ? [] : [asset("moving", .image)])
+            }
+            return [asset("old-photo", .image)] + (added ? [asset("new-photo", .image), asset("new-video", .video)]
                 : partialMode ? [asset("temporarily-omitted", .image)] : [])
         }
 
@@ -118,8 +166,8 @@
             []
         }
 
-        private func asset(_ id: String, _ kind: TimelineMediaKind) -> TimelineAssetSummary {
-            let date = Date(timeIntervalSince1970: 1_795_000_000)
+        private func asset(_ id: String, _ kind: TimelineMediaKind, december: Bool = false) -> TimelineAssetSummary {
+            let date = Date(timeIntervalSince1970: 1_795_000_000).addingTimeInterval(december ? 30 * 86400 : 0)
             return .init(id: id, ownerID: "fixture", capturedAt: date, uploadedAt: date, localOffsetHours: 0,
                          mediaKind: kind, durationMilliseconds: kind == .video ? 3000 : nil, aspectRatio: 1,
                          isFavorite: false, visibility: .timeline, livePhotoVideoID: nil, stack: nil, projectionType: nil,
