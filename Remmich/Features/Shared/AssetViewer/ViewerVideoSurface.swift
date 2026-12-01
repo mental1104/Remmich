@@ -47,6 +47,7 @@ struct ViewerVideoSurface: View {
         return Group {
             if session.isPanorama {
                 PanoramaVideoSurface(session: session, viewport: session.panoramaViewport, isPlaying: session.isPlaybackIntended, captureRequest: captureRequest, readyForDisplayChanged: readyForDisplayChanged)
+                    .id(ObjectIdentifier(session))
             } else {
                 ViewerVideoControllerHost(
                     session: session,
