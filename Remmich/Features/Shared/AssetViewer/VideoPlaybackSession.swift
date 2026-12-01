@@ -57,13 +57,14 @@ nonisolated enum VideoPlaybackFailure: Equatable, Sendable {
     case audioSession
     case firstFrameTimedOut
     case photoSourcePending
+    case connectionRequired
     case unknown
 
     var allowsRetry: Bool {
         switch self {
         case let .network(retryable):
             retryable
-        case .playbackServiceReset, .invalidRange, .audioSession, .firstFrameTimedOut, .photoSourcePending:
+        case .playbackServiceReset, .invalidRange, .audioSession, .firstFrameTimedOut, .photoSourcePending, .connectionRequired:
             true
         case .authentication, .unavailable, .unsupportedMedia, .unknown:
             false
@@ -1296,6 +1297,9 @@ final class VideoPlaybackSession {
     ) -> VideoPlaybackFailure? {
         // A pending Photos identity is not evidence that the video is unavailable.
         // Keep Photos as the source of truth; offer retry without silently changing source.
+        if let route = error as? TimelineReadError, route == .routeUnavailable {
+            return .connectionRequired
+        }
         if error is PanoramaStreamFailure {
             return .network(retryable: true)
         }

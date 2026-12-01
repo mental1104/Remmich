@@ -1762,9 +1762,9 @@ final class MediaLibraryController {
     /// - Parameters: assetID 为资产 UUID；playbackID 在同一详情重试前保持稳定。
     /// - Returns: 不触发转码的配置；网络/鉴权故障抛出，不自动转读原片。
     func forkHLSPlayback(assetID: String, playbackID: UUID) async throws -> ForkHLSPlayback? {
-        guard let session, let endpoint = activeAPIURL, let scope, UUID(uuidString: assetID) != nil else {
-            throw AuthenticatedVideoStreamError.invalidRequest
-        }
+        guard UUID(uuidString: assetID) != nil else { throw AuthenticatedVideoStreamError.invalidRequest }
+        guard let session, let scope else { throw AuthenticatedVideoStreamError.unauthorized }
+        guard let endpoint = activeAPIURL else { throw TimelineReadError.routeUnavailable }
         let owner = management.generation
         let enabled: Bool
         if let cached = hlsCapability, cached.owner == owner, cached.endpoint == endpoint, cached.expires > Date() {
@@ -1805,9 +1805,9 @@ final class MediaLibraryController {
     /// 为当前账号构造独立 INSV 流地址；仅构造配置，不查询、不触发拼接。
     /// assetID 必须是服务器资产 UUID；返回绑定当前有效 API 根地址的鉴权配置。
     func insta360StreamConfiguration(assetID: String) throws -> AuthenticatedVideoStreamConfiguration {
-        guard let session, let endpoint = activeAPIURL, scope != nil, UUID(uuidString: assetID) != nil else {
-            throw AuthenticatedVideoStreamError.invalidRequest
-        }
+        guard UUID(uuidString: assetID) != nil else { throw AuthenticatedVideoStreamError.invalidRequest }
+        guard let session, scope != nil else { throw AuthenticatedVideoStreamError.unauthorized }
+        guard let endpoint = activeAPIURL else { throw TimelineReadError.routeUnavailable }
         return .init(assetID: assetID,
                      url: endpoint.appending(path: "fork/insta360-preview/\(assetID)/stream/master.m3u8"),
                      authorization: "Bearer \(session.accessToken)")
@@ -1817,9 +1817,11 @@ final class MediaLibraryController {
         assetID: String,
         original: Bool = false
     ) throws -> AuthenticatedVideoStreamConfiguration {
-        guard let session,
-              let url = downloadURL(assetID: assetID, derivative: original ? .original : .videoPlayback)
-        else {
+        guard UUID(uuidString: assetID) != nil else { throw AuthenticatedVideoStreamError.invalidRequest }
+        guard let session else { throw AuthenticatedVideoStreamError.unauthorized }
+        // 暂无端点需要显示可重试的连接状态，不能误报成损坏的视频请求。
+        guard activeAPIURL != nil else { throw TimelineReadError.routeUnavailable }
+        guard let url = downloadURL(assetID: assetID, derivative: original ? .original : .videoPlayback) else {
             throw AuthenticatedVideoStreamError.invalidRequest
         }
         return AuthenticatedVideoStreamConfiguration(
