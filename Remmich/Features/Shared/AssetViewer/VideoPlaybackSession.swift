@@ -248,6 +248,7 @@ final class VideoPlaybackSession {
 
     /// media 是当前账号的媒体入口；INSV 的 autoplay=false 只绑定会话，不发出任何生成请求。
     func prepare(using media: MediaLibraryController, autoplay: Bool = true) async {
+        guard !isClosed, !Task.isCancelled else { return }
         if panoramaKind == .insta360, !autoplay {
             preparationMedia = media
             preparationScope = media.scope
@@ -273,7 +274,7 @@ final class VideoPlaybackSession {
     }
 
     private func prepareItem(using media: MediaLibraryController, autoplay: Bool, originalTransport: Bool) async {
-        guard !isClosed else { return }
+        guard !isClosed, !Task.isCancelled else { return }
         generation += 1
         let preparationGeneration = generation
         resetItem()

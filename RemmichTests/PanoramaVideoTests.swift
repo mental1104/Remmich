@@ -124,6 +124,22 @@ import Testing
         #expect(playback.isClosed)
     }
 
+    /// 播放任务尚未执行就被暂停取消时，不能迟到把用户的暂停意图改回 preparing。
+    @Test @MainActor func cancelledQueuedStartKeepsUserPaused() async {
+        let media = MediaLibraryController()
+        let playback = VideoPlaybackSession(assetID: "00000000-0000-0000-0000-000000000001")
+        playback.configurePanorama(.insta360)
+        await playback.prepare(using: media, autoplay: false)
+        let pending = Task { await playback.prepare(using: media) }
+        pending.cancel()
+        await pending.value
+        #expect(playback.phase == .paused)
+        #expect(!playback.isPlaybackIntended)
+        #expect(playback.panoramaWindowRequests == 0)
+        #expect(playback.player.currentItem == nil)
+        playback.close()
+    }
+
     /// 用户取消首窗时，尚未返回的控制请求必须收到 stopLoading，而不是继续留在后台。
     @Test @MainActor func cancellationStopsPendingWindowRequest() async throws {
         PanoramaHTTPFixture.requests.withLock { $0.removeAll() }
