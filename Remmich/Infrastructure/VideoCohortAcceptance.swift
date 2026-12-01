@@ -126,6 +126,11 @@
                         let events = session?.player.currentItem?.accessLog()?.events ?? []
                         let stalls = events.reduce(0) { $0 + $1.numberOfStalls }
                         let observed = events.last?.observedBitrate ?? 0
+                        // 暂停会恢复原音频类别，必须在暂停前记录播放阶段；解码尺寸不能由清单档位猜测。
+                        let playingAudioCategory = AVAudioSession.sharedInstance().category.rawValue
+                        let decodedSize = session?.panoramaLastFrame.map {
+                            [CVPixelBufferGetWidth($0), CVPixelBufferGetHeight($0)]
+                        }
                         var panoramaEvidence: [String: Any] = [:]
                         if input.panorama == true, let session, firstFrame != nil {
                             session.pause()
@@ -165,7 +170,8 @@
                         row["panorama"] = panoramaEvidence
                         row["audioCodec"] = session?.metadata?.audioCodec ?? "unknown"
                         row["playerMuted"] = session?.player.isMuted ?? true
-                        row["audioCategory"] = AVAudioSession.sharedInstance().category.rawValue
+                        row["audioCategory"] = playingAudioCategory
+                        row["decodedSize"] = decodedSize
                         if let firstFrame {
                             row["openToFirstFrameSeconds"] = firstFrame
                         }

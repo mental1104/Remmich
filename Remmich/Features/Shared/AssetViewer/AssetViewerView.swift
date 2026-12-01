@@ -3278,6 +3278,8 @@ struct AssetViewerView: View {
             "The first video frame did not become ready."
         case .photoSourcePending:
             "The video's Photos source is not confirmed yet. Please retry."
+        case .connectionRequired:
+            "Waiting for a reachable Immich endpoint."
         case .unknown:
             "This video is currently unavailable."
         }

@@ -21,6 +21,12 @@ struct VideoPlaybackSessionTests {
         #expect(VideoPlaybackFailure.photoSourcePending.allowsRetry)
     }
 
+    @Test func missingEndpointOffersRetryWithoutOriginalFallback() {
+        #expect(VideoPlaybackSession.normalizedFailure(for: TimelineReadError.routeUnavailable) == .connectionRequired)
+        #expect(VideoPlaybackFailure.connectionRequired.allowsRetry)
+        #expect(!VideoPlaybackSession.canRecoverHLSFormatFailure(TimelineReadError.routeUnavailable))
+    }
+
     @Test func bufferedSecondsUsesTheRangeContainingThePlayhead() {
         let first = CMTimeRange(
             start: CMTime(seconds: 0, preferredTimescale: 600),
