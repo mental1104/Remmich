@@ -46,3 +46,20 @@ nonisolated struct TimelineFrameQueryIndex {
         return order[start ..< lower].filter { frames[$0].intersects(rect) }.sorted()
     }
 }
+
+// Focus lookup shares the prepared spatial query; it must not inspect the complete library.
+extension TimelineFrameQueryIndex {
+    func nearestIndex(in viewport: CGRect, to point: CGPoint, excluding excluded: Set<Int> = []) -> Int? {
+        var nearest: Int?
+        var bestDistance = CGFloat.infinity
+        for index in indices(in: viewport) where !excluded.contains(index) {
+            let dx = frames[index].midX - point.x, dy = frames[index].midY - point.y
+            let distance = dx * dx + dy * dy
+            if distance < bestDistance {
+                nearest = index
+                bestDistance = distance
+            }
+        }
+        return nearest
+    }
+}

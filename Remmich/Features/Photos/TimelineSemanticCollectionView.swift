@@ -183,6 +183,10 @@ private final class TimelineSemanticCollectionLayout: UICollectionViewLayout {
         frameIndex.indices(in: rect)
     }
 
+    func focusedIndex(in viewport: CGRect, at point: CGPoint) -> Int? {
+        frameIndex.nearestIndex(in: viewport, to: point, excluding: headerIndexSet)
+    }
+
     var headerIndices: [Int] = [] {
         didSet { headerIndexSet = Set(headerIndices) }
     }
@@ -1778,7 +1782,9 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     func toggleSceneGroup(at coverID: String) -> Bool {
         guard gesture == nil, animator == nil, let input, input.isActive, !input.assetSelectionActive,
               let index = catalog?.assetIndexes[coverID], let group = resolvedScenes?.covers[index],
-              let item = projection?.items.first(where: { !$0.isHeader && $0.id == coverID }) else { return false }
+              let projection, let itemIndex = itemIndexes[coverID], projection.items.indices.contains(itemIndex),
+              !projection.items[itemIndex].isHeader else { return false }
+        let item = projection.items[itemIndex]
         let anchor = (coverID, item.frame.midY - collection.contentOffset.y)
         guard input.toggleScene(group.id) else { return false }
         pendingSceneAnchor = anchor
@@ -1889,9 +1895,13 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     private func focusedItem(at point: CGPoint) -> TimelineSemanticProjection.Item? {
-        projection?.items.filter { !$0.isHeader && $0.frame.intersects(collection.bounds) }.min {
-            hypot($0.frame.midX - point.x, $0.frame.midY - point.y) < hypot($1.frame.midX - point.x, $1.frame.midY - point.y)
-        }
+        #if DEBUG
+            let startedAt = CACurrentMediaTime()
+            defer { scrollPerformanceDiagnostics.recordWork("FocusLookup", seconds: CACurrentMediaTime() - startedAt) }
+        #endif
+        guard let projection, let index = layout.focusedIndex(in: collection.bounds, at: point),
+              projection.items.indices.contains(index) else { return nil }
+        return projection.items[index]
     }
 
     private func selectionAssetIndex(at point: CGPoint) -> Int? {
@@ -3283,7 +3293,7 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
 
     func openingSource(for asset: TimelineAssetSummary) -> (target: AssetViewerDismissalTarget, image: UIImage?)? {
         guard gesture == nil, animator == nil, scale.isAssets, let projection,
-              let index = projection.items.firstIndex(where: { !$0.isHeader && $0.id == asset.id }),
+              let index = itemIndexes[asset.id], projection.items.indices.contains(index), !projection.items[index].isHeader,
               let target = dismissalTarget(assetID: asset.id, aspectRatio: asset.aspectRatio),
               let cell = collection.cellForItem(at: IndexPath(item: index, section: 0)) as? TimelineSemanticCollectionCell,
               cell.nodeID == asset.id, cell.coverAssetID == asset.id, !cell.isHidden
@@ -3295,8 +3305,10 @@ final class TimelineSemanticCollectionController: UIViewController, UICollection
     }
 
     func dismissalTarget(assetID: String, aspectRatio _: Double) -> AssetViewerDismissalTarget? {
-        guard scale.isAssets, let projection, let item = projection.items.first(where: { $0.id == assetID }),
-              item.frame.intersects(collection.bounds) else { return nil }
+        guard scale.isAssets, let projection, let index = itemIndexes[assetID],
+              projection.items.indices.contains(index), !projection.items[index].isHeader else { return nil }
+        let item = projection.items[index]
+        guard item.frame.intersects(collection.bounds) else { return nil }
         let frame = collection.convert(item.frame, to: nil)
         return AssetViewerDismissalTarget(imageFrame: frame, cornerRadius: radius(scale), fillsFrame: true)
     }
