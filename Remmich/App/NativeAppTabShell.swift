@@ -201,6 +201,11 @@ enum NativeTabLayout {
     }
 }
 
+/// 子内容正在直接处理横向操作时，外层tab不能抢走同一次触摸（如照片拖选）。
+@MainActor protocol NativeTabPageGestureBlocking: AnyObject {
+    var blocksNativeRootPaging: Bool { get }
+}
+
 enum NativeTabPageGesturePolicy {
     static func blocksRootPaging(startingAt touchedView: UIView?) -> Bool {
         var responder: UIResponder? = touchedView
@@ -215,6 +220,9 @@ enum NativeTabPageGesturePolicy {
         }
         var candidate = touchedView
         while let view = candidate {
+            if let blocker = view as? any NativeTabPageGestureBlocking, blocker.blocksNativeRootPaging {
+                return true
+            }
             if let scrollView = view as? UIScrollView,
                scrollView.alwaysBounceHorizontal
                || scrollView.contentSize.width > scrollView.bounds.width + 1
