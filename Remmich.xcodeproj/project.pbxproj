@@ -14,7 +14,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
-		D20000000000000000000001 /* UI test app proxy */ = {
+		D20000000000000000000001 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = F846993C3066C25E00C68930 /* Project object */;
 			proxyType = 1;
@@ -68,7 +68,11 @@
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
-		D20000000000000000000004 /* UI Frameworks */ = {isa = PBXFrameworksBuildPhase; files = (); };
+		D20000000000000000000004 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			files = (
+			);
+		};
 		F84699413066C25E00C68930 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			files = (
@@ -111,15 +115,20 @@
 /* Begin PBXNativeTarget section */
 		D20000000000000000000005 /* RemmichUITests */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = D20000000000000000000009 /* UI configurations */;
+			buildConfigurationList = D20000000000000000000009 /* Build configuration list for PBXNativeTarget "RemmichUITests" */;
 			buildPhases = (
-				D20000000000000000000006 /* UI Sources */,
-				D20000000000000000000004 /* UI Frameworks */,
-				D20000000000000000000007 /* UI Resources */,
+				D20000000000000000000006 /* Sources */,
+				D20000000000000000000004 /* Frameworks */,
+				D20000000000000000000007 /* Resources */,
 			);
-			buildRules = ();
-			dependencies = (D20000000000000000000008 /* UI app dependency */,);
-			fileSystemSynchronizedGroups = (D20000000000000000000003 /* RemmichUITests */,);
+			buildRules = (
+			);
+			dependencies = (
+				D20000000000000000000008 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				D20000000000000000000003 /* RemmichUITests */,
+			);
 			name = RemmichUITests;
 			productName = RemmichUITests;
 			productReference = D20000000000000000000002 /* RemmichUITests.xctest */;
@@ -223,7 +232,11 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		D20000000000000000000007 /* UI Resources */ = {isa = PBXResourcesBuildPhase; files = (); };
+		D20000000000000000000007 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			files = (
+			);
+		};
 		F84699423066C25E00C68930 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			files = (
@@ -283,7 +296,11 @@
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		D20000000000000000000006 /* UI Sources */ = {isa = PBXSourcesBuildPhase; files = (); };
+		D20000000000000000000006 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			files = (
+			);
+		};
 		F84699403066C25E00C68930 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			files = (
@@ -297,10 +314,10 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
-		D20000000000000000000008 /* UI app dependency */ = {
+		D20000000000000000000008 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = F84699433066C25E00C68930 /* Remmich */;
-			targetProxy = D20000000000000000000001 /* UI test app proxy */;
+			targetProxy = D20000000000000000000001 /* PBXContainerItemProxy */;
 		};
 		F84699533066C25F00C68930 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
@@ -310,7 +327,7 @@
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
-		D2000000000000000000000A /* UI Debug */ = {
+		D2000000000000000000000A /* Debug configuration for PBXNativeTarget "RemmichUITests" */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
@@ -324,7 +341,7 @@
 			};
 			name = Debug;
 		};
-		D2000000000000000000000B /* UI Release */ = {
+		D2000000000000000000000B /* Release configuration for PBXNativeTarget "RemmichUITests" */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
@@ -486,7 +503,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.7.1;
-				PRODUCT_BUNDLE_IDENTIFIER = "io.github.espeonblue.Remmich";
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.espeonblue.Remmich;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -526,7 +543,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.7.1;
-				PRODUCT_BUNDLE_IDENTIFIER = "io.github.espeonblue.Remmich";
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.espeonblue.Remmich;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -549,7 +566,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.6;
 				MARKETING_VERSION = 0.7.1;
-				PRODUCT_BUNDLE_IDENTIFIER = "io.github.espeonblue.RemmichTests";
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.espeonblue.RemmichTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -571,7 +588,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.6;
 				MARKETING_VERSION = 0.7.1;
-				PRODUCT_BUNDLE_IDENTIFIER = "io.github.espeonblue.RemmichTests";
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.espeonblue.RemmichTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -586,11 +603,11 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		D20000000000000000000009 /* UI configurations */ = {
+		D20000000000000000000009 /* Build configuration list for PBXNativeTarget "RemmichUITests" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
-				D2000000000000000000000A /* UI Debug */,
-				D2000000000000000000000B /* UI Release */,
+				D2000000000000000000000A /* Debug configuration for PBXNativeTarget "RemmichUITests" */,
+				D2000000000000000000000B /* Release configuration for PBXNativeTarget "RemmichUITests" */,
 			);
 			defaultConfigurationName = Release;
 		};
