@@ -181,7 +181,7 @@ final class LivePhotoRoutingAcceptanceUITests: XCTestCase {
 
         if !queue.exists {
             let status = app.descendants(matching: .any).matching(identifier: "backup-original-status").firstMatch
-            if !entry.exists && !status.exists {
+            if !entry.exists, !status.exists {
                 try openPhotoSync(in: app)
             }
             let originalPause = app.buttons.matching(identifier: "backup-pause-originals").firstMatch

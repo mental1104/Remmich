@@ -116,8 +116,8 @@ import Testing
             #expect(try await task.value != nil)
         }
         #expect(loader.batches.map(\.count) == [64, 64, 1])
-        #expect(Set(loader.batches.flatMap { $0 }) == Set(ids))
-        #expect(loader.batches.flatMap { $0 }.count == ids.count)
+        #expect(Set(loader.batches.flatMap(\.self)) == Set(ids))
+        #expect(loader.batches.flatMap(\.self).count == ids.count)
     }
 
     @Test func cancelledSharedWaiterRetiresWithoutCancellingTheOtherWaiter() async throws {

@@ -85,7 +85,7 @@ import Testing
             }
         }
         #expect(base.sources.count == (revokeDuringBackoff ? 1 : 0))
-        #expect(base.cloudChoices.allSatisfy { $0 })
+        #expect(base.cloudChoices.allSatisfy(\.self))
     }
 
     private func syntheticSource() -> PhotoBackupSource {

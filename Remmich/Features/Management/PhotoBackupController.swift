@@ -694,7 +694,7 @@ import Photos
         }
         let authorization = authorizationStatus(), cloud = allowCloud
         let savesCloudDraft = enabled && nativeCloudDraftPending
-        if enabled, authorization != .authorized && authorization != .limited {
+        if enabled, authorization != .authorized, authorization != .limited {
             rejectStart("photosPermission", using: manager); return false
         }
         let owner = manager.generation, previous = automaticTask, manual = task
@@ -1363,7 +1363,7 @@ import Photos
         guard manager.generation == owner else { return }
         if !(error is CancellationError) {
             let value = error as NSError
-            Self.logger.error("Backup failed domain=\(value.domain, privacy: .public) code=\(value.code) phaseDone=\(self.phaseDone) phaseTotal=\(self.phaseTotal)")
+            Self.logger.error("Backup failed domain=\(value.domain, privacy: .public) code=\(value.code) phaseDone=\(phaseDone) phaseTotal=\(phaseTotal)")
             if let write = error as? LibraryWriteError, case let .http(code) = write {
                 Self.logger.error("Backup failed HTTP status=\(code)")
             }
