@@ -1,3 +1,7 @@
+## 2026-12-02: Consolidate Mac and NAS client source history
+
+The validated 79e2bf8 product tree is retained. All original local branch/worktree tips and six Mac dirty-workspace snapshots are preserved in the consolidated history; original working directories remain unchanged. Paused Photo Copilot and saved AI-results drafts remain inactive. See docs/code-consolidation-20261202.md; OpenAPI authority is the parent repository open-api/immich-full-openapi-specs.json. This is source/history alignment, not a new device build or acceptance.
+
 2026-12-01 原生全景视频播放（codex/feature-panorama-playback）
 - 基线：62a6471（Mac/NAS 已验证视频候选），包含 NAS dev a521360；GitHub dev c902a8f 较旧。本次没有同步上游，保持原官方基线与 Fork 历史；原工作区的未提交项目文件及 NAS 未提交控制器/服务修改未动。
 - 新增 Metal 透视渲染与会话级方向/FOV，复用同一 AVPlayer/音频时钟；原生投影元数据与服务端标记决定全景，2:1 仅用于候选检查。暂停可旋转，重排保留方向，GPU 完成才确认首帧。

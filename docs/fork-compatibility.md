@@ -1,3 +1,7 @@
+## 2026-12-02: Consolidate Mac and NAS client source history
+
+The validated 79e2bf8 product tree is retained. All original local branch/worktree tips and six Mac dirty-workspace snapshots are preserved in the consolidated history; original working directories remain unchanged. Paused Photo Copilot and saved AI-results drafts remain inactive. See docs/code-consolidation-20261202.md; OpenAPI authority is the parent repository open-api/immich-full-openapi-specs.json. This is source/history alignment, not a new device build or acceptance.
+
 原生全景集成（2026-12-01，本地特性分支）：复用同一 AVPlayer，经 VideoOutput/Metal 绘制单目等距柱状视频；INSV 只在显式播放后消费独立按需 HLS 接口，普通 AVKit/PiP 保留。无官方 API/SDK/mobile/、数据库或 NAS 部署变化。实际验证与边界见 [原生全景播放](panorama-playback.md) 和本次 change.log，未执行的设备/网络验收不能推断通过。
 
 ## Compact thumbnail chrome, 2026-12-01
