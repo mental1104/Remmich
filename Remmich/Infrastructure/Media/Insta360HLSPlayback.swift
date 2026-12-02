@@ -66,12 +66,13 @@ nonisolated struct Insta360StreamStatus: Decodable, Sendable {
 
     /// 使用公开 AVURLAsset Cookie API，凭据仅覆盖本资产 stream/ 的主、子列表与分片。
     /// 返回原生自适应 EVENT HLS；构造本身没有生成副作用。
-    func asset() throws -> AVURLAsset {
+    func asset(conserveBandwidth: Bool = false) throws -> AVURLAsset {
         let cookie = try AuthenticatedVideoStreamSource.playbackCookie(
             configuration: configuration, path: configuration.url.deletingLastPathComponent().path + "/"
         )
-        return AVURLAsset(url: configuration.url, options: [AVURLAssetHTTPCookiesKey: [cookie],
-                                                            AVURLAssetOverrideMIMETypeKey: "application/vnd.apple.mpegurl"])
+        let url = conserveBandwidth ? configuration.url.deletingLastPathComponent().appending(path: "low.m3u8") : configuration.url
+        return AVURLAsset(url: url, options: [AVURLAssetHTTPCookiesKey: [cookie],
+                                              AVURLAssetOverrideMIMETypeKey: "application/vnd.apple.mpegurl"])
     }
 
     /// 离开或换号时废弃整个私有连接；暂停由任务取消停止当前请求，保留可恢复的配置。

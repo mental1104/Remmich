@@ -66,6 +66,7 @@ struct AppShellView: View {
     @State private var libraryPushGeneration = 0
     @State private var libraryCardAfterPathRecovery: LibraryHubDestination?
     @State private var searchPath = NavigationPath()
+    @State private var photosSearchPresented = false
     @State private var sidebarSearchRequest: LibrarySidebarSearchRequest?
     @State private var sidebarCollectionRequest: LibrarySidebarCollectionRequest?
     @State private var sidebarOwnsLibraryPath = false
@@ -160,6 +161,32 @@ struct AppShellView: View {
                             showAccount: showAccount,
                             sidebarNavigation: navigateSidebar
                         )
+                        .safeAreaInset(edge: .bottom, spacing: 0) {
+                            if !viewerPresented {
+                                photosSearchHandle
+                            }
+                        }
+                        .overlay {
+                            if photosSearchPresented {
+                                SearchView(source: albumSource as? ImmichTimelineRepository, media: media,
+                                           assetDetails: assetDetails, showAccount: showAccount,
+                                           sidebarRequest: sidebarSearchRequest, sidebarRequestConsumed: { id in
+                                               if sidebarSearchRequest?.id == id {
+                                                   sidebarSearchRequest = nil
+                                               }
+                                           })
+                                           .background(.background)
+                                           .safeAreaInset(edge: .top, spacing: 0) {
+                                               HStack {
+                                                   Text("Search").font(.headline)
+                                                   Spacer()
+                                                   Button("Close") { photosSearchPresented = false }
+                                                       .accessibilityIdentifier("photos-search-close")
+                                               }.padding().background(.bar)
+                                           }
+                                           .accessibilityIdentifier("photos-inline-search")
+                            }
+                        }
                     }
                 }
             ),
@@ -341,24 +368,47 @@ struct AppShellView: View {
             search: AnyView(
                 NativeTabContentGate(
                     destination: .search,
-                    title: "Search",
+                    title: "Explore",
                     activationState: tabContentActivationState
                 ) {
-                    NavigationStack(path: $searchPath) {
-                        SearchView(source: albumSource as? ImmichTimelineRepository, media: media,
-                                   assetDetails: assetDetails, showAccount: showAccount,
-                                   sidebarRequest: sidebarSearchRequest, sidebarRequestConsumed: { id in
-                                       if sidebarSearchRequest?.id == id {
-                                           sidebarSearchRequest = nil
-                                       }
-                                   })
+                    NavigationStack {
+                        if let source = albumSource as? ImmichTimelineRepository {
+                            LibraryRandomPhotosView(source: source, media: media, assetDetails: assetDetails,
+                                                    pageTitle: "Explore")
+                        } else {
+                            ContentUnavailableView("Explore", systemImage: "safari",
+                                                   description: Text("Connect to your library to explore photos."))
+                        }
                     }
                 }
             ),
             searchNavigationRequestID: sidebarSearchRequest?.id,
+            photosSearchPresented: photosSearchPresented,
             searchAccountGeneration: media.management.generation,
             locations: sessionController?.locations
         )
+    }
+
+    /// Search owns a small dedicated drag surface; ordinary grid scrolling keeps its recognizer.
+    private var photosSearchHandle: some View {
+        Button {
+            photosSearchPresented = true
+        } label: {
+            Label("Search", systemImage: "magnifyingglass")
+                .font(.subheadline)
+                .padding(.horizontal, 20).padding(.vertical, 10)
+                .frame(maxWidth: .infinity)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .background(.bar)
+        .accessibilityIdentifier("photos-search-handle")
+        .accessibilityHint("Opens search and library filters")
+        .simultaneousGesture(DragGesture(minimumDistance: 15).onEnded { value in
+            if value.translation.height < -30, abs(value.translation.height) > abs(value.translation.width) {
+                photosSearchPresented = true
+            }
+        })
     }
 
     private var sidebarShell: some View {
@@ -367,6 +417,7 @@ struct AppShellView: View {
             .task(id: sidebarCollectionRequest?.id) { await openSidebarCollection() }
             .onChange(of: media.management.generation) { _, _ in
                 sidebarSearchRequest = nil
+                photosSearchPresented = false
                 sidebarCollectionRequest = nil
                 sidebarNavigationFailed = false
                 if sidebarOwnsLibraryPath {
@@ -577,8 +628,9 @@ struct AppShellView: View {
                 if current != .library {
                     sidebarCollectionRequest = nil
                 }
-                if current != .search {
+                if current != .photos {
                     sidebarSearchRequest = nil
+                    photosSearchPresented = false
                 }
                 if current == .albums || current == .library {
                     librarySection = current
@@ -675,13 +727,13 @@ struct AppShellView: View {
             librarySection = .albums
             tabSelectionState.selection = .albums
         case let .savedSearch(query):
-            searchPath = NavigationPath()
+            photosSearchPresented = true
             sidebarSearchRequest = LibrarySidebarSearchRequest(owner: owner, query: query, showsPresets: false)
-            tabSelectionState.selection = .search
+            tabSelectionState.selection = .photos
         case .savedSearches:
-            searchPath = NavigationPath()
+            photosSearchPresented = true
             sidebarSearchRequest = LibrarySidebarSearchRequest(owner: owner, query: nil, showsPresets: true)
-            tabSelectionState.selection = .search
+            tabSelectionState.selection = .photos
         case .favorites, .archive, .trash:
             sidebarCollectionRequest = LibrarySidebarCollectionRequest(owner: owner, action: action)
             librarySection = .library

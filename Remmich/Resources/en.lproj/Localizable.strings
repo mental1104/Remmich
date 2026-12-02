@@ -1852,3 +1852,93 @@
 "Photo source has not been confirmed" = "Photo source has not been confirmed";
 
 "Photo source" = "Photo source";
+
+"Explore" = "Explore";
+
+"Download Queue" = "Download Queue";
+
+"Animated SVG" = "Animated SVG";
+
+"Animation could not be loaded." = "Animation could not be loaded.";
+
+"Loading animation" = "Loading animation";
+
+"Little planet" = "Little planet";
+
+"Perspective view" = "Perspective view";
+
+"Opens search and library filters" = "Opens search and library filters";
+
+"Phone photo library" = "Device photo library";
+
+"Refresh phone photo library" = "Refresh phone photo library";
+
+"Browse your Photos library before uploading. This page never starts a backup." = "Browse your Photos library before uploading. This page never starts a backup.";
+
+"Photos available to Remmich will appear here." = "Photos available to Remmich will appear here.";
+
+"Syncing local search index…" = "Syncing local search index…";
+
+"Refresh local search index" = "Refresh local search index";
+
+"Related cloud suggestions follow local results." = "Related cloud suggestions follow local results.";
+
+"The local search index is not ready. Keep this page open while it syncs." = "The local search index is not ready. Keep this page open while it syncs.";
+
+"The search index could not refresh. Previously synced results are still available." = "The search index could not refresh. Previously synced results are still available.";
+
+"The search index changed. Search again to refresh these results." = "The search index changed. Search again to refresh these results.";
+
+"The search index could not be verified. The last accepted index is retained." = "The search index could not be verified. The last accepted index is retained.";
+
+"The local search index could not be read or saved." = "The local search index could not be read or saved.";
+
+"visible" = "visible";
+
+"saved" = "saved";
+
+"Loading phone photo library…" = "Loading device photo library…";
+
+"Storage presence" = "Storage presence";
+
+"Checking storage presence…" = "Checking storage presence…";
+
+"In Photos and Immich" = "In Photos and Immich";
+
+"In Photos; no identical original in this account" = "In Photos; no identical original in this account";
+
+"In Immich; Photos association not confirmed" = "In Immich; Photos association not confirmed";
+
+"Storage presence not confirmed" = "Storage presence not confirmed";
+
+"The still image was checked. Live Photo motion is not verified." = "The still image was checked. Live Photo motion is not verified.";
+
+"Presence is separate from a completed backup receipt." = "Presence is separate from a completed backup receipt.";
+
+"Syncing photo details…" = "Syncing photo details…";
+
+"Syncing tags…" = "Syncing tags…";
+
+"Syncing albums and recognized text…" = "Syncing albums and recognized text…";
+
+"The local search index could not be completed. Retry the sync." = "The local search index could not be completed. Retry the sync.";
+
+"The local search index is not ready. Refresh it before searching." = "The local search index is not ready. Refresh it before searching.";
+
+"The search index did not pass verification. Retry the sync." = "The search index did not pass verification. Retry the sync.";
+
+"Syncing album membership…" = "Syncing album membership…";
+
+"Syncing recognized text…" = "Syncing recognized text…";
+
+"Retrying recognized text sync…" = "Retrying recognized text sync…";
+
+"Downloading recognized text…" = "Downloading recognized text…";
+
+"Retrying recognized text download…" = "Retrying recognized text download…";
+
+"Indexing recognized text…" = "Indexing recognized text…";
+
+"The first local index is not ready. Search currently uses the server." = "The first local index is not ready. Search currently uses the server.";
+
+"Check again" = "Check again";

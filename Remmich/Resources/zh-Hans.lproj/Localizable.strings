@@ -1852,3 +1852,93 @@
 "Photo source has not been confirmed" = "照片来源尚待确认";
 
 "Photo source" = "照片来源";
+
+"Explore" = "探索";
+
+"Download Queue" = "下载队列";
+
+"Animated SVG" = "SVG 动画";
+
+"Animation could not be loaded." = "动画暂时无法加载。";
+
+"Loading animation" = "正在加载动画";
+
+"Little planet" = "小行星视角";
+
+"Perspective view" = "普通全景视角";
+
+"Opens search and library filters" = "打开搜索框与图库筛选条件";
+
+"Phone photo library" = "本机相簿";
+
+"Refresh phone photo library" = "刷新本机相簿";
+
+"Browse your Photos library before uploading. This page never starts a backup." = "浏览尚未上传的手机照片；打开此页不会启动备份。";
+
+"Photos available to Remmich will appear here." = "Remmich 获准访问的照片会显示在这里。";
+
+"Syncing local search index…" = "正在同步本地搜索索引…";
+
+"Refresh local search index" = "刷新本地搜索索引";
+
+"Related cloud suggestions follow local results." = "本地结果后附有云端相关建议。";
+
+"The local search index is not ready. Keep this page open while it syncs." = "本地搜索索引尚未就绪，请保持此页打开以完成同步。";
+
+"The search index could not refresh. Previously synced results are still available." = "搜索索引刷新失败，仍可使用之前同步的结果。";
+
+"The search index changed. Search again to refresh these results." = "搜索索引已更新，请重新搜索。";
+
+"The search index could not be verified. The last accepted index is retained." = "本次搜索索引未通过校验，已保留之前验证的索引。";
+
+"The local search index could not be read or saved." = "本地搜索索引无法读取或保存。";
+
+"visible" = "项可见";
+
+"saved" = "项已保存";
+
+"Loading phone photo library…" = "正在载入本机相簿…";
+
+"Storage presence" = "照片所在位置";
+
+"Checking storage presence…" = "正在核验照片所在位置…";
+
+"In Photos and Immich" = "本机相簿和 Immich 都有";
+
+"In Photos; no identical original in this account" = "本机有；当前 Immich 账号未找到同一原片";
+
+"In Immich; Photos association not confirmed" = "Immich 有；尚未确认本机关联";
+
+"Storage presence not confirmed" = "照片所在位置尚未确认";
+
+"The still image was checked. Live Photo motion is not verified." = "已核验静态照片，实况动态部分尚未核验。";
+
+"Presence is separate from a completed backup receipt." = "存在状态与完整备份回执分别核验。";
+
+"Syncing photo details…" = "正在同步照片信息…";
+
+"Syncing tags…" = "正在同步标签…";
+
+"Syncing albums and recognized text…" = "正在同步相簿和识别文字…";
+
+"The local search index could not be completed. Retry the sync." = "本地搜索索引尚未同步完成，请重试同步。";
+
+"The local search index is not ready. Refresh it before searching." = "本地搜索索引尚未就绪，请先刷新索引。";
+
+"The search index did not pass verification. Retry the sync." = "本次搜索索引未通过校验，请重试同步。";
+
+"Syncing album membership…" = "正在同步相簿归属…";
+
+"Syncing recognized text…" = "正在同步识别文字…";
+
+"Retrying recognized text sync…" = "正在重试识别文字同步…";
+
+"Downloading recognized text…" = "正在下载识别文字…";
+
+"Retrying recognized text download…" = "正在重试下载识别文字…";
+
+"Indexing recognized text…" = "正在写入本地识别文字索引…";
+
+"The first local index is not ready. Search currently uses the server." = "首次本地索引尚未完成，当前使用服务器搜索。";
+
+"Check again" = "重新核验";

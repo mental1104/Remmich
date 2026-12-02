@@ -12,6 +12,10 @@ nonisolated protocol NativeSearchReading: Sendable {
     func search(_ query: NativeSearchQuery, continuation: NativeSearchContinuation?) async throws -> NativeSearchPage
 }
 
+nonisolated protocol NativeSearchSupplementing: Sendable {
+    func supplement(_ query: NativeSearchQuery) async throws -> [TimelineAssetSummary]
+}
+
 extension ImmichTimelineRepository: NativeSearchReading {}
 
 /// 管理查询及分页的发布权；外部账户变化必须invalidate，迟到响应不改变新状态。
@@ -22,12 +26,18 @@ final class NativeSearchStore {
     private(set) var error: String?
     private(set) var hasSearched = false
     private(set) var continuation: NativeSearchContinuation?
+    private var primaryAssets: [TimelineAssetSummary] = []
+    private var cloudAssets: [TimelineAssetSummary] = []
+    private(set) var cloudSupplementCount = 0
+    private var supplementTask: Task<Void, Never>?
     private var generation = UUID()
     private var query = NativeSearchQuery()
     private var consumedContinuations: Set<NativeSearchContinuation> = []
 
     /// 清除本查询/账户的结果与续页状态，已经在途的响应失去发布权。
     func invalidate() {
+        supplementTask?.cancel(); supplementTask = nil
+        primaryAssets = []; cloudAssets = []; cloudSupplementCount = 0
         generation = UUID()
         assets = []
         error = nil
@@ -70,8 +80,22 @@ final class NativeSearchStore {
                 hasSearched = true
                 return
             }
-            var ids = Set(assets.map(\.id))
-            assets += page.assets.filter { ids.insert($0.id).inserted }
+            var ids = Set(primaryAssets.map(\.id))
+            primaryAssets += page.assets.filter { ids.insert($0.id).inserted }
+            publishResults()
+            if continuation == nil, let supplemental = source as? any NativeSearchSupplementing {
+                let requested = query
+                supplementTask = Task { [weak self] in
+                    do {
+                        let extra = try await supplemental.supplement(requested)
+                        guard let self, !Task.isCancelled, generation == owner else { return }
+                        cloudAssets = extra
+                        publishResults()
+                    } catch {
+                        // Optional cloud suggestions cannot replace local results or surface an error.
+                    }
+                }
+            }
             if let continuation {
                 consumedContinuations.insert(continuation)
             }
@@ -81,9 +105,16 @@ final class NativeSearchStore {
             guard owner == generation, !Task.isCancelled, !(error is CancellationError),
                   (error as? TimelineReadError) != .staleGeneration else { return }
             // 不泄露原始响应与查询内容，失败页允许用户重试。
-            self.error = (error as? NativeSearchError)?.errorDescription
+            self.error = (error as? LocalSearchFailure)?.errorDescription ?? (error as? NativeSearchError)?.errorDescription
                 ?? "Search could not be loaded. Check connection and server version."
         }
+    }
+
+    private func publishResults() {
+        var ids = Set(primaryAssets.map(\.id))
+        let extras = cloudAssets.filter { ids.insert($0.id).inserted }
+        cloudSupplementCount = extras.count
+        assets = primaryAssets + extras
     }
 }
 

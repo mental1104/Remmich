@@ -38,6 +38,15 @@ struct LibraryView: View {
                 LibraryHubScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         LibraryHubCardLayout {
+                            NavigationLink {
+                                DevicePhotosView(scope: MediaAccountScope(session: session), media: media, tabSelectionState: tabSelectionState,
+                                                 viewerPresentations: viewerPresentations, tabBarTop: tabBarTop)
+                            } label: {
+                                LibraryCollectionCard(title: L10n.string("Phone photo library"), count: nil,
+                                                      symbol: "photo.on.rectangle", appearance: .glass) { EmptyView() }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("library-phone-photo-library")
                             if let exports, !exports.ready || !exports.jobs.isEmpty {
                                 let newest = exports.latestCompletedDownload
                                 LibraryHubLink {

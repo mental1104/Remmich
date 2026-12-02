@@ -2,6 +2,7 @@
     import AVFoundation
     import Darwin
     import Foundation
+    import Nuke
     import UIKit
 
     /// 显式 UUID 清单驱动真实详情页逐项播放；只读当前账号，不改源策略、备份或网络地址。
@@ -9,7 +10,7 @@
         /// 单个私人样本；group 仅接受两个公开分组代号，不接收文件名或路径。
         struct Sample: Decodable { let id: UUID; let group: String }
         /// 与启动 UUID 绑定的有界清单；network 只是报告标签，不改变网络行为。
-        struct Input: Decodable { let run: UUID; let network: String; let samples: [Sample]; let panorama: Bool? }
+        struct Input: Decodable { let run: UUID; let network: String; let samples: [Sample]; let panorama: Bool?; let warmupPhotoID: UUID? }
         static var current: VideoCohortAcceptance?
         private let run: UUID
         private var rows: [[String: Any]] = []
@@ -65,7 +66,7 @@
                     guard input.run == run, ["lan", "weak"].contains(input.network),
                           !input.samples.isEmpty, input.samples.count <= 40,
                           Set(input.samples.map(\.id)).count == input.samples.count,
-                          input.samples.allSatisfy({ ["huangshan", "sun", "panorama-mp4", "panorama-insv"].contains($0.group) }) else { throw CancellationError() }
+                          input.samples.allSatisfy({ ["huangshan", "sun", "flat", "panorama-mp4", "panorama-insv"].contains($0.group) }) else { throw CancellationError() }
                     // DEBUG批次先等待启动路由稳定；打开详情后的代际保护保持严格。
                     let login = media.playbackSessionGeneration
                     var candidateGeneration = media.management.generation
@@ -105,13 +106,49 @@
                         report["executionEnvironment"] = "device"
                     #endif
                     write("starting")
+                    if let photoID = input.warmupPhotoID {
+                        guard input.network == "lan", let client = media.management.client,
+                              let pipeline = media.pipeline else { throw CancellationError() }
+                        let photo = try await client.acceptancePhotoSummary(photoID)
+                        guard media.scope == scope, media.management.generation == owner,
+                              media.activeAPIURL == endpoint, !Task.isCancelled,
+                              var request = media.imageRequest(for: MediaLibraryController.viewerOriginalDescriptor(for: photo),
+                                                               useSavedPhotos: false, useLocalPhotos: false) else { throw CancellationError() }
+                        // Explicit network warmup uses the production authenticated image pipeline.
+                        // No sample, link speed or video source-selection result is injected.
+                        request.options.insert(.reloadIgnoringCachedData)
+                        let started = Date()
+                        let bytes = try await pipeline.data(for: request).0
+                        try Task.checkCancellation()
+                        for _ in 0 ..< 20 {
+                            guard media.scope == scope, media.management.generation == owner,
+                                  media.activeAPIURL == endpoint else { throw CancellationError() }
+                            if media.videoNetworkDiagnostics(originalBitrate: nil)["hasMeasurement"] as? Bool == true {
+                                break
+                            }
+                            try await Task.sleep(for: .milliseconds(100))
+                        }
+                        report["warmupMethod"] = "explicitServerOriginalRead"
+                        report["warmupPhotoBytes"] = bytes.count
+                        report["warmupSeconds"] = Date().timeIntervalSince(started)
+                        report["warmupMeasurement"] = media.videoNetworkDiagnostics(originalBitrate: nil)
+                        write("starting")
+                    }
                     for (index, sample) in input.samples.enumerated() {
                         try Task.checkCancellation()
                         guard media.scope == scope, media.management.generation == owner,
                               media.activeAPIURL == endpoint, UIApplication.shared.applicationState == .active else { throw CancellationError() }
                         let id = sample.id.uuidString.lowercased()
-                        guard let asset = selected[id], asset.mediaKind == .video else {
-                            rows.append(["index": index + 1, "group": sample.group, "assetID": id, "passed": false, "failure": "notInAcceptedVideoIndex"])
+                        var candidate = selected[id]
+                        var metadataSource = "acceptedIndex"
+                        if candidate == nil, let client = media.management.client {
+                            candidate = try? await client.acceptanceVideoSummary(sample.id)
+                            metadataSource = "freshAuthenticatedSameOwnerRead"
+                        }
+                        guard media.scope == scope, media.management.generation == owner,
+                              media.activeAPIURL == endpoint, !Task.isCancelled else { throw CancellationError() }
+                        guard let asset = candidate, asset.mediaKind == .video else {
+                            rows.append(["index": index + 1, "group": sample.group, "assetID": id, "passed": false, "failure": "selectedVideoNotVerified"])
                             write("running"); continue
                         }
                         selectedID = id; session = nil; firstFrame = nil
@@ -185,12 +222,17 @@
                             panoramaEvidence["windowRequests"] = before
                             panoramaEvidence["itemInstalls"] = session.panoramaItemInstallCount
                             panoramaEvidence["samePlayerItem"] = session.panoramaItemInstallCount == 1
-                            for step in 0 ..< 3 {
+                            for step in 0 ..< 4 {
                                 if step == 1 {
                                     session.panoramaViewport = session.panoramaViewport.dragged(x: 0.22, y: -0.06)
                                 }
                                 if step == 2 {
                                     session.panoramaViewport = session.panoramaViewport.zoomed(scale: 1.8)
+                                }
+                                if step == 3 {
+                                    session.panoramaViewport = session.panoramaViewport.toggledProjection()
+                                    panoramaEvidence["littlePlanetProjection"] = session.panoramaViewport.isLittlePlanet
+                                    panoramaEvidence["littlePlanetZoom"] = session.panoramaViewport.fieldOfView
                                 }
                                 let name = "panorama-\(run.uuidString)-\(index)-\(step).png"
                                 let url = URL.documentsDirectory.appending(path: name)
@@ -204,13 +246,18 @@
                         let passed = firstFrame != nil && maximumPosition >= target && !playbackFailure
                             && (input.panorama != true || (panoramaEvidence["noGenerationBeforePlay"] as? Bool == true
                                     && panoramaEvidence["pauseStopsWindowRequests"] as? Bool == true
-                                    && panoramaEvidence["samePlayerItem"] as? Bool == true))
+                                    && panoramaEvidence["samePlayerItem"] as? Bool == true
+                                    && panoramaEvidence["littlePlanetProjection"] as? Bool == true
+                                    && (0 ..< 4).allSatisfy { panoramaEvidence["capture\($0)"] as? Bool == true }))
                         var row: [String: Any] = ["index": index + 1, "group": sample.group, "assetID": id,
                                                   "passed": passed, "elapsedSeconds": elapsed, "positionSeconds": maximumPosition,
                                                   "targetPositionSeconds": target, "playerFailed": playbackFailure, "stalls": stalls,
                                                   "observedBitrate": observed, "indicatedBitrate": events.last?.indicatedBitrate ?? 0,
                                                   "bytes": events.reduce(Int64(0)) { $0 + $1.numberOfBytesTransferred },
                                                   "origin": selectedOrigin, "transport": selectedTransport]
+                        row["metadataSource"] = metadataSource
+                        row["networkSelection"] = media.videoNetworkDiagnostics(originalBitrate: session?.originalBitrateEstimate)
+                        row["networkSelectionAtOpen"] = session?.networkSelectionAtOpen ?? [:]
                         row["panorama"] = panoramaEvidence
                         row["audioCodec"] = session?.metadata?.audioCodec ?? "unknown"
                         row["playerMuted"] = session?.player.isMuted ?? true

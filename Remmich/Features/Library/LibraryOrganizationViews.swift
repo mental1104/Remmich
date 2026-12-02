@@ -5,6 +5,7 @@ struct LibraryRandomPhotosView: View {
     let source: any OrganizationReading
     let media: MediaLibraryController
     let assetDetails: any AssetDetailReading
+    var pageTitle: String = "Random photos"
     @State private var store = RandomPhotosStore()
     @State private var selection: RandomPhotoSelection?
     @State private var refreshTask: Task<Void, Never>?
@@ -53,13 +54,20 @@ struct LibraryRandomPhotosView: View {
             }.padding(.vertical)
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            LibraryPageHeader(title: "Random photos") {
+            HStack {
+                if pageTitle == "Explore" {
+                    Text("Explore").font(.title2.bold())
+                    Spacer()
+                }
+                if pageTitle != "Explore" {
+                    LibraryPageHeader(title: pageTitle) { EmptyView() }
+                }
                 Button(action: beginRefresh) {
                     Image(systemName: "shuffle").frame(width: 44, height: 44)
                 }
                 .accessibilityLabel("Shuffle again")
                 .accessibilityIdentifier("random-photos-shuffle")
-            }
+            }.padding(.horizontal)
         }
         .toolbar(.hidden, for: .navigationBar)
         .refreshable { await store.refresh(source: source) }

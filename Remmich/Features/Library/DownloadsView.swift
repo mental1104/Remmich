@@ -63,6 +63,7 @@ struct DownloadsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
     let exports: MediaExportController
+    var pageTitle: String = "Save History"
     var backAction: (() -> Void)?
     var contentHeightChanged: ((CGFloat) -> Void)?
     var headerDrag: ((MediaExportHeaderDirection) -> Void)?
@@ -122,7 +123,7 @@ struct DownloadsView: View {
                     measuredHeaderHeight = ceil(size.height)
                 }
             } else {
-                LibraryPageHeader(title: "Save History") {
+                LibraryPageHeader(title: L10n.string(pageTitle)) {
                     clearButton
                         .buttonStyle(.glass)
                         .buttonBorderShape(.circle)

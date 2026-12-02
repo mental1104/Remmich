@@ -54,6 +54,8 @@ final class MediaLibraryController {
     private(set) var pipeline: ImagePipeline?
     private(set) var downloadService: MediaDownloadService?
     private let imageDataLoader: (any DataLoading)?
+    @ObservationIgnored weak var storagePresenceOwner: MediaLibraryController?
+    let localSearch = LocalSearchController()
     let savedPhotosLibrary: SavedPhotosLibrary?
     let localMediaMatches: LocalMediaMatchController
     @ObservationIgnored private let localPhotoReader: any LocalPhotoMediaReading
@@ -327,7 +329,10 @@ final class MediaLibraryController {
             clearAll()
             let clearedAt = Date()
             scope = nextScope
-            let pipeline = Self.makePipeline(scope: nextScope, imageDataLoader: imageDataLoader)
+            videoNetworkSample = nil
+            let pipeline = Self.makePipeline(scope: nextScope, imageDataLoader: imageDataLoader, metric: { [weak self] sample in
+                Task { @MainActor [weak self] in self?.acceptVideoNetworkSample(sample, scope: nextScope) }
+            })
             self.pipeline = pipeline
             let dataCache = pipeline.configuration.dataCache
             exportManifestLoad = Task.detached(priority: .utility) {
@@ -357,6 +362,7 @@ final class MediaLibraryController {
         self.session = session
         activeAPIURL = activeEndpoint
         management.configure(session: session, endpoint: activeEndpoint)
+        localSearch.configure(scope: nextScope, client: management.client, owner: management.generation)
         photoBackups.automaticConditionsChanged(using: management, scope: nextScope)
         photoBackupAlbumAutomation.conditionsChanged(using: management, scope: nextScope)
         localMediaMatches.restoreAndRefresh(using: management, scope: nextScope)
@@ -373,6 +379,7 @@ final class MediaLibraryController {
     func updateRoute(_ endpoint: URL?) {
         activeAPIURL = endpoint
         management.configure(session: session, endpoint: endpoint)
+        localSearch.configure(scope: scope, client: management.client, owner: management.generation)
         photoBackups.automaticConditionsChanged(using: management, scope: scope)
         photoBackupAlbumAutomation.conditionsChanged(using: management, scope: scope)
         localMediaMatches.restoreAndRefresh(using: management, scope: scope)
@@ -383,10 +390,48 @@ final class MediaLibraryController {
         }
     }
 
+    @ObservationIgnored private var videoNetworkSample: VideoNetworkSample?
+    @ObservationIgnored private var videoUnmeteredWiFi = false
+    private(set) var videoNetworkRevision = 0
+
+    /// Called by the existing NWPath monitor, including before its initial route-evaluation fast exit.
+    func videoNetworkPathChanged(unmeteredWiFi: Bool) {
+        videoUnmeteredWiFi = unmeteredWiFi
+        videoNetworkSample = nil
+        videoNetworkRevision &+= 1
+    }
+
+    var shouldConserveVideoBandwidth: Bool {
+        !videoUnmeteredWiFi
+    }
+
+    func shouldPreferOriginalVideo(originalBitrate: Double?) -> Bool {
+        guard let activeAPIURL, let sample = videoNetworkSample else { return false }
+        return sample.prefersOriginal(endpoint: activeAPIURL, unmeteredWiFi: videoUnmeteredWiFi,
+                                      originalBitrate: originalBitrate, now: Date())
+    }
+
+    #if DEBUG
+        func videoNetworkDiagnostics(originalBitrate: Double?) -> [String: Any] {
+            ["originalBitrateMbps": (originalBitrate ?? 0) / 1_000_000,
+             "unmeteredWiFi": videoUnmeteredWiFi,
+             "hasMeasurement": videoNetworkSample != nil,
+             "privatePeer": videoNetworkSample?.privatePeer ?? false,
+             "measuredMbps": (videoNetworkSample?.bitsPerSecond ?? 0) / 1_000_000,
+             "sampleAgeSeconds": videoNetworkSample.map { Date().timeIntervalSince($0.recordedAt) } ?? -1,
+             "originalEligible": shouldPreferOriginalVideo(originalBitrate: originalBitrate)]
+        }
+    #endif
+
+    private func acceptVideoNetworkSample(_ sample: VideoNetworkSample, scope: MediaAccountScope) {
+        guard self.scope == scope, let activeAPIURL, VideoNetworkSample.sameOrigin(sample.endpoint, activeAPIURL) else { return }
+        videoNetworkSample = sample
+    }
+
     func exportTransferOwner(using transfers: LibraryTransferQueue) async throws -> LibraryTransferOwner {
         guard let session, let scope else { throw CancellationError() }
         let restored = await transfers.restoredExportOwner(session: session)
-        guard let endpoint = restored?.endpoint ?? activeAPIURL else { throw MediaExportFailure.connectionRequired }
+        guard let endpoint = activeAPIURL ?? restored?.endpoint else { throw MediaExportFailure.connectionRequired }
         try await transfers.configure(session: session, endpoint: endpoint)
         guard self.scope == scope, self.session == session else { throw CancellationError() }
         return LibraryTransferOwner(session: session, endpoint: endpoint)
@@ -1283,6 +1328,30 @@ final class MediaLibraryController {
         return imageRequest(for: descriptor, priority: .high)
     }
 
+    /// SVG animation needs source bytes, not the preferred-image request's decoded ImageContainer.
+    /// Keep the same source resolution and account fences; a Photos association never falls back to the server here.
+    func viewerSVGData(for asset: TimelineAssetSummary) async throws -> Data {
+        guard asset.mediaKind == .image, let scope, let pipeline else { throw URLError(.resourceUnavailable) }
+        let owner = management.generation
+        let association = try await localMediaMatches.resolveDisplayAssociation(assetID: asset.id,
+                                                                                revision: asset.thumbnailRevision, using: management)
+        try validateLocalMediaContext(scope: scope, accountGeneration: owner)
+        guard association == nil,
+              !localMediaMatches.requiresConfirmedPhotoSource
+              || localMediaMatches.permitsImmichFallback(assetID: asset.id, revision: asset.thumbnailRevision)
+        else { throw LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed }
+        guard let request = imageRequest(for: Self.viewerOriginalDescriptor(for: asset), priority: .high,
+                                         useSavedPhotos: false, useLocalPhotos: false) else { throw URLError(.resourceUnavailable) }
+        let bytes = try await pipeline.data(for: request).0
+        try validateLocalMediaContext(scope: scope, accountGeneration: owner)
+        guard localMediaMatches.association(assetID: asset.id, revision: asset.thumbnailRevision) == nil,
+              !localMediaMatches.requiresConfirmedPhotoSource
+              || localMediaMatches.permitsImmichFallback(assetID: asset.id, revision: asset.thumbnailRevision)
+        else { throw LocalPhotoDisplayEvidencePending.photoSourceNotConfirmed }
+        recordMediaOrigin(.immichResource, assetID: asset.id, revision: asset.thumbnailRevision)
+        return bytes
+    }
+
     func beginViewerSession(id: UUID) {
         viewerSessionIDs.insert(id)
     }
@@ -1991,6 +2060,7 @@ final class MediaLibraryController {
         localPhotoFallbackPipeline?.invalidate()
         localPhotoFallbackPipeline = nil; localPhotoFallbackOwner = nil
         management.configure(session: nil, endpoint: nil)
+        localSearch.configure(scope: nil, client: nil, owner: management.generation)
         // 换号先撤销旧scope，但前台事实由scene生命周期维护；新账号配置后仍须能读取其独立开关。
         photoBackups.automaticConditionsChanged(using: management, scope: nil)
         photoBackupAlbumAutomation.conditionsChanged(using: management, scope: nil)
@@ -2087,7 +2157,9 @@ final class MediaLibraryController {
         }
     }
 
-    private static func makePipeline(scope: MediaAccountScope, imageDataLoader: (any DataLoading)?) -> ImagePipeline {
+    private static func makePipeline(scope: MediaAccountScope, imageDataLoader: (any DataLoading)?,
+                                     metric: @escaping @Sendable (VideoNetworkSample) -> Void) -> ImagePipeline
+    {
         let startedAt = Date()
         #if DEBUG
             // Keep Nuke's decode/load intervals visible in Instruments so a cold tab-switch
@@ -2112,7 +2184,7 @@ final class MediaLibraryController {
             configuration.urlCache = nil
             configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
             let loader = DataLoader(configuration: configuration)
-            loader.delegate = MediaRedirectAuthorizationDelegate()
+            loader.delegate = MediaRedirectAuthorizationDelegate(metric: metric)
             loader.prefersIncrementalDelivery = true
             return loader
         }
@@ -2279,6 +2351,22 @@ final nonisolated class MediaRedirectAuthorizationDelegate: NSObject,
     URLSessionTaskDelegate,
     @unchecked Sendable
 {
+    private let metric: (@Sendable (VideoNetworkSample) -> Void)?
+
+    init(metric: (@Sendable (VideoNetworkSample) -> Void)? = nil) {
+        self.metric = metric
+    }
+
+    func urlSession(_: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard task.countOfBytesReceived >= 65536, let endpoint = task.originalRequest?.url,
+              let value = metrics.transactionMetrics.last, value.resourceFetchType == .networkLoad,
+              let response = value.response as? HTTPURLResponse, (200 ... 299).contains(response.statusCode),
+              let start = value.responseStartDate, let end = value.responseEndDate,
+              end.timeIntervalSince(start) >= 0.005, let address = value.remoteAddress else { return }
+        metric?(.init(endpoint: endpoint, privatePeer: VideoNetworkSample.isPrivatePeer(address),
+                      bitsPerSecond: Double(task.countOfBytesReceived) * 8 / end.timeIntervalSince(start), recordedAt: end))
+    }
+
     func urlSession(
         _: URLSession,
         task: URLSessionTask,

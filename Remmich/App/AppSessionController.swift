@@ -847,6 +847,8 @@ final class AppSessionController {
         lastNetworkPathSignature = signature
         hasReceivedNetworkPath = true
         media.exports.networkAvailabilityChanged(available: signature.status == "satisfied")
+        media.videoNetworkPathChanged(unmeteredWiFi: signature.status == "satisfied" && signature.usesWiFi
+            && !signature.usesOther && !signature.isExpensive && !signature.isConstrained)
         // NWPathMonitor always delivers one callback immediately on `.start()`, whether or not
         // anything changed. Discarding that noise avoids redundantly revalidating a route that
         // just connected a moment earlier (e.g., right after a fresh login). Saved-session
@@ -1351,6 +1353,8 @@ private nonisolated struct NetworkPathSignature: Equatable, Sendable {
     let gateways: [String]
     let isExpensive: Bool
     let isConstrained: Bool
+    let usesWiFi: Bool
+    let usesOther: Bool
     let supportsDNS: Bool
     let supportsIPv4: Bool
     let supportsIPv6: Bool
@@ -1361,6 +1365,8 @@ private nonisolated struct NetworkPathSignature: Equatable, Sendable {
             .map { "\($0.type):\($0.name)" }
             .sorted()
         gateways = path.gateways.map(String.init(describing:)).sorted()
+        usesWiFi = path.usesInterfaceType(.wifi)
+        usesOther = path.usesInterfaceType(.other)
         isExpensive = path.isExpensive
         isConstrained = path.isConstrained
         supportsDNS = path.supportsDNS
@@ -1376,6 +1382,8 @@ private nonisolated struct NetworkPathSignature: Equatable, Sendable {
             gateways: [],
             isExpensive: !usesWiFi,
             isConstrained: false,
+            usesWiFi: usesWiFi,
+            usesOther: false,
             supportsDNS: true,
             supportsIPv4: true,
             supportsIPv6: true
@@ -1388,6 +1396,8 @@ private nonisolated struct NetworkPathSignature: Equatable, Sendable {
         gateways: [String],
         isExpensive: Bool,
         isConstrained: Bool,
+        usesWiFi: Bool,
+        usesOther: Bool,
         supportsDNS: Bool,
         supportsIPv4: Bool,
         supportsIPv6: Bool
@@ -1397,6 +1407,8 @@ private nonisolated struct NetworkPathSignature: Equatable, Sendable {
         self.gateways = gateways
         self.isExpensive = isExpensive
         self.isConstrained = isConstrained
+        self.usesWiFi = usesWiFi
+        self.usesOther = usesOther
         self.supportsDNS = supportsDNS
         self.supportsIPv4 = supportsIPv4
         self.supportsIPv6 = supportsIPv6

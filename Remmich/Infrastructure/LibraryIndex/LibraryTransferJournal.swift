@@ -335,3 +335,12 @@ nonisolated struct LibraryTransferJournal: Codable, Sendable {
         #endif
     }
 }
+
+/// A cold-restored GET with no received bytes for two minutes can safely be retried.
+/// Never retire a moving/partially downloaded task, another lane, or an unknown-age task.
+nonisolated enum LibraryTransferRestorePolicy {
+    static func retireZeroByteExport(isExport: Bool, submittedAt: Date?, receivedBytes: Int64, now: Date) -> Bool {
+        guard isExport, receivedBytes == 0, let submittedAt else { return false }
+        return now.timeIntervalSince(submittedAt) >= 120
+    }
+}

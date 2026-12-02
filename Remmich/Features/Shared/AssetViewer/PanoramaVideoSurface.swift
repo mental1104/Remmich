@@ -163,7 +163,7 @@ struct PanoramaVideoSurface: UIViewRepresentable {
                 let encoder = command.makeRenderCommandEncoder(descriptor: descriptor) else { return }
             let viewport = session.panoramaViewport
             var uniforms = SIMD4<Float>(viewport.yaw, viewport.pitch,
-                                        tan(viewport.fieldOfView * .pi / 360), Float(view.drawableSize.width / view.drawableSize.height))
+                                        viewport.fieldOfView, Float(view.drawableSize.width / view.drawableSize.height))
             encoder.setRenderPipelineState(pipeline)
             encoder.setFragmentTexture(texture, index: 0)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
@@ -240,7 +240,7 @@ struct PanoramaVideoSurface: UIViewRepresentable {
             valid = false; lastFrame = nil; displayedItem = nil; session = nil
         }
 
-        /// 由视口射线直接采样等距柱状纹理；没有外部球体、相机平移或小行星投影。
+        /// 同一解码纹理连续过渡透视与小行星的立体投影，不重建播放器或请求另一份视频。
         private static let shader = """
         #include <metal_stdlib>
         using namespace metal;
@@ -250,11 +250,20 @@ struct PanoramaVideoSurface: UIViewRepresentable {
             float2 p = float2((id << 1) & 2, id & 2);
             return { float4(p * 2.0 - 1.0, 0, 1), p };
         }
-        // v 是经度、纬度、半视场角正切和画幅比；射线旋转后映射到原始经纬纹理。
+        // v 是经度、纬度、缩放角度和画幅比；超过 100 度连续进入立体投影。
         fragment float4 panoramaFragment(Vertex in [[stage_in]], texture2d<float> image [[texture(0)]],
                                          constant float4 &v [[buffer(0)]]) {
             float2 p = in.uv * 2.0 - 1.0;
-            float3 ray = normalize(float3(p.x * v.w * v.z, p.y * v.z, 1.0));
+            float fov = clamp(v.z, 35.0, 240.0);
+            float tangent = tan(min(fov, 100.0) * M_PI_F / 360.0);
+            float3 perspective = normalize(float3(p.x * v.w * tangent, p.y * tangent, 1.0));
+            float scale = mix(0.7, 2.5, clamp((fov - 100.0) / 140.0, 0.0, 1.0));
+            float2 q = float2(p.x * v.w, p.y) * scale / min(v.w, 1.0);
+            float radius2 = dot(q, q);
+            // Inverse stereographic projection: ground at the center and sky around the planet.
+            float3 planet = float3(2.0 * q.x, radius2 - 1.0, 2.0 * q.y) / (radius2 + 1.0);
+            float blend = smoothstep(100.0, 160.0, fov);
+            float3 ray = normalize(mix(perspective, planet, blend));
             float3 pitched = float3(ray.x, ray.y * cos(v.y) + ray.z * sin(v.y),
                                    ray.z * cos(v.y) - ray.y * sin(v.y));
             float3 r = float3(pitched.x * cos(v.x) + pitched.z * sin(v.x), pitched.y,

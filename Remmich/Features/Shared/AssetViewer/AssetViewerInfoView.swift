@@ -167,6 +167,7 @@ struct AssetViewerInfoView: View {
     let retry: () -> Void
     let loadFullResolution: () -> Void
     /// 当前展示资源的来源，不把Immich缓存命中称为网络传输。
+    var storagePresence: AnyView?
     var mediaReadOrigin: MediaReadOrigin?
     var place: PlaceLocation?
     var showsMap = false
@@ -269,6 +270,9 @@ struct AssetViewerInfoView: View {
 
     private func details(_ detail: AssetDetail, viewportSize: CGSize) -> some View {
         VStack(spacing: 16) {
+            if let storagePresence {
+                storagePresence
+            }
             if let description = detail.description?.trimmingCharacters(in: .whitespacesAndNewlines),
                !description.isEmpty
             {

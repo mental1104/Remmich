@@ -26,6 +26,10 @@ struct MyView: View {
                 if LiveDeviceAcceptanceProbe.current?.claimNavigation(.cache) == true {
                     showsAcceptanceIndex = true
                 }
+                if let sessionController {
+                    await NativeBackupDeviceProbe.runIfRequested(backup: sessionController.media.photoBackups,
+                                                                 manager: sessionController.media.management)
+                }
             }
         #else
             content
@@ -48,9 +52,15 @@ struct MyView: View {
             if let sessionController {
                 Section("Backup & Sync") {
                     Button { showsBackup = true } label: {
-                        Label("Library Sync", systemImage: "arrow.triangle.2.circlepath.icloud")
+                        Label("Photo Backup", systemImage: "arrow.triangle.2.circlepath.icloud")
                     }
                     .accessibilityIdentifier("my-photo-backup")
+                    NavigationLink {
+                        DevicePhotosView(scope: MediaAccountScope(session: session), media: sessionController.media)
+                    } label: {
+                        Label("Phone photo library", systemImage: "photo.on.rectangle")
+                    }
+                    .accessibilityIdentifier("my-phone-photo-library")
                     NavigationLink {
                         settings(initialPage: .index)
                     } label: {
@@ -59,6 +69,23 @@ struct MyView: View {
                     Button { showsPartners = true } label: {
                         Label("Partner Sharing", systemImage: "person.2")
                     }
+                }
+            }
+            if let sessionController {
+                Section("Downloads") {
+                    NavigationLink {
+                        DownloadsView(exports: sessionController.media.exports, pageTitle: "Download Queue")
+                    } label: {
+                        HStack {
+                            Label("Download Queue", systemImage: "arrow.down.circle")
+                            Spacer()
+                            let activeCount = sessionController.media.exports.jobs.filter { $0.stage.isActive || $0.stage == .paused }.count
+                            if activeCount > 0 {
+                                Text(activeCount, format: .number).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .accessibilityIdentifier("my-download-queue")
                 }
             }
             Section("Settings") {

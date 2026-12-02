@@ -288,6 +288,7 @@ struct NativeAppTabShell: UIViewControllerRepresentable {
     let search: AnyView
     /// Explicit handoff across the retained search UIHostingController boundary.
     var searchNavigationRequestID: UUID?
+    var photosSearchPresented = false
     var searchAccountGeneration: UUID?
     var locations: AssetLocationStore?
 
@@ -438,7 +439,7 @@ struct NativeAppTabShell: UIViewControllerRepresentable {
         ) { [weak self] _ in self?.weeksController ?? UIViewController() }
 
         /// 普通搜索标签遵循数组顺序，保证“我的”始终在最右；不使用系统独立的尾部搜索槽。
-        private lazy var searchTab = UITab(title: L10n.string("Search", language: AppLanguage(rawValue: parent.languageCode)), image: UIImage(systemName: "magnifyingglass"), identifier: "search") { [weak self] _ in
+        private lazy var searchTab = UITab(title: L10n.string("Explore", language: AppLanguage(rawValue: parent.languageCode)), image: UIImage(systemName: "safari"), identifier: "search") { [weak self] _ in
             self?.searchController ?? UIViewController()
         }
 
@@ -514,7 +515,11 @@ struct NativeAppTabShell: UIViewControllerRepresentable {
 
             let mediaLayoutChanged = previous.tabBarTop != next.tabBarTop
             let rangeRequestChanged = previous.timelineRangeRequestGeneration != next.timelineRangeRequestGeneration
-            if previous.photosScrollRequest != next.photosScrollRequest || rangeRequestChanged {
+            if previous.photosScrollRequest != next.photosScrollRequest || rangeRequestChanged
+                || previous.photosSearchPresented != next.photosSearchPresented
+                || previous.searchNavigationRequestID != next.searchNavigationRequestID
+                || previous.searchAccountGeneration != next.searchAccountGeneration
+            {
                 photosController.rootView = hostedRoot(next.photos)
             }
             if previous.videosScrollRequest != next.videosScrollRequest || rangeRequestChanged {
@@ -552,7 +557,7 @@ struct NativeAppTabShell: UIViewControllerRepresentable {
                 yearsController.rootView = hostedRoot(next.years)
                 monthsController.rootView = hostedRoot(next.months)
                 weeksController.rootView = hostedRoot(next.weeks)
-                for (tab, title) in [(photosTab, "Photos"), (videosTab, "Videos"), (libraryTab, "Library"), (searchTab, "Search"), (accountTab, "Me"), (yearsTab, "Years"), (monthsTab, "Months"), (weeksTab, "Weeks")] {
+                for (tab, title) in [(photosTab, "Photos"), (videosTab, "Videos"), (libraryTab, "Library"), (searchTab, "Explore"), (accountTab, "Me"), (yearsTab, "Years"), (monthsTab, "Months"), (weeksTab, "Weeks")] {
                     tab.title = L10n.string(title, language: AppLanguage(rawValue: next.languageCode))
                 }
                 if let controller {

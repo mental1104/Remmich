@@ -77,6 +77,14 @@ nonisolated struct SavedPhotosContext: Equatable, Sendable {
 
 @MainActor @Observable
 final class SavedPhotosLibrary: NSObject {
+    /// The full Photos catalog is a separate read-only surface; export history keeps its album scope.
+    let allPhotos: Bool
+
+    init(allPhotos: Bool = false) {
+        self.allPhotos = allPhotos
+        super.init()
+    }
+
     nonisolated enum State: Equatable, Sendable {
         case loading, permission, denied, limitedUnavailable, missing, ambiguous, ready
         case failed(String)
@@ -243,7 +251,8 @@ final class SavedPhotosLibrary: NSObject {
     private func readInventory(_ context: SavedPhotosContext, authorization: PHAuthorizationStatus, owner: UUID, priority: TaskPriority) async {
         guard !Task.isCancelled, generation == owner else { return }
         let preferredAlbumID = context.albumID ?? resolvedAlbumID
-        let operation = Task.detached(priority: priority) { try Self.read(context, preferredAlbumID: preferredAlbumID) }
+        let allPhotos = allPhotos
+        let operation = Task.detached(priority: priority) { try Self.read(context, preferredAlbumID: preferredAlbumID, allPhotos: allPhotos) }
         do {
             let snapshot = try await withTaskCancellationHandler {
                 try await operation.value
@@ -271,8 +280,27 @@ final class SavedPhotosLibrary: NSObject {
         var items: [SavedPhoto] = []
     }
 
-    private nonisolated static func read(_ context: SavedPhotosContext, preferredAlbumID: String?) throws -> Snapshot {
+    private nonisolated static func read(_ context: SavedPhotosContext, preferredAlbumID: String?, allPhotos: Bool) throws -> Snapshot {
         try Task.checkCancellation()
+        if allPhotos {
+            let options = PHFetchOptions()
+            options.includeHiddenAssets = false
+            let assets = PHAsset.fetchAssets(with: options)
+            var items: [SavedPhoto] = []
+            assets.enumerateObjects { asset, _, stop in
+                if Task.isCancelled {
+                    stop.pointee = true; return
+                }
+                guard asset.mediaType == .image || asset.mediaType == .video else { return }
+                items.append(SavedPhoto(asset: asset, addedAt: asset.creationDate ?? asset.addedDate))
+            }
+            try Task.checkCancellation()
+            items.sort {
+                let lhs = $0.addedAt ?? .distantPast, rhs = $1.addedAt ?? .distantPast
+                return lhs == rhs ? $0.id < $1.id : lhs > rhs
+            }
+            return Snapshot(state: .ready, title: "Phone photo library", items: items)
+        }
         // Read-only lookup: never use the export writer's album-creation path.
         let known = preferredAlbumID.flatMap {
             PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [$0], options: nil).firstObject

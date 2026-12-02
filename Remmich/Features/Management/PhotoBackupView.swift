@@ -37,9 +37,6 @@ struct PhotoBackupView: View {
         let _ = locale.identifier
         NavigationStack {
             Form {
-                if let localMatches, let reconciler = localMatches.fullLibraryReconciler {
-                    fullLibrarySyncSection(localMatches, reconciler: reconciler)
-                }
                 Section("Original Backup") {
                     Label(statusTitle, systemImage: backup.running ? "arrow.triangle.2.circlepath" : "icloud")
                         .font(.headline)
@@ -161,9 +158,12 @@ struct PhotoBackupView: View {
                 } footer: {
                     Text("View Photos thumbnails and each upload stage. Opening the queue does not rescan the library or start originals. Start backup checks current Photos sources and server duplicates with your iCloud option.")
                 }
+                if let localMatches, let reconciler = localMatches.fullLibraryReconciler {
+                    fullLibrarySyncSection(localMatches, reconciler: reconciler)
+                }
             }
         }
-        .navigationTitle("Library Sync")
+        .navigationTitle("Photo Backup")
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button { showsConfiguration = true } label: { Image(systemName: "gearshape") }

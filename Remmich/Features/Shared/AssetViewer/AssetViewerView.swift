@@ -641,6 +641,12 @@ struct AssetViewerView: View {
     }
 
     /// 原有启动、视频、地点与详情任务保持修饰顺序和task身份；返回类型与主体/观察器分开推断。
+    private static func originalVideoBitrate(asset: TimelineAssetSummary, detail: AssetDetail) -> Double? {
+        guard let bytes = detail.fileSizeBytes, bytes > 0,
+              let milliseconds = asset.durationMilliseconds, milliseconds > 0 else { return nil }
+        return Double(bytes) * 8000 / Double(milliseconds)
+    }
+
     private var videoConnectionContext: ViewerVideoConnectionContext {
         .init(login: media.playbackSessionGeneration, route: media.management.generation,
               scope: media.scope, endpoint: media.activeAPIURL)
@@ -677,7 +683,7 @@ struct AssetViewerView: View {
                 guard !Task.isCancelled, self.videoPlaybackSession === videoPlaybackSession,
                       videoConnectionContext == expectedContext, playbackOwnerSession == expectedContext.login,
                       session.selectedAssetID == videoPlaybackSession.assetID else { return }
-                videoPlaybackSession.configurePanorama(kind)
+                videoPlaybackSession.configurePanorama(kind, originalBitrate: Self.originalVideoBitrate(asset: selected, detail: detail))
                 // INSV/全景重建后保持暂停，必须重新显式播放，不能因地址恢复自动POST生成窗口。
                 await videoPlaybackSession.prepare(using: media, autoplay: !videoPlaybackSession.isPanorama && videoPreparationAutoplay)
             }
@@ -693,6 +699,9 @@ struct AssetViewerView: View {
                 guard !Task.isCancelled, !isDismissing, session.selectedAssetID == asset.id,
                       fullResolutionRequestIDs[asset.id] == nil else { return }
                 requestFullResolution(for: asset.id)
+            }
+            .onChange(of: media.videoNetworkRevision) { _, _ in
+                videoPlaybackSession?.videoNetworkConditionsChanged(using: media)
             }
             .onChange(of: selectedAssetDetail) {
                 updateVideoNowPlayingTitle()
@@ -1096,6 +1105,7 @@ struct AssetViewerView: View {
                         contentHeightChanged: { updateInfoContentHeight($0, for: asset.id) },
                         retry: { retryDetail(for: asset.id) },
                         loadFullResolution: { requestFullResolution(for: asset.id) },
+                        storagePresence: AnyView(AssetStoragePresenceView(media: media, asset: asset)),
                         mediaReadOrigin: media.mediaReadOrigin(assetID: asset.id, revision: asset.thumbnailRevision)
                             ?? (media.savedPhotosLibrary != nil ? .devicePhotos : .immichResource),
                         place: asset.id == session.selectedAssetID ? currentPlace : nil,
@@ -1139,6 +1149,7 @@ struct AssetViewerView: View {
                         contentHeightChanged: { updateInfoContentHeight($0, for: asset.id) },
                         retry: { retryDetail(for: asset.id) },
                         loadFullResolution: { requestFullResolution(for: asset.id) },
+                        storagePresence: AnyView(AssetStoragePresenceView(media: media, asset: asset)),
                         mediaReadOrigin: media.mediaReadOrigin(assetID: asset.id, revision: asset.thumbnailRevision)
                             ?? (media.savedPhotosLibrary != nil ? .devicePhotos : .immichResource),
                         place: asset.id == session.selectedAssetID ? currentPlace : nil,
@@ -1293,6 +1304,15 @@ struct AssetViewerView: View {
                 },
                 toggleChrome: mediaTapped
             )
+
+            if asset.id == session.selectedAssetID, !isDismissing,
+               let detail = selectedAssetDetail, detail.id == asset.id,
+               (detail.originalFileName as NSString).pathExtension.lowercased() == "svg"
+            {
+                AnimatedSVGAssetView(asset: asset, media: media)
+                    .frame(width: mediaRect.width, height: mediaRect.height)
+                    .position(x: mediaRect.midX, y: mediaRect.midY)
+            }
 
             if let motionAssetID = asset.livePhotoVideoID,
                asset.id == session.selectedAssetID, !isDismissing
@@ -3250,7 +3270,7 @@ struct AssetViewerView: View {
                                 guard !Task.isCancelled, videoPlaybackSession === session, !session.isClosed,
                                       videoConnectionContext == expectedContext, playbackOwnerSession == expectedContext.login,
                                       self.session.selectedAssetID == session.assetID else { return }
-                                session.configurePanorama(kind)
+                                session.configurePanorama(kind, originalBitrate: Self.originalVideoBitrate(asset: selected, detail: detail))
                                 await session.retry(using: media)
                             }
                         }

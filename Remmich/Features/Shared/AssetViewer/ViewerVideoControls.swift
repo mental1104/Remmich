@@ -62,6 +62,18 @@ struct ViewerVideoControls: View {
                         }
 
                         Spacer()
+                        if session.isPanorama {
+                            Button {
+                                session.panoramaViewport = session.panoramaViewport.toggledProjection()
+                                scheduleAutoHideIfNeeded()
+                            } label: {
+                                Image(systemName: session.panoramaViewport.isLittlePlanet ? "viewfinder" : "globe")
+                                    .frame(width: 44, height: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(session.panoramaViewport.isLittlePlanet ? "Perspective view" : "Little planet")
+                            .accessibilityIdentifier("asset-viewer-panorama-projection")
+                        }
                         if session.isPanorama, let showInfo {
                             Button(action: showInfo) {
                                 Image(systemName: "info.circle")

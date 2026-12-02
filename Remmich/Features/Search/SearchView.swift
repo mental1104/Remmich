@@ -82,7 +82,13 @@ struct SearchView: View {
         if let searchReader {
             return searchReader
         }
-        return source
+        #if DEBUG
+            if presetManagerOverride != nil {
+                return source
+            }
+        #endif
+        guard media.localSearch.status != nil else { return source }
+        return media.localSearch.reader(cloud: source)
     }
 
     /// 正常/发布搜索始终使用当前媒体账号管理器，只有明确DEBUG宿主能注入隔离会话。
@@ -112,6 +118,9 @@ struct SearchView: View {
                 }
                 .pickerStyle(.segmented).padding(.horizontal)
                 .accessibilityIdentifier("search-media")
+                if searchReader == nil {
+                    localIndexStatus.padding(.horizontal)
+                }
                 if let reference = query.queryAssetID {
                     referenceCard(reference)
                 }
@@ -304,6 +313,14 @@ struct SearchView: View {
             referencePreview = nil
         }), isPresented: $isSearchPresented, placement: .navigationBarDrawer(displayMode: .always), prompt: Text(L10n.string(query.mode.title)))
         .toolbar { AccountToolbarButton(action: showAccount) }
+        .task(id: media.management.generation) {
+            guard searchReader == nil else { return }
+            #if DEBUG
+                guard presetManagerOverride == nil else { return }
+            #endif
+            await media.localSearch.prepare()
+        }
+        .onChange(of: media.localSearch.status?.generation) { _, _ in searchRequestRevision = UUID() }
         .task(id: SearchExecutionKey(query: query, revision: searchRequestRevision)) { await search() }
         .task(id: sidebarRequest?.id) {
             guard let request = sidebarRequest, request.owner == media.management.generation,
@@ -373,6 +390,33 @@ struct SearchView: View {
             .padding(.vertical, 4)
             .background(.bar)
         }
+    }
+
+    private var localIndexStatus: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if media.localSearch.syncing {
+                ProgressView(L10n.string(media.localSearch.progressMessage))
+                Text("\(media.localSearch.rowsSynced) items read").font(.caption)
+            }
+            if let status = media.localSearch.status {
+                Text("Local index: \(status.count) items").font(.caption)
+                Text(status.updatedAt, format: .dateTime).font(.caption).foregroundStyle(.secondary)
+            }
+            if media.localSearch.status == nil, source != nil {
+                Text("The first local index is not ready. Search currently uses the server.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if store.cloudSupplementCount > 0 {
+                Text("Related cloud suggestions follow local results.").font(.caption).foregroundStyle(.secondary)
+            }
+            if let error = media.localSearch.error {
+                Text(L10n.string(error)).font(.caption).foregroundStyle(.secondary)
+            }
+            Button("Refresh local search index") { Task { await media.localSearch.prepare(force: true) } }
+                .disabled(media.localSearch.syncing)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("local-search-index-status")
     }
 
     /// 防抖后按当前条件搜索；输入变化取消等待，不显示网络失败。

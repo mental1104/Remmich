@@ -435,13 +435,37 @@ actor LibraryTransferQueue {
         } else {
             await session.allTasks
         }
+        var stalledExportsRetired = 0
         for task in tasks {
             guard let attempt = LibraryTransferAttempt(description: task.taskDescription),
                   let job = journal.jobs.first(where: { $0.id == attempt.jobID }), job.state == .running,
                   job.accepts(nativeTaskID: task.taskIdentifier, attemptID: attempt.attemptID, transport: .background)
             else { task.cancel(); continue }
+            if LibraryTransferRestorePolicy.retireZeroByteExport(isExport: job.kind == .export,
+                                                                 submittedAt: job.submittedAt,
+                                                                 receivedBytes: task.countOfBytesReceived, now: Date())
+            {
+                var retired = job
+                // Revoke callbacks before cancelling the old GET. Photos import/receipts are untouched.
+                retired.state = .queued
+                retired.nativeTaskID = nil
+                retired.attemptID = nil
+                retired.resumeData = nil
+                journal.update(retired)
+                task.cancel()
+                stalledExportsRetired += 1
+                continue
+            }
             nativeTasks[attempt.jobID] = task
         }
+        #if DEBUG
+            if nativeSessionIdentifier == Self.exportSessionIdentifier {
+                let report: [String: Int] = ["restoredTasks": tasks.count, "stalledZeroByteExportsRetired": stalledExportsRetired]
+                if let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) {
+                    try? data.write(to: URL.documentsDirectory.appending(path: "remmich-export-restoration.json"), options: .atomic)
+                }
+            }
+        #endif
         for var job in journal.jobs where job.state == .running && nativeTasks[job.id] == nil {
             job.state = .queued
             journal.update(job)

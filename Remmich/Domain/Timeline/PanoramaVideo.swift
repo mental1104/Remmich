@@ -33,11 +33,23 @@ nonisolated struct PanoramaViewport: Equatable, Sendable {
         return result
     }
 
-    /// scale 为相对双指缩放倍率；返回 35 到 100 度的透视视场角。
+    var isLittlePlanet: Bool {
+        fieldOfView >= 160
+    }
+
+    /// Same action for the accessible control and device acceptance; retain longitude and center the ground.
+    func toggledProjection() -> Self {
+        var result = self
+        result.fieldOfView = isLittlePlanet ? 75 : 190
+        result.pitch = 0
+        return result
+    }
+
+    /// scale 为相对双指缩放倍率；35–100 度为透视，继续缩小连续过渡至小行星。
     func zoomed(scale: Double) -> Self {
         guard scale.isFinite, scale > 0 else { return self }
         var result = self
-        result.fieldOfView = min(100, max(35, fieldOfView / Float(scale)))
+        result.fieldOfView = min(240, max(35, fieldOfView / Float(scale)))
         return result
     }
 }

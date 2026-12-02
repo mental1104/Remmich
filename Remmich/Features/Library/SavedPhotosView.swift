@@ -60,11 +60,11 @@ struct SavedPhotosView: View {
                 .pickerStyle(.segmented)
                 .accessibilityIdentifier("downloads-media-tabs")
                 HStack {
-                    Text("Photos → \(library.albumTitle)")
+                    Text(library.allPhotos ? L10n.string("Phone photo library") : "Photos → \(library.albumTitle)")
                     Spacer()
                     if library.state == .ready {
                         let count = library.items.filter { media.includes(video: $0.isVideo) }.count
-                        Text("\(count) \(library.limited ? "visible" : "saved")")
+                        Text("\(count) \(L10n.string(library.limited || library.allPhotos ? "visible" : "saved"))")
                     }
                 }
                 .font(.caption).foregroundStyle(.secondary)
@@ -79,11 +79,12 @@ struct SavedPhotosView: View {
                 .padding(.horizontal, 16).padding(.bottom, 8)
             }
         }
+        .background(.bar)
     }
 
     /// The title and controls travel inside the page during the native card zoom.
     private var navigationHeader: some View {
-        LibraryPageHeader(title: "On Device") {
+        LibraryPageHeader(title: L10n.string(library.allPhotos ? "Phone photo library" : "On Device")) {
             Button { Task { await library.refresh() } } label: {
                 Image(systemName: "arrow.clockwise")
                     .font(.title3)
@@ -91,7 +92,7 @@ struct SavedPhotosView: View {
             }
             .buttonStyle(.plain)
             .glassEffect(.regular.interactive(), in: .circle)
-            .accessibilityLabel("Refresh On Device")
+            .accessibilityLabel(L10n.string(library.allPhotos ? "Refresh phone photo library" : "Refresh On Device"))
         }
     }
 
@@ -105,12 +106,12 @@ struct SavedPhotosView: View {
     @ViewBuilder private var status: some View {
         switch library.state {
         case .loading:
-            ProgressView("Loading saved items…")
+            ProgressView(L10n.string(library.allPhotos ? "Loading phone photo library…" : "Loading saved items…"))
         case .permission:
             ContentUnavailableView {
                 Label("Saved to Photos", systemImage: "photo.on.rectangle")
             } description: {
-                Text("Browse photos and videos saved in the Remmich album in Apple Photos.")
+                Text(L10n.string(library.allPhotos ? "Browse your Photos library before uploading. This page never starts a backup." : "Browse photos and videos saved in the Remmich album in Apple Photos."))
             } actions: {
                 Button("Allow Photos Access") { Task { await library.requestAccess() } }.buttonStyle(.borderedProminent)
             }
@@ -124,8 +125,8 @@ struct SavedPhotosView: View {
             ContentUnavailableView("Multiple Remmich Albums", systemImage: "rectangle.stack",
                                    description: Text("Rename the extra Remmich albums in Apple Photos, then refresh."))
         case .missing, .ready:
-            ContentUnavailableView(library.limited ? "No Visible Saved Items" : "No Saved Items", systemImage: "arrow.down.circle",
-                                   description: Text("Items saved to Photos → Remmich will appear here. Check Save History for transfer activity."))
+            ContentUnavailableView(library.allPhotos ? "No photos" : library.limited ? "No Visible Saved Items" : "No Saved Items", systemImage: "photo",
+                                   description: Text(L10n.string(library.allPhotos ? "Photos available to Remmich will appear here." : "Items saved to Photos → Remmich will appear here. Check Save History for transfer activity.")))
         case let .failed(message):
             ContentUnavailableView("On Device Unavailable", systemImage: "exclamationmark.circle", description: Text(L10n.string(message)))
         }
@@ -147,13 +148,14 @@ final class SavedPhotosTimelineState {
     let presentation: PhotosPresentationState
     let runtime = TimelineSemanticRuntime()
 
-    init(library: SavedPhotosLibrary, scope: MediaAccountScope, kind: SavedPhotosMedia) {
+    init(library: SavedPhotosLibrary, scope: MediaAccountScope, kind: SavedPhotosMedia, presenceOwner: MediaLibraryController? = nil) {
         let reader = SavedPhotosTimelineReader(library: library, media: kind)
         self.reader = reader
         store = PhotosTimelineStore(reader: reader, openingSource: .init(label: "downloads-\(kind.rawValue.lowercased())") {
             try await reader.openingWindow(limit: $0)
         })
         media = MediaLibraryController(savedPhotosLibrary: library, scope: scope)
+        media.storagePresenceOwner = presenceOwner
         presentation = PhotosPresentationState(
             store: UserDefaultsPresentationPreferencesStore(key: "downloads-presentation-\(kind.rawValue.lowercased())")
         )

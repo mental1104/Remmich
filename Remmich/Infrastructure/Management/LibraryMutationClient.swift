@@ -1380,3 +1380,166 @@ final nonisolated class LibraryMutationClient: Sendable {
         return (digest.map { String(format: "%02x", $0) }.joined(), Data(digest).base64EncodedString())
     }
 }
+
+extension LibraryMutationClient {
+    @concurrent func localSearchMetadataPage(archived: Bool, cursor: String?, tagID: String? = nil, hasAlbums: Bool? = nil) async throws -> LocalSearchMetadataPage {
+        var body: [String: Any] = ["filter": ["visibility": ["eq": archived ? "archive" : "timeline"], "trashedAt": ["eq": NSNull()]], "orderBy": ["field": "fileCreatedAt", "direction": "asc"], "size": 1000, "withExif": true, "withPeople": true, "withStacked": true]
+        if let tagID {
+            guard UUID(uuidString: tagID) != nil else { throw LocalSearchFailure.invalidSnapshot }
+            var filter = body["filter"] as! [String: Any]; filter["tagIds"] = ["any": [tagID]]; body["filter"] = filter
+            body["withExif"] = false; body["withPeople"] = false
+        }
+        if let hasAlbums {
+            var filter = body["filter"] as! [String: Any]; filter["hasAlbums"] = ["eq": hasAlbums]; body["filter"] = filter
+            body["withExif"] = false; body["withPeople"] = false
+        }
+        if let cursor {
+            body["cursor"] = cursor
+        }
+        let data = try await send("POST", ["search", "metadata"], body: JSONSerialization.data(withJSONObject: body), expectedStatus: 200)
+        guard data.count <= 32_000_000, let response = try JSONSerialization.jsonObject(with: data) as? [String: Any], let assets = response["assets"] as? [String: Any], let items = assets["items"] as? [[String: Any]], items.count <= 1000,
+              assets["nextCursor"] == nil || assets["nextCursor"] is NSNull || assets["nextCursor"] is String else { throw LocalSearchFailure.invalidSnapshot }
+        let next = assets["nextCursor"] as? String
+        guard next.map({ !$0.isEmpty && $0.utf8.count <= 16384 }) ?? true, next == nil || !items.isEmpty else { throw LocalSearchFailure.invalidSnapshot }
+        return .init(data: data, count: items.count, next: next)
+    }
+
+    @concurrent func localSearchTags() async throws -> Data {
+        let data = try await send("GET", ["tags"], expectedStatus: 200)
+        guard data.count <= 16_000_000 else { throw LocalSearchFailure.invalidSnapshot }; return data
+    }
+
+    /// OCR-only, read-only: refuses OCR checkpoints, never sends ACK/reset or requests album backfill.
+    @concurrent func localSearchRelations(onDownloaded: @Sendable () async throws -> Void = {}, onBatch: @Sendable ([LocalSearchRelation]) async throws -> Void) async throws {
+        struct Ack: Decodable { let type: String; let ack: String }
+        let data = try await send("GET", ["sync", "ack"], expectedStatus: 200)
+        let acknowledgements = try JSONDecoder().decode([Ack].self, from: data)
+        let ownedTypes: Set = ["AssetOcrV1", "AssetOcrDeleteV1"]
+        guard acknowledgements.allSatisfy({ !$0.type.isEmpty && !$0.ack.isEmpty }),!acknowledgements.contains(where: { ownedTypes.contains($0.type) }) else { throw LocalSearchFailure.invalidSnapshot }
+        var request = try request("POST", ["sync", "stream"])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/jsonlines+json", forHTTPHeaderField: "Accept")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["types": ["AssetOcrV1"]])
+        // Negotiate an uncompressed JSON-lines stream; the payload and sync semantics are unchanged.
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        // A full OCR snapshot can outlast ordinary metadata requests. Still bounded by the
+        // stream size/line limits and cancellation; no ACK or reset is sent on retry.
+        request.timeoutInterval = 600
+        // Receive the complete response independently of JSON parsing and SQLite writes.
+        // This keeps per-row processing from holding back the HTTP stream. URLSession
+        // owns incomplete downloads; the completed private temporary file is always removed.
+        let (file, raw) = try await session.download(for: request, delegate: LocalSearchTransferTrace())
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Task.checkCancellation()
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        #if DEBUG
+            let diagnosticResponse = raw as? HTTPURLResponse
+            let encoding = diagnosticResponse?.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+            let diagnostics: [String: Any] = ["bytes": (attributes[.size] as? NSNumber)?.int64Value ?? -1,
+                                              "status": diagnosticResponse?.statusCode ?? -1,
+                                              "isJSONLines": diagnosticResponse?.mimeType?.lowercased() == "application/jsonlines+json",
+                                              "identityEncoding": encoding == nil || encoding == "identity",
+                                              "recordedAt": Date().timeIntervalSince1970]
+            if let data = try? JSONSerialization.data(withJSONObject: diagnostics, options: [.sortedKeys]) {
+                try? data.write(to: URL.documentsDirectory.appendingPathComponent("remmich-local-search-download-diagnostics.json"), options: .atomic)
+            }
+        #endif
+        guard let response = raw as? HTTPURLResponse, response.statusCode == 200, response.mimeType?.lowercased() == "application/jsonlines+json",
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? NSNumber, size.int64Value <= 536_870_912 else { throw LocalSearchFailure.invalidSnapshot }
+        try await onDownloaded()
+        let input = try FileHandle(forReadingFrom: file)
+        defer { try? input.close() }
+        var decoder = LocalSearchRelationDecoder(), batch: [LocalSearchRelation] = []
+        while let chunk = try input.read(upToCount: 65536), !chunk.isEmpty {
+            try Task.checkCancellation()
+            for byte in chunk {
+                if let event = try decoder.append(byte) {
+                    batch.append(event)
+                }
+                if batch.count >= 128 {
+                    try await onBatch(batch); batch.removeAll(keepingCapacity: true)
+                }
+            }
+        }
+        try decoder.finish(); try Task.checkCancellation()
+        if !batch.isEmpty {
+            try await onBatch(batch)
+        }
+    }
+}
+
+#if DEBUG
+    extension LibraryMutationClient {
+        @concurrent func acceptanceVideoSummary(_ id: UUID) async throws -> TimelineAssetSummary {
+            guard let ownerID = UUID(uuidString: userID) else { throw LocalSearchFailure.invalidSnapshot }
+            let data = try await send("GET", ["assets", id.uuidString.lowercased()], expectedStatus: 200)
+            return try LocalSearchIndex.acceptanceAssetSummary(data, id: id, ownerID: ownerID, kind: .video)
+        }
+
+        @concurrent func acceptancePhotoSummary(_ id: UUID) async throws -> TimelineAssetSummary {
+            guard let ownerID = UUID(uuidString: userID) else { throw LocalSearchFailure.invalidSnapshot }
+            let data = try await send("GET", ["assets", id.uuidString.lowercased()], expectedStatus: 200)
+            return try LocalSearchIndex.acceptanceAssetSummary(data, id: id, ownerID: ownerID, kind: .image)
+        }
+
+        /// Deletes exactly one task-created type in this authenticated session, after exact before-value checks.
+        /// The normal application never invokes this path and the server's global/session reset is not used.
+        @concurrent func undoGoalAlbumBackfill(_ input: LocalSearchCheckpointRepair) async throws -> Bool {
+            try input.validate()
+            struct Ack: Decodable { let type: String; let ack: String }
+            func read() async throws -> [String] {
+                try requireMetadataSyncCurrent()
+                let data = try await send("GET", ["sync", "ack"], expectedStatus: 200)
+                let rows = try JSONDecoder().decode([Ack].self, from: data)
+                guard rows.count <= 3, Set(rows.map(\.type)).count == rows.count,
+                      rows.allSatisfy({ $0.ack.hasPrefix($0.type + "|") }) else { throw LocalSearchFailure.invalidSnapshot }
+                try requireMetadataSyncCurrent()
+                return rows.map(\.ack).sorted()
+            }
+            let original = input.expectedOriginalAcks.sorted()
+            let before = try await read()
+            if before == original {
+                return false
+            }
+            guard before == (original + [input.expectedAlbumAck]).sorted() else { throw LocalSearchFailure.invalidSnapshot }
+            try requireMetadataSyncCurrent()
+            let body = try JSONSerialization.data(withJSONObject: ["types": ["AlbumToAssetBackfillV1"]])
+            _ = try await send("DELETE", ["sync", "ack"], body: body, expectedStatus: 204)
+            guard try await read() == original else { throw LocalSearchFailure.invalidSnapshot }
+            return true
+        }
+    }
+#endif
+
+/// Per-task transport diagnostics contain no endpoint, account, body, header values or identities.
+private final nonisolated class LocalSearchTransferTrace: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(_: URLSession, task _: URLSessionTask, willPerformHTTPRedirection _: HTTPURLResponse,
+                    newRequest _: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void)
+    {
+        completionHandler(nil)
+    }
+
+    func urlSession(_: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        #if DEBUG
+            let transaction = metrics.transactionMetrics.last
+            let response = transaction?.response as? HTTPURLResponse
+            let encoding = response?.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+            let network = transaction?.networkProtocolName ?? "none"
+            let value: [String: Any] = ["bytesReceived": task.countOfBytesReceived,
+                                        "expectedBytes": task.countOfBytesExpectedToReceive,
+                                        "status": response?.statusCode ?? -1,
+                                        "isJSONLines": response?.mimeType?.lowercased() == "application/jsonlines+json",
+                                        "identityEncoding": encoding == nil || encoding == "identity",
+                                        "requestedIdentity": task.originalRequest?.value(forHTTPHeaderField: "Accept-Encoding") == "identity",
+                                        "protocol": ["h2", "h3", "http/1.1"].contains(network) ? network : "other",
+                                        "durationSeconds": metrics.taskInterval.duration,
+                                        "firstResponseSeconds": transaction?.responseStartDate?.timeIntervalSince(metrics.taskInterval.start) ?? -1,
+                                        "requestTimeout": task.originalRequest?.timeoutInterval ?? -1,
+                                        "recordedAt": Date().timeIntervalSince1970]
+            if let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) {
+                try? data.write(to: URL.documentsDirectory.appendingPathComponent("remmich-local-search-transfer-diagnostics.json"), options: .atomic)
+            }
+        #endif
+    }
+}
