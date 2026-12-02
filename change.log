@@ -1,3 +1,9 @@
+## 2026-11-25: MacBook signed device build of a7138e0
+
+- Built exact a7138e0d581a574541d6a48f88455892606ab983 in an isolated detached worktree with Xcode 27.2 (27B52), iPhoneOS 27.2, Debug arm64, -jobs 1 and COMPILER_INDEX_STORE_ENABLE=NO. Existing RemmichSearchUI scheme normal build succeeded; this revision does not share a Remmich scheme. No source/project/lockfile repair or validation bypass was needed; working tree was clean at build completion.
+- Existing Mac Apple Development identity and provisioning profile signed the app; deep strict codesign verification passed. App embeds GitCommit a7138e0. Build caches and private keys remain on Mac. Delivery and logs: /Users/espeonblue/Documents/Codex/2026-11-25/macbook-remmich-https-github-com-mental1104/outputs/BUILD-REPORT.md.
+- Compilation/signature verification only: no tests, installation, launch, production/NAS changes or real-photo access. User-reported API93/App925 CI passes were not reverified. Phone search UI failures, tablet startup timeout and missing complete Live Photo motion remain outside this delivery; local-first behavior still needs device acceptance. Profile expires 2026-12-01 01:12:17 UTC. These post-build edits are documentation only.
+
 ## 2026-11-24: Import Photos at the checksum lookup fixture boundary
 
 - Source: parallel-client-slicesf7476b2; upstream remains672f02e. CI45416257307/job138523150951 completed with a test compilation failure: LocalMediaChecksumLookupTests uses the inferred PHAuthorizationStatus.authorized case without importing Photos. The earlier metadata macro/Nuke-import errors are absent from this run; runtime/API/UI tests were not executed.
