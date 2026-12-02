@@ -1,5 +1,5 @@
 {
-  "originHash" : "519fe4ae307a64dc6f840926aea8f52efb0c9893f849f31f10653a6ccd01a558",
+  "originHash" : "22cea75e1a8af2e1ae49fcc6df9259fb40a0494f1b0364317ef03c083ad860e3",
   "pins" : [
     {
       "identity" : "maplibre-gl-native-distribution",
@@ -51,8 +51,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-collections",
       "state" : {
-        "revision" : "f96b909e1a9e469620bc5037c1e24e00153f376f",
-        "version" : "1.7.5"
+        "revision" : "88754449ab766a739610b660e117762115fabc9c",
+        "version" : "1.7.6"
       }
     },
     {
